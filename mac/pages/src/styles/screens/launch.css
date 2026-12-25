@@ -1,0 +1,342 @@
+/* ————————————————————————————————————————————————————————————————————————————
+   Launch — one continuous journey: preflight → ignition → ready → connect.
+   A phase rail replaces three route changes; the gauge never leaves center.
+   ———————————————————————————————————————————————————————————————————————————— */
+
+.launch-wrap {
+  position: absolute;
+  inset: 128px 64px 96px;
+  display: grid;
+  place-items: center;
+}
+
+.launch-page,
+.launch-body {
+  display: grid;
+  justify-items: center;
+  width: 100%;
+}
+.launch-page {
+  max-width: 760px;
+}
+
+/* ——— phase rail ——— */
+.launch-rail {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  margin: 0 0 38px;
+  padding: 0;
+  list-style: none;
+  animation: nova-rise var(--dur-in) var(--ease-out) both;
+}
+.launch-step {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.launch-step + .launch-step::before {
+  content: '';
+  width: 44px;
+  height: 1px;
+  background: var(--rule);
+  margin: 0 14px;
+  transition: background-color var(--dur-out) var(--ease-out);
+}
+.launch-step[data-done] + .launch-step::before,
+.launch-step[data-active] + .launch-step::before {
+  background: var(--mint-deep);
+}
+.launch-step-dot {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid var(--rule);
+  color: var(--ink-3);
+  font: 500 12px/1 var(--ff-mono);
+  transition: border-color var(--dur-out) var(--ease-out), color var(--dur-out) var(--ease-out),
+    background-color var(--dur-out) var(--ease-out);
+}
+.launch-step[data-active] .launch-step-dot {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+.launch-step[data-done] .launch-step-dot {
+  border-color: var(--mint-deep);
+  background: var(--mint-faint);
+  color: var(--mint);
+}
+.launch-step-name {
+  font: 500 14px/1 var(--ff-body);
+  color: var(--ink-3);
+  transition: color var(--dur-out) var(--ease-out);
+}
+.launch-step[data-active] .launch-step-name {
+  color: var(--ink);
+}
+.launch-step[data-done] .launch-step-name {
+  color: var(--ink-2);
+}
+
+/* ——— phase body swap ——— */
+.launch-body {
+  animation: launch-swap var(--dur-throw) var(--ease-out) both;
+}
+@keyframes launch-swap {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+/* ——— preflight checks with icons ——— */
+.lp-checks {
+  display: grid;
+  border-top: 1px solid var(--rule-faint);
+  margin-top: 24px;
+}
+.lp-check {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 2px;
+  border-bottom: 1px solid var(--rule-faint);
+  animation: nova-rise var(--dur-in) var(--ease-out) both;
+}
+.lp-ico {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--rule-faint);
+  border-radius: 9px;
+  color: var(--ink-3);
+  background: var(--board);
+  transition: border-color var(--dur-out) var(--ease-out), color var(--dur-out) var(--ease-out);
+}
+.lp-check[data-ok] .lp-ico {
+  border-color: var(--mint-deep);
+  color: var(--mint);
+}
+.lp-check[data-bad] .lp-ico {
+  border-color: var(--amber-deep);
+  color: var(--amber);
+}
+.lp-name {
+  font-size: 14.5px;
+  color: var(--ink);
+  flex: none;
+}
+.lp-note {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+.lp-state {
+  margin-left: auto;
+  font: 400 13px/1.4 var(--ff-mono);
+  color: var(--ink-3);
+  white-space: nowrap;
+  word-spacing: -0.34em;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.lp-state[data-ok] {
+  color: var(--mint);
+}
+.lp-state[data-bad] {
+  color: var(--amber);
+}
+.lp-spin {
+  animation: lp-rotate 900ms linear infinite;
+}
+@keyframes lp-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.lp-fix {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  margin: -4px -6px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  font: 400 14px/1.2 var(--ff-mono);
+  color: var(--amber);
+  transition: color var(--dur-out) var(--ease-out), background-color var(--dur-out) var(--ease-out);
+}
+.lp-fix:hover {
+  color: var(--ink);
+  background: var(--plate);
+}
+.lp-ka {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 16px;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+.lp-leave {
+  justify-content: space-between;
+  gap: 14px;
+}
+.lp-leave-title {
+  color: var(--ink-2);
+}
+.lp-leave .seg-opt {
+  padding: 5px 10px;
+}
+
+/* ——— boot step list with icons ——— */
+.boot-line .bl-ico {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  flex: none;
+  align-self: center;
+}
+.boot-line .bl-ico svg {
+  display: block;
+}
+
+/* ——— waiting for a free PC ——— */
+.wait-lab {
+  margin-top: 10px;
+  font-size: 13.5px;
+  color: var(--ink-3);
+}
+.wait-title {
+  margin-top: 26px;
+  text-align: center;
+}
+.boot-time {
+  margin-top: 14px;
+  text-align: center;
+}
+.boot-time-line {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--ink-3);
+}
+.boot-time-slow {
+  max-width: 420px;
+  margin: 8px auto 0;
+  text-wrap: balance;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--amber);
+}
+.wait-count {
+  margin-top: 14px;
+  font-size: 13.5px;
+  color: var(--ink-3);
+}
+
+@media (max-width: 1320px), (max-height: 760px) {
+  .launch-step-name {
+    font-size: 14.5px;
+  }
+  .lp-name {
+    font-size: 15px;
+  }
+  .lp-note,
+  .lp-state,
+  .lp-ka {
+    font-size: 13.5px;
+  }
+  .lp-fix {
+    min-height: 36px;
+    font-size: 14px;
+  }
+}
+
+/* A short window: the ring gives way, so the buttons stay in view. */
+@media (max-height: 840px) {
+  .boot-ring {
+    width: 200px;
+    height: 200px;
+  }
+  .boot-actions {
+    margin-top: 20px;
+  }
+}
+
+@media (max-width: 960px), (max-height: 660px) {
+  .launch-step-dot {
+    width: 30px;
+    height: 30px;
+    font-size: 13px;
+  }
+  .launch-step-name {
+    font-size: 15px;
+  }
+  .lp-check {
+    gap: 10px;
+    padding: 13px 2px;
+  }
+  .lp-name {
+    font-size: 15.5px;
+  }
+  .lp-note,
+  .lp-state,
+  .lp-ka {
+    font-size: 14px;
+  }
+  .lp-fix {
+    min-height: 40px;
+    font-size: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .launch-rail,
+  .launch-body,
+  .lp-check,
+  .lp-spin {
+    animation: none;
+  }
+  .launch-step-dot,
+  .launch-step-name,
+  .launch-step + .launch-step::before,
+  .lp-ico,
+  .lp-fix {
+    transition: none;
+  }
+}
+
+/* ——— Ready composition fits the artboard ——— */
+.scr .launch-wrap {
+  inset: 126px 52px 72px;
+  align-content: start;
+  align-items: start;
+  justify-items: center;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 2px 6px 8px;
+  scroll-padding-block: 8px;
+}
+.scr .launch-rail {
+  margin-bottom: 40px;
+}
+.scr .launch-body .ready-col > .nova-ring {
+  width: 96px !important;
+  height: 96px !important;
+}
+.scr .launch-body .ready-col > .nova-ring svg {
+  width: 100%;
+  height: 100%;
+}
+.scr .launch-body .ready-col > .flow-title {
+  margin-top: 16px !important;
+}

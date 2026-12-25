@@ -1,0 +1,208 @@
+/* A game: its cover, or its icon and name when there is no cover */
+.game-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--plate);
+  color: var(--ink);
+  font: inherit;
+  transition: border-color var(--dur-out) var(--ease-out);
+}
+.game-tile img {
+  display: block;
+  user-select: none;
+}
+.game-tile[data-shape='tall'] img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.game-tile[data-shape='wide'] img {
+  width: 100%;
+}
+.game-tile[data-shape='icon'] img {
+  width: 48%;
+}
+.game-tile-name {
+  display: -webkit-box;
+  max-width: 100%;
+  padding: 0 8px;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 14px;
+  line-height: 1.3;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.game-tile:not([aria-disabled]):hover,
+.game-tile[data-pending] {
+  border-color: var(--mint);
+}
+.game-tile[data-pending] {
+  animation: breathe var(--breath) var(--ease-in-out) infinite;
+}
+.game-tile[aria-disabled] {
+  cursor: default;
+  opacity: 0.45;
+}
+
+/* Home: the shelf fills the free corner between the menu and Vega */
+.shelf {
+  position: absolute;
+  left: 64px;
+  top: 132px;
+  z-index: 5;
+  width: 312px;
+}
+.shelf-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.shelf-title {
+  font-family: var(--ff-display);
+  font-size: 18px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.shelf a {
+  position: relative;
+  font-size: 14px;
+  color: var(--mint);
+  text-underline-offset: 3px;
+  text-decoration-color: var(--mint-deep);
+}
+.shelf a::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+}
+.shelf a:hover {
+  text-decoration-color: currentColor;
+}
+.shelf-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+.shelf-hint {
+  margin-top: 12px;
+  overflow: hidden;
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--ink-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.shelf-empty {
+  max-width: 34ch;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
+
+/* While the PC starts */
+.pending-game {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  /* Sits in the gap under the steps, so the rest hardly moves down. */
+  height: 32px;
+  margin: -30px 0 6px;
+  font-size: 15px;
+  color: var(--ink-2);
+}
+.pending-game b {
+  font-weight: 500;
+  color: var(--ink);
+}
+
+/* All games */
+.games-head {
+  margin-bottom: 34px;
+}
+.games-head p {
+  margin-top: 6px;
+  font-size: 16px;
+  color: var(--ink-2);
+}
+.games-group {
+  margin-bottom: 44px;
+}
+.games-group-title {
+  font-family: var(--ff-display);
+  font-size: 20px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.games-group-note {
+  margin: 4px 0 18px;
+  font-size: 14px;
+  color: var(--ink-3);
+}
+.games-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 26px 20px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.games-item {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+/* The name is written below each tile here. */
+.games-item .game-tile[data-shape] .game-tile-name {
+  display: none;
+}
+.games-name {
+  margin-top: 10px;
+  overflow: hidden;
+  font-size: 14px;
+  color: var(--ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.games-home {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+.games-empty {
+  max-width: 52ch;
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+@media (max-width: 900px) {
+  .shelf a,
+  .shelf-empty {
+    font-size: 16px;
+  }
+  .game-tile-name {
+    font-size: 14px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .game-tile[data-pending] {
+    animation: none;
+  }
+}

@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" Version="6.0.0" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\AntcloudClone.Core\AntcloudClone.Core.csproj" />
+    <ProjectReference Include="..\..\src\AntcloudClone.Infrastructure\AntcloudClone.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\AntcloudClone.Host\AntcloudClone.Host.csproj" />
+    <ProjectReference Include="..\AntcloudClone.TestSupport\AntcloudClone.TestSupport.csproj" />
+  </ItemGroup>
+
+  <!-- Pure rules of the WPF app, compiled in because it has no test project. -->
+  <ItemGroup>
+    <Compile Include="..\..\src\AntcloudClone.Desktop\RecordingRules.cs" Link="Desktop\RecordingRules.cs" />
+    <Compile Include="..\..\src\AntcloudClone.Desktop\ClipboardSyncRules.cs" Link="Desktop\ClipboardSyncRules.cs" />
+    <Compile Include="..\..\src\AntcloudClone.Desktop\ClientWindowFinder.cs" Link="Desktop\ClientWindowFinder.cs" />
+    <Compile Include="..\..\src\AntcloudClone.Desktop\WindowFit.cs" Link="Desktop\WindowFit.cs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,451 @@
+/* ---------- speed test: one hero download gauge, one recommendation ----------
+   Every value comes from tokens.css. The screen sits inside the shell's fixed
+   1440 x 900 artboard, so sizes are fixed in artboard pixels and only the
+   compact breakpoints lift small copy when the frame scales down. */
+
+.st-wrap {
+  width: 100%;
+  max-width: 1320px;
+  margin: 0 auto;
+}
+
+.st-subhead {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 2px 24px;
+  margin-top: 8px;
+}
+.st-source,
+.st-budget {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+.st-budget {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.st-blocked {
+  margin: 12px 0 0;
+  padding: 9px 13px;
+  border: 1px solid var(--amber-deep);
+  border-left: 2px solid var(--amber);
+  border-radius: 10px;
+  background: var(--amber-faint);
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* ---------- hero: large download gauge + answer panel ---------- */
+
+.st-hero {
+  display: grid;
+  grid-template-columns: minmax(230px, 300px) minmax(0, 1fr);
+  align-items: center;
+  gap: 32px;
+  margin-top: 18px;
+  padding: 20px 24px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 18px;
+  background: var(--plate);
+}
+
+.st-hero-gauge {
+  display: flex;
+  justify-content: center;
+  min-width: 0;
+}
+
+.st-hero-panel {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  min-height: 250px;
+}
+
+/* ---------- the one instrument: download ---------- */
+
+.st-gauge {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  max-width: 290px;
+  margin: 0;
+}
+
+.st-gauge-svg {
+  width: 100%;
+  max-width: 280px;
+  height: auto;
+  overflow: visible;
+}
+
+.st-track {
+  fill: none;
+  stroke: var(--rule-faint);
+  stroke-width: 8;
+  stroke-linecap: round;
+}
+
+.st-fill {
+  fill: none;
+  stroke-width: 8;
+  stroke-linecap: round;
+  transition: stroke var(--dur-in) var(--ease-out);
+}
+.st-fill-mint { stroke: var(--mint); }
+.st-fill-amber { stroke: var(--amber); }
+.st-fill-danger { stroke: var(--danger); }
+
+.st-tick {
+  stroke: var(--ink-4);
+  stroke-width: 1.6;
+}
+.st-tick-label {
+  fill: var(--ink-2);
+  font-family: var(--ff-mono);
+  font-size: 14px;
+}
+
+.st-needle {
+  stroke: var(--ink);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  transition: all var(--dur-in) var(--ease-out);
+}
+
+.st-pivot {
+  fill: var(--ink-3);
+}
+
+.st-gauge[data-tone="idle"] .st-track,
+.st-gauge[data-tone="idle"] .st-tick,
+.st-gauge[data-tone="idle"] .st-needle,
+.st-gauge[data-tone="idle"] .st-pivot {
+  opacity: 0.55;
+}
+.st-gauge[data-tone="idle"] .st-gauge-readout {
+  color: var(--ink-4);
+}
+.st-gauge[data-live] .st-gauge-svg {
+  animation: st-pulse 1.6s var(--ease-out) infinite;
+}
+.st-gauge[data-quiet] {
+  opacity: 0.4;
+}
+
+@keyframes st-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.8; }
+}
+
+.st-gauge-cap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  margin-top: 2px;
+}
+.st-gauge-lab {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.st-gauge-readout {
+  font-size: 38px;
+  line-height: 1;
+  color: var(--ink);
+}
+.st-gauge-unit {
+  margin-left: 5px;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+/* ---------- panel states ---------- */
+
+.st-live-stage {
+  margin: 6px 0 0;
+  font-family: var(--ff-display);
+  font-size: 26px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.st-live-detail {
+  margin: 8px 0 0;
+  font-size: 32px;
+  line-height: 1.2;
+  color: var(--ink);
+}
+
+.st-progress {
+  max-width: 480px;
+  height: 5px;
+  margin-top: 10px;
+  border-radius: 999px;
+  background: var(--rule-faint);
+  overflow: hidden;
+}
+.st-progress span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--mint);
+  transition: width var(--dur-roll) var(--ease-out);
+}
+
+.st-live-meta {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.st-verdict {
+  padding: 2px 0 2px 14px;
+  border-left: 2px solid var(--mint);
+}
+.st-verdict[data-tone="amber"] {
+  border-left-color: var(--amber);
+}
+.st-verdict[data-tone="danger"] {
+  border-left-color: var(--danger);
+}
+.st-verdict-lab {
+  display: block;
+  font-size: 12.5px;
+  color: var(--mint);
+}
+.st-verdict[data-tone="amber"] .st-verdict-lab {
+  color: var(--amber);
+}
+.st-verdict[data-tone="danger"] .st-verdict-lab {
+  color: var(--danger);
+}
+.st-verdict-line {
+  max-width: 60ch;
+  margin: 5px 0 0;
+  font-size: 14.5px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+.st-recommend {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rule-faint);
+}
+.st-recommend[data-warn] {
+  border-top-color: var(--amber-deep);
+}
+.st-recommend-lab {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.st-recommend[data-warn] .st-recommend-lab {
+  color: var(--amber);
+}
+.st-recommend-line {
+  margin: 6px 0 0;
+  font-family: var(--ff-display);
+  font-size: 30px;
+  font-weight: 500;
+  line-height: 1.16;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+.st-recommend-note {
+  max-width: 60ch;
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
+
+.st-apply-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 10px;
+}
+.st-apply-ok {
+  font-size: 13px;
+  color: var(--mint);
+}
+.st-apply-err {
+  font-size: 13px;
+  color: var(--danger);
+}
+
+.st-hint {
+  margin: 10px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
+.st-hint-danger {
+  color: var(--danger);
+}
+
+.st-empty-title {
+  margin: 6px 0 0;
+  font-family: var(--ff-display);
+  font-size: 30px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.st-empty-copy {
+  max-width: 56ch;
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-3);
+}
+
+/* ---------- compact secondary row ---------- */
+
+.st-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-top: 12px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 14px;
+  background: var(--plate);
+  overflow: hidden;
+}
+
+.st-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 10px 18px;
+  border-left: 1px solid var(--rule-faint);
+  transition:
+    opacity var(--dur-out) var(--ease-out),
+    background-color var(--dur-out) var(--ease-out);
+}
+.st-metric:first-child {
+  border-left: 0;
+}
+.st-metric-lab {
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.st-metric-value {
+  font-size: 24px;
+  line-height: 1.1;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.st-metric-unit {
+  margin-left: 4px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.st-metric-note {
+  font-size: 11.5px;
+  color: var(--amber);
+}
+.st-metric[data-quiet] {
+  opacity: 0.35;
+}
+.st-metric[data-active] {
+  opacity: 1;
+  background: var(--mint-faint);
+}
+.st-metric[data-active] .st-metric-lab {
+  color: var(--mint);
+}
+
+.st-stamp {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+/* ---------- compact artboards: lift small copy, keep the composition ---------- */
+
+@media (max-width: 1320px), (max-height: 760px) {
+  .st-source,
+  .st-budget,
+  .st-hint {
+    font-size: 13.5px;
+  }
+  .st-blocked {
+    font-size: 13.5px;
+  }
+  .st-gauge-lab,
+  .st-metric-lab,
+  .st-recommend-lab {
+    font-size: 12.5px;
+  }
+  .st-tick-label {
+    font-size: 14px;
+  }
+  .st-live-meta,
+  .st-stamp {
+    font-size: 13px;
+  }
+  .st-recommend-note,
+  .st-empty-copy {
+    font-size: 13.5px;
+  }
+  .st-metric-note {
+    font-size: 12.5px;
+  }
+}
+
+@media (max-width: 900px), (max-height: 660px) {
+  .st-source,
+  .st-budget,
+  .st-hint {
+    font-size: 14.5px;
+  }
+  .st-blocked {
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .st-gauge-lab,
+  .st-metric-lab,
+  .st-recommend-lab {
+    font-size: 13.5px;
+  }
+  .st-tick-label {
+    font-size: 14px;
+  }
+  .st-live-meta,
+  .st-stamp {
+    font-size: 14px;
+  }
+  .st-recommend-note,
+  .st-empty-copy {
+    font-size: 14.5px;
+  }
+  .st-metric-note {
+    font-size: 13.5px;
+  }
+  .st-hero {
+    gap: 24px;
+    padding: 18px 20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .st-gauge[data-live] .st-gauge-svg {
+    animation: none;
+  }
+  .st-fill,
+  .st-needle,
+  .st-progress span,
+  .st-metric {
+    transition: none;
+  }
+}

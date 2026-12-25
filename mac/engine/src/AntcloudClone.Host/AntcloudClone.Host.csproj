@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>antcloud-engine</AssemblyName>
+    <RootNamespace>AntcloudClone.Host</RootNamespace>
+    <!-- No other program may start its own code in the engine, which can read the sign-in. -->
+    <StartupHookSupport>false</StartupHookSupport>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AntcloudClone.Core\AntcloudClone.Core.csproj" />
+    <ProjectReference Include="..\AntcloudClone.Infrastructure\AntcloudClone.Infrastructure.csproj" />
+  </ItemGroup>
+
+</Project>

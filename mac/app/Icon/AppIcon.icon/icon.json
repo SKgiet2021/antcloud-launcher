@@ -1,0 +1,13 @@
+{
+  "fill" : { "linear-gradient" : [ "srgb:0.08627,0.11765,0.16078,1.00000", "srgb:0.02353,0.03529,0.05882,1.00000" ] },
+  "groups" : [
+    {
+      "layers" : [
+        { "glass" : false, "image-name" : "mark.png", "name" : "mark", "position" : { "scale" : 0.92, "translation-in-points" : [ 0, 0 ] } }
+      ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "translucency" : { "enabled" : false, "value" : 0.5 }
+    }
+  ],
+  "supported-platforms" : { "squares" : [ "macOS" ] }
+}

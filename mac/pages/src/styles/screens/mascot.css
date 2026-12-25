@@ -1,0 +1,232 @@
+/* Vega, the assistant: the drawing, her button in the title bar and her panel. */
+
+/* ——— Vega herself, wherever she is ——— */
+.vega {
+  display: block;
+  aspect-ratio: 1;
+}
+.vega-body {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.vega-body img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transition: opacity 160ms var(--ease-out);
+}
+.vega-body img[data-on] {
+  opacity: 1;
+}
+.vega-body[data-hop] {
+  animation: vega-hop 420ms var(--spring);
+}
+@keyframes vega-hop {
+  from {
+    transform: translateY(9px) scale(0.97);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .vega-body[data-hop] {
+    animation: none;
+  }
+}
+
+/* ——— her button ——— */
+.scr-right {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+.vega-dock {
+  position: relative;
+  flex: none;
+  /* The title bar of the Mac app is not scaled, the artboard in a browser is. */
+  font-size: 16px;
+}
+.mac-titlebar .vega-dock {
+  font-size: 14px;
+}
+.vega-face {
+  position: relative;
+  display: block;
+  width: 2.5em;
+  height: 2.5em;
+  border-radius: 50%;
+}
+.vega-crop {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 50%;
+  background: var(--plate-3);
+  transition: background-color var(--dur-out) var(--ease-out);
+}
+.vega-crop img {
+  width: 168%;
+  max-width: none;
+  margin: -14% 0 0 -34%;
+  transition: scale var(--dur-spring) var(--spring);
+}
+.vega-face:hover .vega-crop,
+.vega-face[aria-expanded='true'] .vega-crop {
+  background: var(--mint-deep);
+}
+.vega-face:hover img {
+  scale: 1.07;
+}
+.vega-dot {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--ground);
+  border-radius: 50%;
+  background: var(--amber);
+}
+
+/* ——— her panel: she stands behind the card you write on, as on the sign-in page ——— */
+.vega-panel {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  width: 27.5em;
+  overflow: hidden;
+  border: 1px solid var(--rule);
+  border-radius: 20px;
+  background: var(--plate-2);
+  box-shadow: 0 24px 60px -12px oklch(0 0 0 / 0.75);
+  color: var(--ink);
+  font-size: inherit;
+  text-align: left;
+  transform-origin: calc(100% - 18px) 0;
+  animation: vega-open 200ms var(--ease-out);
+}
+@keyframes vega-open {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+.vega-says {
+  display: grid;
+  grid-template-columns: 1fr 8.6em;
+  gap: 0.6em;
+  min-height: 9.4em;
+  padding: 1.3em 0.8em 0 1.4em;
+}
+.vega-says > .vega {
+  align-self: end;
+  width: 8.6em;
+  margin-bottom: -1.9em;
+}
+.vega-words {
+  padding-bottom: 1.3em;
+}
+.vega-words h2 {
+  font-family: var(--ff-display);
+  font-size: 1.3em;
+  font-weight: 500;
+  line-height: 1.25;
+}
+.vega-words p {
+  margin-top: 0.45em;
+  color: var(--ink-2);
+  line-height: 1.5;
+}
+.vega-dos {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5em;
+  margin-top: 1em;
+}
+.vega-do {
+  padding: 0.5em 0.95em;
+  border-radius: 9px;
+  background: var(--plate-3);
+  color: var(--ink);
+  font-size: 0.95em;
+  font-weight: 500;
+}
+.vega-do:hover {
+  background: var(--rule);
+}
+.vega-do[data-main] {
+  background: var(--mint);
+  color: var(--mint-ink);
+}
+.vega-do[data-main]:hover {
+  background: color-mix(in oklch, var(--mint), white 16%);
+}
+.vega-ask {
+  position: relative;
+  padding: 1em 1em 0.8em;
+  border-radius: 18px 18px 0 0;
+  background: var(--ground);
+  box-shadow: 0 -10px 24px -14px oklch(0 0 0 / 0.8);
+}
+.vega-ask form {
+  position: relative;
+}
+.vega-ask input {
+  width: 100%;
+  height: 2.9em;
+  padding: 0 3em 0 1em;
+  border: 1px solid var(--rule);
+  border-radius: 11px;
+  background: var(--board);
+  color: var(--ink);
+  font: inherit;
+}
+.vega-ask input::placeholder {
+  color: var(--ink-4);
+}
+.vega-ask input:focus {
+  outline: none;
+  border-color: var(--mint);
+}
+.vega-ask form button {
+  position: absolute;
+  top: 0.45em;
+  right: 0.45em;
+  display: grid;
+  place-items: center;
+  width: 2em;
+  height: 2em;
+  border-radius: 8px;
+  background: var(--mint);
+  color: var(--mint-ink);
+}
+.vega-ask form button:disabled {
+  background: none;
+  color: var(--ink-4);
+}
+.vega-ask ul {
+  margin: 0.55em 0 0;
+  padding: 0;
+  list-style: none;
+}
+.vega-ask li button {
+  width: 100%;
+  padding: 0.5em 0.7em;
+  border-radius: 8px;
+  color: var(--ink-3);
+  text-align: left;
+}
+.vega-ask li button:hover {
+  background: var(--plate-2);
+  color: var(--ink);
+}
+@media (prefers-reduced-motion: reduce) {
+  .vega-panel {
+    animation: none;
+  }
+}

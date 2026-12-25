@@ -1,0 +1,82 @@
+/* Optional Windows notifications, part of the settings page. */
+.da-settings {
+  margin-top: 28px;
+}
+
+.da-test {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.da-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--rule-faint);
+}
+
+/* While alerts are off, the choices below them read as parked. */
+.da-row[data-muted] {
+  opacity: 0.5;
+}
+
+.da-row-txt {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.da-row-txt b,
+.da-test b {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.da-row-txt span,
+.da-test span {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+
+.da-sw:disabled,
+.da-test .btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.da-test {
+  align-items: center;
+  padding-top: 14px;
+}
+
+.da-test-copy {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.da-status {
+  color: var(--ink-2);
+}
+
+.da-status[data-tone="ok"] {
+  color: var(--mint);
+}
+
+.da-status[data-tone="error"] {
+  color: var(--amber);
+}
+
+@media (max-width: 720px) {
+  .da-test {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 10px;
+  }
+}

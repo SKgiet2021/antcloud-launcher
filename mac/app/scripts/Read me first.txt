@@ -1,0 +1,46 @@
+ANTCLOUD FOR MAC
+
+You need
+  - a Mac with an Apple chip (M1 or newer)
+  - macOS 26 or later
+  - your own Antcloud account with a plan (antcloud.co)
+
+Install
+  1. Double-click "Antcloud". Before the game opens, macOS blocks it and says
+     it could not check the app.
+     That is because it comes from a friend and not from the App Store.
+     Press Done, not "Move to Bin".
+  2. Open System Settings > Privacy & Security, scroll down to
+     "Antcloud was blocked", press Open Anyway and confirm.
+     Now the game opens. You only do this once.
+  3. Push the cartridge into the console with the mouse, or press Space. The
+     game on the television is the installation. Then press Start.
+     Antcloud is now in your Applications folder.
+
+First start
+  1. Sign in with your Antcloud account. If macOS asks about the Keychain,
+     type your Mac password and choose Always Allow. That is where your
+     sign-in is kept.
+  2. Press Start PC. It takes about a minute and a half. When all of
+     Antcloud's servers are full you wait in line, and the app starts your PC
+     by itself when it is your turn.
+  3. Press Connect. The stream opens on its own desktop. Swipe left or right
+     with three fingers to go between your Mac and the PC.
+
+Good to know
+  - Close Antcloud on your other computers first. Only one at a time can use
+    the PC.
+  - Hold Control, Option and Shift together and press
+      Q  leave the stream          L  lock the mouse for games, or free it
+      X  full screen on or off     V  type what you copied on the Mac
+      M  microphone on or off      S  show the live numbers
+  - When you are done, press Stop PC. Until then your plan time runs.
+  - Shared copied text and the games list are extras. They need a helper on
+    the cloud PC and are off until that is set up.
+
+This is an independent app, not made or supported by the Antcloud company.
+Antcloud's terms, privacy policy and refund policy apply to your account.
+You find them in the app under Help > Terms and Legal.
+
+The stream window is based on Moonlight, free software under the GPL 3.
+Ask the person who gave you this app if you want its source code.

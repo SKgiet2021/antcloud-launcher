@@ -1,0 +1,271 @@
+/* ————————————————————————————————————————————————————————————————————————————
+   Settings + dev matrix. A quiet index rail on the left, one focused pane on
+   the right. Everything hairline, everything tokens.
+   ———————————————————————————————————————————————————————————————————————————— */
+
+.set-wrap {
+  position: absolute;
+  inset: 150px 64px 118px;
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 56px;
+}
+
+.set-rail {
+  display: grid;
+  gap: 2px;
+  align-content: start;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+}
+.set-rail button {
+  min-height: 40px;
+  text-align: left;
+  border: 0;
+  background: none;
+  color: var(--ink-3);
+  font: 400 14px/1.4 var(--ff-body);
+  padding: 10px 12px;
+  border-radius: 10px;
+  transition:
+    background-color var(--dur-out) var(--ease-out),
+    color var(--dur-out) var(--ease-out);
+}
+.set-rail button:hover {
+  color: var(--ink-2);
+  background: var(--plate);
+}
+.set-rail button[data-on] {
+  color: var(--ink);
+  background: var(--plate);
+}
+.set-rail button:focus-visible {
+  outline-offset: -3px;
+}
+
+.set-pane {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 8px;
+  padding-bottom: 20px;
+}
+.set-h {
+  font-family: var(--ff-display);
+  font-weight: 500;
+  font-size: 24px;
+  color: var(--ink);
+  margin: 0;
+}
+.set-sub {
+  font-size: 13.5px;
+  color: var(--ink-3);
+  margin: 8px 0 0;
+  line-height: 1.55;
+  max-width: 560px;
+}
+.set-group {
+  margin-top: 28px;
+}
+
+.set-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--rule-faint);
+}
+.set-row-txt {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+.set-row-txt b {
+  font-weight: 500;
+  font-size: 14.5px;
+  color: var(--ink);
+}
+.set-row-txt span {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+.set-val {
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--ink-2);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.set-foot {
+  margin-top: 26px;
+}
+/* a value plus an action riding one row (Row renders value XOR children) */
+.set-val-wrap {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+/* plan block on the account pane */
+.set-plan {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px 14px;
+  margin-top: 18px;
+}
+.set-plan b {
+  font: 300 44px/1 var(--ff-mono);
+  font-weight: 300;
+  color: var(--ink);
+}
+.set-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 22px;
+}
+
+/* update progress */
+.upd-bar {
+  position: relative;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--rule-faint);
+  overflow: hidden;
+  width: 240px;
+  max-width: 100%;
+}
+.upd-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--mint);
+  border-radius: 3px;
+  transition: width var(--dur-out) linear;
+}
+
+/* dev matrix */
+.dev-mx-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dev-mx-note {
+  font: 400 13px/1.5 var(--ff-mono);
+  color: var(--ink-3);
+  word-spacing: -0.34em;
+}
+.dev-tray {
+  width: min(260px, 100%);
+  max-width: 100%;
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  background: var(--ground);
+  overflow: hidden;
+}
+.dev-tray-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--rule-faint);
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.dev-tray button {
+  display: block;
+  width: 100%;
+  min-height: 40px;
+  text-align: left;
+  border: 0;
+  background: none;
+  color: var(--ink-2);
+  font: 400 13.5px/1.4 var(--ff-body);
+  padding: 10px 12px;
+  transition: background-color var(--dur-out) var(--ease-out), color var(--dur-out) var(--ease-out);
+}
+.dev-tray button:hover {
+  background: var(--plate);
+  color: var(--ink);
+}
+.dev-tray button:focus-visible {
+  outline-offset: -3px;
+}
+.dev-shot-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+}
+.dev-shot-list li {
+  font: 400 13px/1.6 var(--ff-mono);
+  color: var(--ink-3);
+  word-spacing: -0.34em;
+}
+.dev-shot-list li b {
+  color: var(--ink-2);
+  font-weight: 400;
+}
+
+@media (max-width: 1320px), (max-height: 760px) {
+  .set-rail button {
+    min-height: 44px;
+    font-size: 14.5px;
+  }
+  .set-val,
+  .dev-mx-note,
+  .dev-tray-head,
+  .dev-shot-list li {
+    font-size: 13.5px;
+  }
+  .set-row-txt span {
+    font-size: 14px;
+  }
+  .dev-tray button {
+    min-height: 44px;
+    font-size: 14px;
+  }
+}
+
+@media (max-width: 960px), (max-height: 660px) {
+  .set-wrap {
+    grid-template-columns: 200px minmax(0, 1fr);
+    gap: 24px;
+  }
+  .set-rail button {
+    min-height: 46px;
+    font-size: 15px;
+  }
+  .set-val,
+  .dev-mx-note,
+  .dev-tray-head,
+  .dev-shot-list li {
+    font-size: 14px;
+  }
+  .set-row-txt b {
+    font-size: 15.5px;
+  }
+  .set-row-txt span {
+    font-size: 14.5px;
+  }
+  .dev-tray button {
+    min-height: 46px;
+    font-size: 14.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .set-rail button,
+  .upd-fill,
+  .dev-tray button {
+    transition: none;
+  }
+}

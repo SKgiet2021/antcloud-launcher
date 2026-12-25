@@ -1,0 +1,588 @@
+/* ————————————————————————————————————————————————————————————————————————————
+   Home · Fuel gauge — ported 1:1 from the selected design
+   (upload/nova-design/src/concepts/fuel-gauge.css), extended with the ready /
+   held / cooldown machine states the full product adds.
+   ———————————————————————————————————————————————————————————————————————————— */
+
+.fg-svg {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+.fg-track {
+  fill: none;
+  stroke: var(--rule-faint);
+  stroke-width: 8;
+}
+.fg-fuel {
+  fill: none;
+  stroke: var(--mint);
+  stroke-width: 8;
+  transition: stroke-dashoffset 250ms linear;
+}
+.fg-reserve {
+  fill: none;
+  stroke: var(--amber);
+  stroke-width: 2;
+}
+.fg-reserve-label {
+  fill: var(--ink-2);
+  font-family: var(--ff-body);
+  font-size: 14px;
+}
+.fg-tick {
+  stroke: var(--ink-4);
+  stroke-width: 1.5;
+}
+.fg-tick-major {
+  stroke: var(--ink-3);
+}
+.fg-tick-label {
+  fill: var(--ink-3);
+  font-family: var(--ff-mono);
+  font-size: 14px;
+  word-spacing: -0.34em;
+}
+.fg-needle {
+  transform-origin: 720px 448px;
+  transition: transform 250ms linear;
+}
+.fg-needle line {
+  stroke: var(--ink);
+  stroke-width: 2;
+}
+
+/* Spent sessions */
+.fg-wedge {
+  transition:
+    transform var(--dur-out) var(--ease-out),
+    opacity var(--dur-out) var(--ease-out);
+}
+/* During the opening sweep the tank is still filling; spent wedges and
+   projections would sit ahead of the needle, so they wait their turn. */
+.fg-gauge[data-sweeping] .fg-wedge,
+.fg-gauge[data-sweeping] .fg-proj,
+.fg-gauge[data-sweeping] .fg-proj-tick,
+.fg-gauge[data-sweeping] .fg-label {
+  opacity: 0 !important;
+}
+.fg-wedge path {
+  fill: none;
+  stroke: var(--plate-3);
+  stroke-width: 8;
+  transition: stroke var(--dur-out) var(--ease-out);
+}
+.fg-wedge-earlier path {
+  stroke: var(--plate-2);
+}
+.fg-wedge-live path {
+  stroke: var(--mint-faint);
+}
+/* Held minutes only take their colour when you ask; at rest the spent side is one quiet tone. */
+.fg-held {
+  stroke: var(--plate-3);
+  stroke-width: 8;
+  transition: stroke var(--dur-out) var(--ease-out);
+}
+.fg-leader {
+  stroke: var(--ink-4);
+  stroke-width: 1;
+  opacity: 0;
+  transition: opacity var(--dur-out) var(--ease-out);
+}
+.fg-gauge[data-open] .fg-wedge {
+  transform: translate(var(--dx), var(--dy));
+  transition: transform var(--dur-in) var(--ease-out) calc(var(--i) * 30ms);
+}
+.fg-gauge[data-open] .fg-wedge path {
+  stroke: var(--ink-4);
+}
+.fg-gauge[data-open] .fg-wedge-earlier path {
+  stroke: var(--plate-3);
+}
+.fg-gauge[data-open] .fg-wedge-live path {
+  stroke: var(--mint-deep);
+}
+.fg-gauge[data-open] .fg-held {
+  stroke: var(--amber-deep);
+}
+.fg-gauge[data-open] .fg-leader {
+  opacity: 1;
+  transition: opacity var(--dur-in) var(--ease-out) calc(var(--i) * 30ms + 60ms);
+}
+
+/* Projection */
+.fg-proj {
+  fill: none;
+  stroke: var(--mint-deep);
+  stroke-width: 8;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  opacity: 0;
+  transition:
+    stroke-dashoffset var(--dur-out) var(--ease-out),
+    opacity var(--dur-out) var(--ease-out);
+}
+.fg-proj-warn {
+  stroke: var(--amber);
+  stroke-width: 3;
+}
+.fg-proj-tick {
+  stroke: var(--ink-2);
+  stroke-width: 1.5;
+  opacity: 0;
+  transition: opacity var(--dur-out) var(--ease-out);
+}
+.fg-gauge[data-open] .fg-proj {
+  stroke-dashoffset: 0;
+  opacity: 1;
+  transition:
+    stroke-dashoffset var(--dur-throw) var(--ease-out) 40ms,
+    opacity var(--dur-out) var(--ease-out);
+}
+.fg-gauge[data-open] .fg-proj-tick {
+  opacity: 1;
+  transition: opacity var(--dur-in) var(--ease-out) 200ms;
+}
+
+/* The PC ring */
+.fg-core-base {
+  fill: none;
+  stroke: var(--rule);
+  stroke-width: 1.5;
+}
+.fg-core-lit path {
+  fill: none;
+  stroke: var(--mint);
+  stroke-width: 2.5;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  transition: stroke-dashoffset var(--dur-out) var(--ease-out);
+}
+.fg-core-lit path[data-on] {
+  stroke-dashoffset: 0;
+  transition: stroke-dashoffset var(--dur-in) var(--ease-out);
+}
+.fg-gauge[data-status='running'] .fg-core-lit,
+.fg-gauge[data-status='held'] .fg-core-lit {
+  animation: breathe var(--breath) var(--ease-in-out) infinite;
+}
+
+/* Readout */
+.fg-readout {
+  position: absolute;
+  left: 50%;
+  top: 334px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 14px 28px 12px;
+  border: 0;
+  border-radius: 20px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: center;
+}
+.fg-num-stack {
+  display: inline-grid;
+  place-items: center;
+}
+.fg-num-layer {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  opacity: 0;
+  transition: opacity 320ms var(--ease-out);
+}
+.fg-num-layer.is-visible {
+  opacity: 1;
+}
+.fg-num {
+  font-size: 96px;
+  font-weight: 300;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+/* Slot-window fade while the wheels spin, so only the leading digit is loud. */
+.fg-gauge[data-sweeping] .odo-digit {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    #000 18%,
+    #000 82%,
+    transparent 100%
+  );
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 82%, transparent 100%);
+}
+.fg-num-label {
+  margin-top: 8px;
+  font-size: 18px;
+  color: var(--ink-2);
+}
+.fg-sub {
+  margin-top: 4px;
+  font-size: 15px;
+  line-height: 1.4;
+  color: var(--ink-2);
+}
+.fg-sub-warn {
+  color: var(--amber);
+}
+.fg-status {
+  position: absolute;
+  top: 566px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 128px);
+  margin: 0;
+  padding: 8px 16px 9px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 999px;
+  background: var(--plate);
+  box-shadow: 0 10px 22px color-mix(in srgb, var(--board) 58%, transparent);
+  text-align: center;
+  font-size: 15px;
+  line-height: 1.35;
+  color: var(--ink-2);
+}
+.fg-on {
+  color: var(--mint);
+  font-weight: 500;
+}
+
+/* Unfolded labels */
+.fg-unfold {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  pointer-events: none;
+}
+.fg-label {
+  position: absolute;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 14px;
+  color: var(--ink-2);
+  opacity: 0;
+  transform: translate(var(--tx), -50%) translate(var(--ox), var(--oy));
+  transition:
+    opacity var(--dur-out) var(--ease-out),
+    transform var(--dur-out) var(--ease-out);
+}
+.fg-gauge[data-open] .fg-label {
+  opacity: 1;
+  transform: translate(var(--tx), -50%);
+  transition:
+    opacity var(--dur-in) var(--ease-out) calc(var(--i) * 30ms + 40ms),
+    transform var(--dur-in) var(--ease-out) calc(var(--i) * 30ms + 40ms);
+}
+.fg-l-min {
+  font-size: 15px;
+  color: var(--ink);
+}
+.fg-l-when {
+  margin-left: 6px;
+}
+.fg-l-held {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 10px;
+}
+.fg-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--amber-deep);
+}
+.fg-label-proj {
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  text-align: right;
+}
+.fg-p-main {
+  font-size: 15px;
+  color: var(--ink);
+}
+.fg-p-sub {
+  font-size: 14px;
+  line-height: 1.35;
+  color: var(--ink-2);
+}
+.fg-label-proj.is-warn .fg-p-main {
+  color: var(--amber);
+}
+
+/* Controls in the open base of the gauge */
+.fg-controls {
+  position: absolute;
+  top: 694px;
+  left: 0;
+  right: 0;
+  height: 160px;
+}
+.fg-switch {
+  position: absolute;
+  left: 674px;
+  top: 0;
+  width: 92px;
+  height: 148px;
+  padding: 0;
+  border: 1px solid var(--rule);
+  border-radius: 22px;
+  background: var(--plate);
+  box-shadow: 0 12px 28px color-mix(in srgb, var(--board) 58%, transparent);
+  touch-action: none;
+  transition:
+    border-color var(--dur-out) var(--ease-out),
+    background-color var(--dur-out) var(--ease-out),
+    box-shadow var(--dur-out) var(--ease-out);
+}
+.fg-switch[data-on] {
+  border-color: var(--mint-deep);
+  background: color-mix(in srgb, var(--mint-faint) 32%, var(--plate));
+  box-shadow:
+    0 0 0 4px color-mix(in srgb, var(--mint-faint) 70%, transparent),
+    0 14px 30px color-mix(in srgb, var(--board) 62%, transparent);
+}
+.fg-switch[aria-disabled='true'] {
+  cursor: default;
+  opacity: 0.58;
+}
+.fg-switch-slot {
+  position: absolute;
+  left: 38px;
+  top: 21px;
+  width: 14px;
+  height: 104px;
+  border-radius: 7px;
+  background: var(--ground);
+  box-shadow: inset 0 0 0 1px var(--rule-faint);
+  transition:
+    background-color var(--dur-out) var(--ease-out),
+    box-shadow var(--dur-out) var(--ease-out);
+}
+.fg-switch[data-on] .fg-switch-slot {
+  background: var(--mint-ink);
+  box-shadow: inset 0 0 0 1px var(--mint-deep);
+}
+.fg-switch-handle {
+  position: absolute;
+  left: 9px;
+  top: 85px;
+  width: 72px;
+  height: 40px;
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  background: var(--plate-3);
+  transition:
+    transform var(--dur-throw) var(--ease-out),
+    border-color var(--dur-out) var(--ease-out),
+    background-color var(--dur-out) var(--ease-out);
+}
+.fg-switch[data-on] .fg-switch-handle {
+  border-color: var(--mint);
+  background: var(--plate-2);
+}
+.fg-switch[data-dragging] .fg-switch-handle {
+  transition: none;
+}
+.fg-switch-grip {
+  position: absolute;
+  left: 21px;
+  top: 18px;
+  width: 28px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--ink-3);
+  transition: background-color var(--dur-in) var(--ease-out);
+}
+.fg-switch[data-on] .fg-switch-grip {
+  background: var(--mint);
+}
+.fg-switch:not([aria-disabled]):hover {
+  border-color: var(--mint);
+}
+.fg-switch:not([aria-disabled]):hover .fg-switch-handle {
+  border-color: var(--mint);
+  background: var(--plate-2);
+}
+.fg-switch:focus-visible {
+  outline-offset: 5px;
+}
+
+.fg-leave {
+  position: absolute;
+  left: 384px;
+  top: 26px;
+  width: 280px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 16px;
+  background: var(--plate);
+  box-shadow: 0 12px 28px color-mix(in srgb, var(--board) 58%, transparent);
+  color: inherit;
+}
+.fg-leave-title {
+  font-size: 13px;
+  line-height: 1.2;
+  color: var(--ink-2);
+  text-align: center;
+}
+.fg-leave .seg {
+  display: flex;
+  width: 100%;
+}
+.fg-leave .seg-opt {
+  flex: 1;
+  padding: 6px 8px;
+  font-size: 14px;
+  text-align: center;
+}
+
+.fg-caption {
+  position: absolute;
+  left: 792px;
+  top: 38px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  max-width: 460px;
+}
+.fg-caption-title {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-family: var(--ff-display);
+  font-size: 30px;
+  line-height: 1.15;
+  font-weight: 500;
+  color: var(--ink);
+  transition: color var(--dur-out) var(--ease-out);
+}
+.fg-caption-title:not(:disabled):hover {
+  color: var(--mint);
+}
+.fg-caption-sub {
+  font-size: 15px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+.fg-caption-sub a {
+  position: relative;
+  margin-left: 12px;
+  color: var(--mint);
+  text-underline-offset: 3px;
+  text-decoration-color: var(--mint-deep);
+}
+.fg-caption-sub a::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+.fg-caption-sub a:hover {
+  text-decoration-color: currentColor;
+}
+.fg-caption-sub .fg-caption-warn {
+  color: var(--amber);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fg-wedge,
+  .fg-gauge[data-open] .fg-wedge {
+    transform: none;
+    transition: none;
+  }
+  .fg-label,
+  .fg-gauge[data-open] .fg-label {
+    transform: translate(var(--tx), -50%);
+    transition: opacity 150ms linear;
+  }
+  .fg-proj,
+  .fg-gauge[data-open] .fg-proj {
+    stroke-dashoffset: 0;
+    transition: opacity 150ms linear;
+  }
+  .fg-core-lit path {
+    stroke-dashoffset: 0;
+    opacity: 0;
+    transition: opacity 150ms linear;
+  }
+  .fg-core-lit path[data-on] {
+    opacity: 1;
+  }
+  .fg-gauge[data-status='running'] .fg-core-lit,
+  .fg-gauge[data-status='held'] .fg-core-lit {
+    animation: none;
+  }
+  .fg-switch-handle,
+  .fg-needle,
+  .fg-fuel {
+    transition: none;
+  }
+}
+
+/* The rarely needed pages. */
+.fg-foot {
+  position: absolute;
+  left: 64px;
+  right: 64px;
+  bottom: 30px;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  z-index: 6;
+}
+
+/* The artboard scales down, so lift the smallest useful copy at compact
+   desktop widths without changing the fixed layout or motion. */
+@media (max-width: 900px) {
+  .fg-reserve-label,
+  .fg-tick-label {
+    font-size: 16px;
+  }
+  .fg-num-label {
+    font-size: 20px;
+  }
+  .fg-sub {
+    font-size: 17px;
+  }
+  .fg-status {
+    padding: 9px 18px 10px;
+    font-size: 17px;
+  }
+  .fg-label,
+  .fg-p-sub {
+    font-size: 16px;
+  }
+  .fg-l-min,
+  .fg-p-main {
+    font-size: 17px;
+  }
+  .fg-leave-title {
+    font-size: 15px;
+  }
+  .fg-leave .seg-opt {
+    font-size: 14px;
+  }
+  .fg-caption-title {
+    font-size: 32px;
+  }
+  .fg-caption-sub {
+    font-size: 17px;
+    line-height: 1.4;
+  }
+}

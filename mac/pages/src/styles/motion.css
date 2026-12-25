@@ -1,0 +1,202 @@
+/* ————————————————————————————————————————————————————————————————————————————
+   How things answer a hand. Every movement here follows a hover, a press or a
+   pick, runs once and stops, so nothing costs the graphics card while a stream
+   is open. Only transform, opacity and clip-path move. "Less motion" and the
+   Windows setting switch all of it off (tokens above, lib/nova/motion.ts).
+   ———————————————————————————————————————————————————————————————————————————— */
+
+/* ——— a press: it gives, a soft ring runs out from the finger, it springs back ——— */
+html :is(.btn, .rec-btn, .game-tile, .au-submit) {
+  position: relative;
+  overflow: clip;
+}
+html :is(.btn, .rec-btn, .game-tile, .au-submit)::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: currentColor;
+  opacity: 0;
+  pointer-events: none;
+}
+html :is(.btn, .rec-btn:not(.rec-btn-main)) {
+  transition:
+    scale var(--dur-spring) var(--spring),
+    border-radius var(--dur-spring) var(--spring),
+    background-color var(--dur-out) var(--ease-out),
+    border-color var(--dur-out) var(--ease-out),
+    color var(--dur-out) var(--ease-out),
+    opacity var(--dur-out) var(--ease-out);
+}
+html :is(.btn, .rec-btn):active:not(:disabled) {
+  scale: 0.955;
+  transition-duration: 90ms;
+}
+
+/* The main action catches the light once when it is approached. */
+html .btn-primary::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 46%;
+  background: linear-gradient(100deg, transparent, oklch(1 0 0 / 0.42), transparent);
+  transform: translateX(-120%);
+  pointer-events: none;
+}
+html .btn-primary:hover:not(:disabled)::before {
+  transform: translateX(340%);
+  transition: transform 620ms var(--ease-out);
+}
+
+/* Icons lean the way the button goes. */
+html .btn > svg {
+  transition:
+    translate var(--dur-spring) var(--spring),
+    scale var(--dur-spring) var(--spring);
+}
+html .btn:hover:not(:disabled) > svg:not(.lucide-loader-circle, .lucide-arrow-left, .lucide-arrow-right) {
+  scale: 1.15;
+}
+html .btn:hover:not(:disabled) > .lucide-arrow-left {
+  translate: -3px 0;
+}
+html .btn:hover:not(:disabled) > .lucide-arrow-right {
+  translate: 3px 0;
+}
+
+/* ——— switches: the knob stretches under the finger and snaps across ——— */
+html .sw-knob {
+  transition:
+    transform var(--dur-spring) var(--spring),
+    width var(--dur-out) var(--ease-out),
+    background-color var(--dur-out) var(--ease-out);
+}
+html .sw:active .sw-knob {
+  width: 21px;
+}
+html .sw[data-on]:active .sw-knob {
+  transform: translateX(13px);
+}
+
+/* ——— picks: one highlight that glides from the old choice to the new ——— */
+html :is(.seg, .page-tabs, .set-rail, .main-nav) {
+  isolation: isolate;
+}
+html :is(.seg-opt, .page-tabs .page-tab, .set-rail button, .main-nav a) {
+  position: relative;
+}
+html :is(.seg-on, .page-tabs .page-tab[data-on], .set-rail button[data-on], .main-nav a[aria-current='page']) {
+  background: none;
+}
+html :is(.seg-on, .page-tabs .page-tab[data-on], .set-rail button[data-on], .main-nav a[aria-current='page'])::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--pick, var(--plate-3));
+}
+.set-rail {
+  --pick: var(--plate);
+}
+.main-nav {
+  --pick: var(--plate-2);
+}
+
+/* ——— game tiles lift, their picture leans in ——— */
+html .game-tile {
+  transition:
+    translate var(--dur-spring) var(--spring),
+    scale var(--dur-spring) var(--spring),
+    border-color var(--dur-out) var(--ease-out);
+}
+html .game-tile img {
+  transition: scale var(--dur-spring) var(--spring);
+}
+html .game-tile:not([aria-disabled]):hover {
+  translate: 0 -4px;
+}
+html .game-tile:not([aria-disabled]):hover img {
+  scale: 1.05;
+}
+html .game-tile:not([aria-disabled]):active {
+  translate: 0 0;
+  scale: 0.96;
+  transition-duration: 90ms;
+}
+
+/* ——— the power lever: the handle reaches the way it can be thrown, then lands ——— */
+html .fg-switch-handle {
+  transition:
+    transform var(--dur-spring) var(--spring),
+    translate var(--dur-spring) var(--spring),
+    border-color var(--dur-out) var(--ease-out),
+    background-color var(--dur-out) var(--ease-out);
+}
+html .fg-switch:not([aria-disabled], [data-on], [data-dragging]):hover .fg-switch-handle {
+  translate: 0 -6px;
+}
+html .fg-switch[data-on]:not([aria-disabled], [data-dragging]):hover .fg-switch-handle {
+  translate: 0 6px;
+}
+html .fg-switch[data-dragging] .fg-switch-handle {
+  transition: none;
+}
+
+/* ——— folds open and close instead of jumping ——— */
+html .fold {
+  interpolate-size: allow-keywords;
+}
+html .fold::details-content {
+  height: 0;
+  overflow: clip;
+  opacity: 0;
+  transition:
+    height var(--dur-in) var(--ease-out),
+    opacity var(--dur-in) var(--ease-out),
+    content-visibility var(--dur-in) allow-discrete;
+}
+html .fold[open]::details-content {
+  height: auto;
+  opacity: 1;
+}
+
+/* ——— pop-ups come in from the edge and leave the same way ——— */
+html .toast {
+  animation: toast-in var(--dur-spring) var(--spring) both;
+}
+html .toast[data-leaving] {
+  animation: toast-out 180ms var(--ease-out) both;
+  pointer-events: none;
+}
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateX(48px);
+  }
+}
+@keyframes toast-out {
+  to {
+    opacity: 0;
+    transform: translateX(32px);
+  }
+}
+html .modal {
+  animation: modal-in var(--dur-spring) var(--spring) both;
+}
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.96);
+  }
+}
+
+/* The running recording, readable from every page. */
+.nav-rec {
+  min-width: 8ch;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--danger);
+}

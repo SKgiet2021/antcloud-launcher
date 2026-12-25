@@ -1,0 +1,56 @@
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.Wpf;
+
+namespace AntcloudClone.Desktop;
+
+public partial class MainWindow : Window
+{
+    private const string BridgeScript = """
+        (function () {
+          if (window.nova) return;
+          const pending = new Map();
+          const handlers = new Map();
+          let nextId = 1;
+
+          window.chrome.webview.addEventListener('message', (event) => {
+            const message = event.data;
+            if (!message || typeof message !== 'object') return;
+            if (message.__nova_response) {
+              const entry = pending.get(message.id);
+              if (!entry) return;
+              pending.delete(message.id);
+              if (message.error) entry.reject(new Error(String(message.error)));
+              else entry.resolve(message.result);
+              return;
+            }
+            if (message.__nova_event) {
+              const list = handlers.get(message.event);
+              if (!list) return;
+              for (const handler of list.slice()) {
+                try { handler(message.payload); } catch (error) { console.error(error); }
+              }
+            }
+          });
+
+          window.nova = {
+            invoke(method, payload) {
+              return new Promise((resolve, reject) => {
+                const id = nextId++;
+                pending.set(id, { resolve, reject });
+                window.chrome.webview.postMessage({ __nova_call: true, id, method, payload });
+              });
+            },
+            on(event, handler) {
+              const list = handlers.get(event) || [];
+              list.push(handler);
+              handlers.set(event, list);
+              return () => {
+                const current = handlers.get(event) || [];
+                handlers.set(event, current.filter((h) => h !== handler));
+              };
+            }
+          };
+        })();
+        """;
+
+    private readonly bool _devTools;

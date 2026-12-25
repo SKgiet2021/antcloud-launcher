@@ -1,0 +1,327 @@
+/* ————————————————————————————————————————————————————————————————————————————
+   Streaming — the control panel. No video here: the external client renders
+   the picture; this is mission control for the live session.
+   ———————————————————————————————————————————————————————————————————————————— */
+
+.stream-grid {
+  position: absolute;
+  inset: 130px 64px 112px;
+  display: grid;
+  grid-template-columns: 400px 1fr;
+  gap: 64px;
+  align-content: start;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 12px;
+  scrollbar-gutter: stable;
+}
+
+.stream-left {
+  display: grid;
+  gap: 0;
+  align-content: start;
+}
+
+.stream-clock {
+  font: 300 74px/1 var(--ff-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  letter-spacing: -0.02em;
+}
+.stream-clock-label {
+  margin: 8px 0 0;
+}
+
+.mini-fuel {
+  margin-top: 34px;
+}
+.mini-fuel-bar {
+  position: relative;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--rule-faint);
+  overflow: hidden;
+}
+.mini-fuel-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 4px;
+  background: var(--mint);
+  transition: width 250ms linear;
+}
+.mini-fuel-num {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.mini-fuel-num b {
+  font: 300 30px/1 var(--ff-mono);
+  font-weight: 300;
+  color: var(--ink);
+}
+.mini-fuel-low .mini-fuel-fill {
+  background: var(--amber);
+}
+.mini-fuel-low .mini-fuel-num b {
+  color: var(--amber);
+}
+
+.ka-risk {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: min(640px, 100%);
+  margin-top: 20px;
+  padding: 14px 16px;
+  text-align: left;
+  background: var(--amber-faint);
+  border: 1px solid var(--amber-deep);
+  border-radius: 14px;
+}
+
+/* The danger has passed; what is left is only the reason. */
+.ka-risk-over {
+  background: transparent;
+  border-color: var(--rule);
+}
+
+.ka-risk-over .ka-risk-title {
+  color: var(--ink);
+}
+
+.ka-risk-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--amber);
+}
+
+.ka-risk-body {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+.leave-scrim {
+  z-index: 90;
+}
+
+.leave-dialog {
+  width: min(460px, calc(100vw - 40px));
+  padding: 28px 30px;
+}
+
+.leave-title {
+  margin: 0;
+  font-family: var(--ff-display);
+  font-weight: 500;
+  font-size: 24px;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.leave-body {
+  margin: 10px 0 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+.leave-remember {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 18px;
+  font-size: 13.5px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.leave-remember input {
+  accent-color: var(--mint);
+  width: 16px;
+  height: 16px;
+}
+
+.leave-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 22px;
+}
+
+.stream-actions {
+  display: grid;
+  gap: 10px;
+  margin-top: 36px;
+  justify-items: start;
+}
+.stream-stop-key {
+  margin-top: 4px;
+}
+
+/* It comes and goes with the connection, so it sits where nothing is under it
+   or after it: never on the numbers it speaks of. */
+.stream-left .stream-offer {
+  position: static;
+  flex-wrap: wrap;
+  margin-top: 24px;
+  padding: 14px 16px;
+}
+.stream-offer .banner-body {
+  flex: 1 0 100%;
+}
+.stream-offer .btn {
+  margin-left: 0;
+}
+
+.stream-right {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 22px;
+  align-content: start;
+}
+
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border-top: 1px solid var(--rule-faint);
+}
+.metric {
+  padding: 16px 18px 14px;
+  border-bottom: 1px solid var(--rule-faint);
+  border-right: 1px solid var(--rule-faint);
+}
+.metric:nth-child(3n) {
+  border-right: 0;
+}
+.metric b {
+  display: block;
+  font: 300 24px/1.1 var(--ff-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 300;
+  color: var(--ink);
+}
+.metric b small {
+  font-size: 13px;
+  color: var(--ink-3);
+  margin-left: 4px;
+}
+.metric.hot b {
+  color: var(--amber);
+}
+
+.spark-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 32px;
+  margin-top: 20px;
+}
+.spark-card {
+  min-width: 0;
+}
+.spark-card svg {
+  max-width: 100%;
+}
+.spark-title {
+  margin: 0 0 6px;
+  font-size: 14px;
+  color: var(--ink-2);
+}
+.spark-title .lab {
+  margin-left: 6px;
+}
+.clip-input-row {
+  display: flex;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.stream-sec-title {
+  margin: 0;
+  font-size: 15px;
+  color: var(--ink);
+}
+
+.mission-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px 24px;
+}
+.mission-stat {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.mission-stat b {
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.stream-ip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+/* The verdict on the connection leads; the numbers under it are the proof. */
+.lag-hints {
+  margin-bottom: 14px;
+  padding-left: 14px;
+  border-left: 2px solid var(--amber);
+}
+.lag-hints[data-good] {
+  border-left-color: var(--mint);
+}
+.lag-hints p {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+/* Things looked at once in a while stay folded. */
+.fold {
+  border-bottom: 1px solid var(--rule-faint);
+}
+.fold summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 0;
+  font-size: 15px;
+  color: var(--ink-2);
+  cursor: pointer;
+  list-style: none;
+}
+.fold summary::-webkit-details-marker {
+  display: none;
+}
+.fold summary::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--dur-out) var(--ease-out);
+}
+.fold[open] summary::before {
+  transform: rotate(45deg);
+}
+.fold summary:hover {
+  color: var(--ink);
+}
+.fold > div {
+  padding: 4px 0 20px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fold summary::before {
+    transition: none;
+  }
+}

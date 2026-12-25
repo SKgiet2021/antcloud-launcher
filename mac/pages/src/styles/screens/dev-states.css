@@ -1,0 +1,265 @@
+/* ————————————————————————————————————————————————————————————————————————————
+   Dev states — the hidden matrix. One scroll region above the fixed footer;
+   the previews and the screenshot checklist sit in a two-column card row
+   that wraps when the artboard is squeezed. Every value is a token.
+   ———————————————————————————————————————————————————————————————————————————— */
+
+.devx-wrap {
+  position: absolute;
+  inset: 150px 64px 118px;
+  min-height: 0;
+}
+
+/* The page itself scrolls — never the footer region. */
+.devx-scroll {
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 10px;
+  padding-bottom: 6px;
+  scrollbar-gutter: stable;
+}
+
+/* ——— header ——— */
+.devx-head {
+  max-width: 760px;
+}
+.devx-kicker {
+  font: 500 11.5px/1.4 var(--ff-mono);
+  letter-spacing: 0.13em;
+  color: var(--ink-4);
+  margin: 0 0 6px;
+}
+.devx-title {
+  font-family: var(--ff-display);
+  font-weight: 500;
+  font-size: 24px;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  margin: 0;
+}
+.devx-sub {
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink-3);
+  margin: 8px 0 0;
+  max-width: 640px;
+}
+.devx-hostnote {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 0;
+  font: 400 12px/1.5 var(--ff-mono);
+  color: var(--ink-4);
+  word-spacing: -0.34em;
+}
+
+/* ——— control groups: a label rail + wrapping buttons, one row per group ——— */
+.devx-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 10px 20px;
+  margin-top: 18px;
+}
+.devx-group .devx-kicker {
+  flex: 0 0 148px;
+  margin: 0;
+  padding-top: 9px;
+}
+.devx-btns {
+  flex: 1 1 520px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.devx-btns .btn {
+  min-height: 32px;
+  padding-inline: 12px;
+  white-space: nowrap;
+}
+
+/* ——— two preview cards ——— */
+.devx-panels {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 20px;
+  margin-top: 22px;
+}
+.devx-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--plate);
+  border: 1px solid var(--rule-faint);
+  border-radius: 16px;
+  padding: 16px 18px;
+}
+/* The left card stays a readable width; the checklist takes the rest. */
+.devx-panel-preview {
+  flex: 1 1 300px;
+  max-width: 400px;
+}
+.devx-panel-shots {
+  flex: 999 1 520px;
+}
+.devx-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 14px;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--rule-faint);
+}
+.devx-panel-head .devx-kicker {
+  margin: 0;
+}
+.devx-panel-meta {
+  font-size: 11px;
+  color: var(--ink-4);
+  white-space: nowrap;
+}
+
+/* ——— tray preview ——— */
+.devx-tray {
+  width: 100%;
+  max-width: 330px;
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  background: var(--ground);
+  overflow: hidden;
+}
+.devx-tray-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--rule-faint);
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.devx-tray button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: none;
+  color: var(--ink-2);
+  font: 400 12.5px/1.4 var(--ff-body);
+  padding: 9px 12px;
+  transition:
+    background-color var(--dur-out) var(--ease-out),
+    color var(--dur-out) var(--ease-out);
+}
+.devx-tray button + button {
+  border-top: 1px solid var(--rule-faint);
+}
+.devx-tray button:hover {
+  background: var(--plate-2);
+  color: var(--ink);
+}
+
+/* ——— notification previews ——— */
+.devx-notif-label {
+  margin: 16px 0 0;
+  font: 500 10.5px/1.4 var(--ff-mono);
+  letter-spacing: 0.13em;
+  color: var(--ink-4);
+}
+.devx-notifs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  max-width: 330px;
+}
+.devx-notif {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 12px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 11px;
+  background: var(--ground);
+  color: var(--ink-2);
+  font: 400 12.5px/1.4 var(--ff-body);
+}
+.devx-notif[data-tone="mint"] {
+  border-color: var(--mint-deep);
+}
+.devx-notif[data-tone="amber"] {
+  border-color: var(--amber-deep);
+}
+
+/* ——— screenshot / route checklist ——— */
+.devx-shots {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 330px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  margin: 0 -8px;
+  padding: 0 8px;
+}
+.devx-shot-group + .devx-shot-group {
+  margin-top: 12px;
+}
+.devx-shot-group-title {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0;
+  padding: 4px 0 5px;
+  background: var(--plate);
+  font: 500 10.5px/1.4 var(--ff-mono);
+  letter-spacing: 0.12em;
+  color: var(--mint);
+  text-transform: uppercase;
+}
+.devx-shot-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.devx-shot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 18px;
+  margin: 0 -8px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--rule-faint);
+  border-radius: 7px;
+  transition: background-color var(--dur-out) var(--ease-out);
+}
+.devx-shot-group .devx-shot:last-child {
+  border-bottom: 0;
+}
+.devx-shot:hover {
+  background: var(--plate-2);
+}
+.devx-shot-route {
+  flex: 0 1 auto;
+  font-family: var(--ff-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  word-spacing: -0.34em;
+  overflow-wrap: anywhere;
+}
+.devx-shot-note {
+  flex: 0 1 auto;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-4);
+  text-align: right;
+}

@@ -1,0 +1,179 @@
+﻿<Window x:Class="AntcloudClone.Desktop.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="Antcloud — personal cloud PC"
+        Width="1440" Height="940"
+        MinWidth="1280" MinHeight="840"
+        Background="#0B0F14"
+        Icon="Assets/antcloud.ico"
+        WindowStyle="None"
+        ResizeMode="CanResize"
+        WindowStartupLocation="CenterScreen"
+        StateChanged="OnWindowStateChanged">
+    <shell:WindowChrome.WindowChrome>
+        <shell:WindowChrome CaptionHeight="0"
+                            ResizeBorderThickness="6"
+                            GlassFrameThickness="0"
+                            CornerRadius="0"
+                            UseAeroCaptionButtons="False" />
+    </shell:WindowChrome.WindowChrome>
+
+    <Window.Resources>
+        <Style x:Key="CaptionButton" TargetType="Button">
+            <Setter Property="Width" Value="46" />
+            <Setter Property="Height" Value="40" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="#8792A1" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Chrome" Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Chrome" Property="Background" Value="#111820" />
+                                <Setter Property="Foreground" Value="#82E8E0" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Chrome" Property="Background" Value="#1B2630" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="CloseButton" TargetType="Button" BasedOn="{StaticResource CaptionButton}">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Chrome" Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Chrome" Property="Background" Value="#C42B1C" />
+                                <Setter Property="Foreground" Value="#FFFFFF" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Chrome" Property="Background" Value="#A3261A" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="40" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <Border Grid.Row="0"
+                Background="#0B0F14"
+                BorderThickness="0"
+                MouseLeftButtonDown="OnTitleBarMouseDown">
+            <Grid>
+                <StackPanel Orientation="Horizontal"
+                            VerticalAlignment="Center"
+                            Margin="14,0,0,0">
+                    <Image Source="Assets/antcloud-mark.png"
+                           Width="21"
+                           Height="21"
+                           RenderOptions.BitmapScalingMode="HighQuality">
+                        <Image.Effect>
+                            <DropShadowEffect Color="#EF4444"
+                                              BlurRadius="14"
+                                              ShadowDepth="0"
+                                              Opacity="0.68" />
+                        </Image.Effect>
+                    </Image>
+                    <TextBlock Text="ANTCLOUD"
+                               Margin="10,0,0,0"
+                               VerticalAlignment="Center"
+                               FontFamily="Segoe UI"
+                               FontSize="11.5"
+                               FontWeight="SemiBold"
+                               Foreground="#D7DEE7" />
+                    <TextBlock Text="personal cloud PC"
+                               Margin="12,0,0,0"
+                               VerticalAlignment="Center"
+                               FontFamily="Segoe UI"
+                               FontSize="10.5"
+                               Foreground="#5C6673" />
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button x:Name="BackButton"
+                            Style="{StaticResource CaptionButton}"
+                            ToolTip="Back"
+                            AutomationProperties.Name="Back"
+                            Click="OnBackClick">
+                        <Path Width="13"
+                              Height="12"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.2"
+                              StrokeStartLineCap="Round"
+                              StrokeEndLineCap="Round"
+                              StrokeLineJoin="Round"
+                              Data="M 12,6 H 1 M 6,1 L 1,6 L 6,11" />
+                    </Button>
+                    <Border Width="1"
+                            Height="16"
+                            Background="#1B2630"
+                            Margin="5,0"
+                            VerticalAlignment="Center" />
+                    <Button x:Name="MinimizeButton"
+                            Style="{StaticResource CaptionButton}"
+                            ToolTip="Minimize"
+                            Click="OnMinimizeClick">
+                        <Path Width="12"
+                              Height="10"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1"
+                              StrokeStartLineCap="Round"
+                              StrokeEndLineCap="Round"
+                              StrokeLineJoin="Round"
+                              Data="M 1,2 L 6,8 L 11,2" />
+                    </Button>
+                    <Button x:Name="MaximizeButton"
+                            Style="{StaticResource CaptionButton}"
+                            ToolTip="Maximize"
+                            Click="OnMaximizeClick">
+                        <Path x:Name="MaximizeIcon"
+                              Width="11"
+                              Height="11"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1"
+                              StrokeStartLineCap="Round"
+                              StrokeEndLineCap="Round"
+                              StrokeLineJoin="Round"
+                              Data="M 0,3 V 0 H 3 M 8,0 H 11 V 3 M 11,8 V 11 H 8 M 3,11 H 0 V 8" />
+                    </Button>
+                    <Button Style="{StaticResource CloseButton}"
+                            ToolTip="Close"
+                            Click="OnCloseClick">
+                        <Path Width="12"
+                              Height="12"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1"
+                              StrokeStartLineCap="Round"
+                              StrokeEndLineCap="Round"
+                              Data="M 1,1 L 4.5,4.5 M 7.5,7.5 L 11,11 M 11,1 L 7.5,4.5 M 4.5,7.5 L 1,11" />
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <wv2:WebView2 x:Name="Web"
+                      Grid.Row="1"
+                      HorizontalAlignment="Stretch"
+                      VerticalAlignment="Stretch" />
+    </Grid>
+</Window>

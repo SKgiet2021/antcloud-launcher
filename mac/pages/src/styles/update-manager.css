@@ -1,0 +1,35 @@
+/* Narrowly scoped styling for the nonblocking startup update notice. */
+.update-notice {
+  position: fixed;
+  top: 96px;
+  left: 64px;
+  right: 64px;
+  z-index: 60;
+  flex-wrap: wrap;
+}
+.update-notice.banner-update {
+  background: var(--plate);
+}
+/* Under the Mac title bar, clear of the page heading and other banners. */
+body:has(.nova-viewport[data-mac]) .update-notice {
+  top: 58px;
+}
+body:has(.nova-frame .banner) .update-notice {
+  display: none;
+}
+
+.update-notice .banner-body {
+  flex: 1 1 360px;
+  min-width: 0;
+}
+
+.update-notice .banner-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.update-notice .banner-actions .btn {
+  margin-left: 0;
+}

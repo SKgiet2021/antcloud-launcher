@@ -1,0 +1,714 @@
+/* ————————————————————————————————————————————————————————————————————————————
+   Flow screens — login, preflight, booting, ready, connecting, keep-alive,
+   cooldown, errors. One grammar: centered composition, hairline rules, mono
+   figures, the gauge's ring language wherever time counts down.
+   ———————————————————————————————————————————————————————————————————————————— */
+
+.flow-center {
+  position: absolute;
+  inset: 120px 64px 110px;
+  display: grid;
+  place-items: center;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.flow-col {
+  width: min(560px, 100%);
+}
+
+.flow-title {
+  font-family: var(--ff-display);
+  font-weight: 500;
+  font-size: 30px;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  margin: 0;
+}
+.flow-sub {
+  text-wrap: balance;
+  font-size: 14.5px;
+  color: var(--ink-3);
+  margin: 8px 0 0;
+  line-height: 1.55;
+}
+.flow-warnline {
+  font-size: 13px;
+  color: var(--amber);
+  margin: 8px 0 0;
+}
+
+/* ——— login ——— */
+.auth-wrap {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: 1fr 440px;
+  gap: 90px;
+  padding: 200px 110px 120px;
+  align-items: center;
+}
+.auth-h {
+  font-family: var(--ff-display);
+  font-weight: 500;
+  font-size: 44px;
+  line-height: 1.12;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  margin: 0;
+}
+.auth-sub {
+  font-size: 15px;
+  color: var(--ink-3);
+  margin: 18px 0 0;
+  line-height: 1.6;
+  max-width: 420px;
+}
+.auth-panel {
+  background: var(--ground);
+  border: 1px solid var(--rule-faint);
+  border-radius: 20px;
+  padding: 26px 28px;
+}
+.auth-tabs {
+  display: flex;
+  gap: 2px;
+  background: var(--board);
+  border: 1px solid var(--rule-faint);
+  border-radius: 12px;
+  padding: 3px;
+  margin-bottom: 18px;
+}
+.auth-tab {
+  flex: 1;
+  min-height: 36px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  font: 500 14px/1 var(--ff-body);
+  padding: 10px 0;
+  border-radius: 9px;
+  transition:
+    background-color var(--dur-out) var(--ease-out),
+    color var(--dur-out) var(--ease-out);
+}
+.auth-tab:hover {
+  color: var(--ink);
+}
+.auth-tab[data-on] {
+  background: var(--plate-3);
+  color: var(--ink);
+}
+.auth-field {
+  margin-bottom: 14px;
+}
+.auth-hint {
+  font-size: 12.5px;
+  color: var(--ink-3);
+  margin: 14px 0 0;
+  line-height: 1.6;
+}
+.auth-ghostlines {
+  margin: 18px 0 0;
+  display: grid;
+  gap: 8px;
+}
+.auth-ghost {
+  height: 12px;
+  border-radius: 6px;
+  background: var(--plate);
+  overflow: hidden;
+  position: relative;
+}
+.auth-ghost::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, var(--plate-3), transparent);
+  animation: ghost 1.1s var(--ease-in-out) infinite;
+}
+@keyframes ghost {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+/* ——— preflight ——— */
+.chk-list {
+  display: grid;
+  gap: 0;
+  border-top: 1px solid var(--rule-faint);
+}
+.chk {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 15px 2px;
+  border-bottom: 1px solid var(--rule-faint);
+}
+.chk-name {
+  width: 190px;
+  font-size: 14.5px;
+  color: var(--ink);
+  flex: none;
+}
+.chk-note {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+.chk-state {
+  margin-left: auto;
+  font: 400 13px/1.4 var(--ff-mono);
+  color: var(--ink-3);
+  white-space: nowrap;
+  word-spacing: -0.34em;
+}
+.chk-state[data-ok] {
+  color: var(--mint);
+}
+.chk-state[data-bad] {
+  color: var(--amber);
+}
+.chk-fix {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  margin: -4px -6px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  font: 400 14px/1.2 var(--ff-mono);
+  color: var(--amber);
+  transition: color var(--dur-out) var(--ease-out), background-color var(--dur-out) var(--ease-out);
+}
+.chk-fix:hover {
+  color: var(--ink);
+  background: var(--plate);
+}
+.pref-grid {
+  position: absolute;
+  inset: 150px 64px 130px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 72px;
+  align-content: start;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.spec-list {
+  display: grid;
+  gap: 0;
+}
+.spec-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--rule-faint);
+  font-size: 13.5px;
+}
+.spec-row .lab {
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+/* ——— booting / connecting ——— */
+.hist-empty {
+  display: grid;
+  justify-items: center;
+  max-width: 460px;
+  text-align: center;
+}
+.hist-empty .btn {
+  margin-top: 26px;
+  text-decoration: none;
+}
+.boot-wrap {
+  position: absolute;
+  inset: 112px 0 76px;
+  display: grid;
+  place-items: center;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.boot-col {
+  width: 620px;
+  display: grid;
+  justify-items: center;
+}
+.boot-ring {
+  margin-bottom: 34px;
+}
+.boot-lines {
+  width: max-content;
+  margin: 22px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 9px;
+}
+.boot-line {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--ink-4);
+  transition: color var(--dur-out) var(--ease-out);
+}
+.boot-line .boot-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--ink-4);
+  flex: none;
+  align-self: center;
+}
+.boot-line[data-active] {
+  color: var(--amber);
+}
+.boot-line[data-active] .boot-dot {
+  background: var(--amber);
+  animation: breathe 1.2s var(--ease-in-out) infinite;
+}
+.boot-line[data-done] {
+  color: var(--ink-3);
+}
+.boot-line[data-done] .boot-dot {
+  background: var(--mint);
+}
+
+.boot-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 14px 26px;
+  margin-top: 30px;
+  font-size: 13.5px;
+  color: var(--ink-3);
+}
+.boot-meta b {
+  font: 500 15px/1 var(--ff-mono);
+  color: var(--ink);
+  font-weight: 500;
+}
+.boot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 34px;
+}
+
+/* ——— ready ——— */
+.ready-col {
+  width: min(640px, 100%);
+  display: grid;
+  justify-items: center;
+  text-align: center;
+}
+.ready-count {
+  font: 300 64px/1 var(--ff-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.ready-chips {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: center;
+  margin-top: 26px;
+}
+.ready-choice {
+  display: grid;
+  gap: 8px;
+  margin-top: 18px;
+}
+.ready-choice-row {
+  display: grid;
+  grid-template-columns: 110px auto;
+  align-items: center;
+  gap: 12px;
+}
+.ready-choice .seg {
+  justify-self: start;
+}
+.ready-choice .seg-opt:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.ready-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 30px;
+  align-items: center;
+}
+.ready-ka {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 18px;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+/* Microphone switch beside the running stream */
+.mic-switch {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  margin-top: 28px;
+}
+.mic-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.mic-switch-title {
+  font-size: 15px;
+  color: var(--ink);
+}
+.mic-switch-note {
+  max-width: 44ch;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+.mic-switch[data-hearing] .mic-switch-note {
+  color: var(--mint);
+}
+.mic-switch[data-state='error'] .mic-switch-note {
+  color: var(--amber);
+}
+
+/* ——— keep-alive: optional second display ——— */
+.second-display {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-top: 18px;
+}
+.stream-left .second-display {
+  align-items: flex-start;
+  margin-left: -10px;
+}
+.ka-picture {
+  margin: 16px 0 0;
+  font-size: 14px;
+  color: var(--ink-3);
+}
+.ka-picture a {
+  margin-left: 12px;
+  color: var(--mint);
+  text-underline-offset: 3px;
+  text-decoration-color: var(--mint-deep);
+}
+.ka-picture a:hover {
+  text-decoration-color: currentColor;
+}
+.second-display-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+.second-display-note.is-error {
+  color: var(--danger);
+}
+
+/* ——— ready: recommended profile ——— */
+.ready-rec {
+  width: min(580px, 100%);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+  margin-top: 24px;
+  padding: 12px 16px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 14px;
+  text-align: left;
+  animation: nova-rise var(--dur-in) var(--ease-out) both;
+}
+.ready-rec-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.ready-rec-name {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 3px 0 0;
+  font-size: 14px;
+  color: var(--ink);
+}
+.ready-rec-reason {
+  margin: 3px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+.ready-rec-side {
+  display: grid;
+  gap: 8px;
+  justify-items: end;
+  flex: none;
+}
+.ready-rec-ok {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--mint);
+  white-space: nowrap;
+}
+.ready-rec-actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* ——— keep-alive ——— */
+.ka-pilot {
+  position: relative;
+  width: 84px;
+  height: 84px;
+  border-radius: 50%;
+  border: 2px solid var(--amber);
+  display: grid;
+  place-items: center;
+  margin-bottom: 26px;
+}
+.ka-pilot::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border: 2px solid var(--amber);
+  border-radius: 50%;
+  animation: fg-pilot var(--breath) var(--ease-out) infinite;
+}
+.ka-pilot > span {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+.ka-stats {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 20px 46px;
+  margin-top: 26px;
+}
+.ka-stat {
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+  text-align: center;
+}
+.ka-stat b {
+  font: 300 30px/1 var(--ff-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 300;
+  color: var(--ink);
+}
+
+/* ——— cooldown ——— */
+.cool-note {
+  margin-top: 12px;
+  font-size: 14.5px;
+  color: var(--ink-3);
+  text-align: center;
+  max-width: 420px;
+  line-height: 1.6;
+}
+
+/* ——— errors ——— */
+.err-center {
+  grid-template-columns: 620px 260px;
+  justify-content: center;
+  gap: 48px;
+}
+.err-col {
+  width: min(620px, 100%);
+}
+/* The drawing ends at her waist, so it fades out instead of being cut. */
+.err-vega {
+  width: 260px;
+  mask-image: linear-gradient(#000 70%, transparent 96%);
+}
+.err-ref {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink-4);
+  margin: 28px 0 0;
+}
+.err-title {
+  font-family: var(--ff-display);
+  font-weight: 500;
+  font-size: 34px;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  margin: 12px 0 0;
+}
+.err-body {
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--ink-2);
+  margin: 14px 0 0;
+  max-width: 560px;
+}
+.err-detail {
+  font: 400 13px/1.5 var(--ff-mono);
+  color: var(--ink-3);
+  margin: 16px 0 0;
+  word-spacing: -0.34em;
+}
+.err-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 28px;
+}
+
+/* ——— global layer: offline banner, F1 cheatsheet ——— */
+/* Without a network the other notices cannot be acted on, so this one takes
+   their place. Lower down it would cover the dial. */
+body:has(.banner-offline) .banner:not(.banner-offline) {
+  visibility: hidden;
+}
+body:has(.nova-viewport[data-mac]) .banner-offline {
+  top: 60px;
+}
+/* The sign-in page has no menu, so the notice fits in the title bar. */
+body:has(.nova-viewport[data-mac] .au) .banner-offline {
+  top: 7px;
+  left: 96px;
+  right: 24px;
+}
+.modal-hk {
+  width: 1120px;
+}
+.hk-cols {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 56px;
+  align-items: start;
+  margin-top: 22px;
+}
+
+/* ——— cooldown: the session receipt ——— */
+.receipt {
+  width: min(420px, 100%);
+  margin-top: 26px;
+  text-align: left;
+  background: var(--ground);
+  border: 1px solid var(--rule-faint);
+  border-radius: 14px;
+  padding: 14px 18px 8px;
+}
+.receipt-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 8px 0;
+  border-bottom: 1px dashed var(--rule-faint);
+}
+.receipt-row:last-child {
+  border-bottom: 0;
+}
+.receipt-row .lab {
+  margin: 0;
+}
+.receipt-row b {
+  font-weight: 500;
+  color: var(--ink);
+}
+.receipt-total {
+  color: var(--mint);
+}
+
+@media (max-width: 1320px), (max-height: 760px) {
+  .chk-state,
+  .second-display-note,
+  .ready-rec-reason,
+  .ready-rec-ok,
+  .err-ref,
+  .err-detail,
+  .auth-hint {
+    font-size: 13.5px;
+  }
+
+  .chk-name {
+    font-size: 15px;
+  }
+  .auth-tab {
+    min-height: 40px;
+  }
+  .chk-fix {
+    min-height: 36px;
+    font-size: 14px;
+  }
+}
+
+@media (max-width: 960px), (max-height: 660px) {
+  .chk-note,
+  .chk-state,
+  .second-display-note,
+  .ready-rec-reason,
+  .ready-rec-ok,
+  .err-ref,
+  .err-detail,
+  .auth-hint {
+    font-size: 14.5px;
+  }
+  .chk-fix {
+    font-size: 14px;
+  }
+  .chk-fix,
+  .auth-tab {
+    min-height: 44px;
+  }
+  .chk-name {
+    font-size: 15.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .auth-ghost::after,
+  .boot-line[data-active] .boot-dot,
+  .ka-pilot::after,
+  .ready-rec {
+    animation: none;
+  }
+  .auth-tab,
+  .chk-fix,
+  .boot-line {
+    transition: none;
+  }
+}
+
+/* ——— Ready fit: keep the full action row visible; extra states may scroll ——— */
+.launch-body .ready-col .ready-chips {
+  margin-top: 16px;
+}
+.launch-body .ready-col .ready-actions {
+  margin-top: 18px;
+}
+.launch-body .ready-col .ready-ka {
+  margin-top: 12px;
+}
+.launch-body .ready-rec {
+  margin-top: 14px;
+  padding: 10px 14px;
+  gap: 8px 16px;
+}

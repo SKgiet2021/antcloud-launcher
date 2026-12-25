@@ -1,0 +1,398 @@
+/* ————————————————————————————————————————————————————————————————————————————
+   Antcloud design tokens — ported 1:1 from the selected design
+   (upload/nova-design/src/index.css · Fuel Gauge concept).
+   Every colour and face in Antcloud comes from this block. No hardcoded colors
+   anywhere else.
+   ———————————————————————————————————————————————————————————————————————————— */
+
+:root {
+  color-scheme: dark;
+
+  /* Neutral dark surfaces, tinted toward the mint hue (183) at very low chroma. */
+  --board: oklch(0.142 0.006 183);
+  --ground: oklch(0.178 0.007 183);
+  --plate: oklch(0.205 0.008 183);
+  --plate-2: oklch(0.238 0.009 183);
+  --plate-3: oklch(0.29 0.01 183);
+  --rule-faint: oklch(0.255 0.009 183);
+  --rule: oklch(0.335 0.011 183);
+  --ink: oklch(0.955 0.005 183);
+  --ink-2: oklch(0.83 0.008 183);
+  --ink-3: oklch(0.78 0.012 183);
+  --ink-4: oklch(0.69 0.012 183);
+
+  /* The one accent. */
+  --mint: #3dd6c4;
+  --mint-bright: oklch(0.78 0.11 183);
+  --mint-deep: oklch(0.56 0.09 183);
+  --mint-faint: oklch(0.33 0.045 183);
+  --mint-ink: oklch(0.21 0.035 183);
+
+  /* Warnings only: minutes at risk. */
+  --amber: oklch(0.82 0.135 76);
+  --amber-deep: oklch(0.6 0.105 70);
+  --amber-faint: oklch(0.34 0.055 70);
+
+  /* VEGA — the operator mascot. Her sticker art ships as pre-cut PNGs in
+     /public/vega/cut (see scripts/vega-*.ts); she needs no pigment tokens. */
+
+  /* Errors only. */
+  --danger: oklch(0.68 0.17 30);
+  --danger-deep: oklch(0.5 0.12 30);
+  --danger-faint: oklch(0.32 0.055 30);
+
+  /* Liquid Glass chrome layer — translucent takes on the surfaces.
+     The glass is the chrome, never the content: floating panels, veils on
+     controls. Content plates and tables stay solid. */
+  --glass-veil: oklch(0.235 0.009 183 / 0.5);
+  --glass-panel: oklch(0.2 0.008 183 / 0.62);
+  --glass-hero: oklch(0.178 0.007 183 / 0.55);
+  --glass-amber: oklch(0.34 0.055 70 / 0.52);
+
+  --ff-display: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+  --ff-body: 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --ff-mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+
+  /* Motion: transitions sit between 180 and 260 ms, ease-out. Only things a person
+     presses, throws or picks may use the spring, which settles just past its mark. */
+  --spring: linear(0, 0.116, 0.36, 0.618, 0.829, 0.973, 1.05, 1.08, 1.08, 1.06, 1.04, 1.02, 1.01, 0.998, 0.994, 0.993, 0.994, 0.996, 0.998, 0.999, 1, 1, 1, 1, 1);
+  --dur-spring: 420ms;
+  --dur-out: 180ms;
+  --dur-roll: 220ms;
+  --dur-in: 240ms;
+  --dur-throw: 260ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  /* Loops are periods, not transitions. */
+  --breath: 2400ms;
+}
+
+@theme inline {
+  --color-board: var(--board);
+  --color-ground: var(--ground);
+  --color-plate: var(--plate);
+  --color-plate-2: var(--plate-2);
+  --color-plate-3: var(--plate-3);
+  --color-rule: var(--rule);
+  --color-rule-faint: var(--rule-faint);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-ink-4: var(--ink-4);
+  --color-mint: var(--mint);
+  --color-mint-deep: var(--mint-deep);
+  --color-mint-faint: var(--mint-faint);
+  --color-mint-ink: var(--mint-ink);
+  --color-amber: var(--amber);
+  --color-amber-deep: var(--amber-deep);
+  --color-amber-faint: var(--amber-faint);
+  --color-danger: var(--danger);
+  --font-display: var(--ff-display);
+  --font-sans: var(--ff-body);
+  --font-mono: var(--ff-mono);
+}
+
+@layer base {
+  html,
+  body {
+    overflow-x: clip;
+  }
+  html {
+    background: var(--board);
+    color: var(--ink);
+    font-family: var(--ff-body);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  body {
+    background: var(--board);
+    color: var(--ink);
+  }
+  ::selection {
+    background: var(--mint-faint);
+    color: var(--ink);
+  }
+  :focus-visible {
+    outline: 2px solid var(--mint);
+    outline-offset: 3px;
+  }
+  input {
+    caret-color: var(--mint);
+  }
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+/* ——— Frames: fixed 1440 × 900 artboards, scaled to fit the window. ——— */
+.frame-outer {
+  position: relative;
+}
+.frame-inner {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1440px;
+  height: 900px;
+  transform-origin: 0 0;
+}
+/* Loops stop when a frame is off screen. */
+.frame-inner[data-paused] * {
+  animation-play-state: paused !important;
+}
+.nova-frame {
+  position: relative;
+  width: 1440px;
+  height: 900px;
+  overflow: hidden;
+  isolation: isolate;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--ff-body);
+  font-size: 15px;
+  line-height: 1.45;
+}
+.nova-frame .mono {
+  font-family: var(--ff-mono);
+  font-variant-numeric: tabular-nums;
+  /* A monospaced space is a full cell; "18 ms" should not read as "18   ms". */
+  word-spacing: -0.34em;
+}
+.nova-frame .wordmark {
+  font-family: var(--ff-display);
+  font-weight: 600;
+  font-size: 17px;
+  letter-spacing: 0.24em;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+/* ——— Rolling figures. ——— */
+.odo {
+  display: inline-block;
+  font-family: var(--ff-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+}
+.odo-row {
+  display: inline-flex;
+}
+.odo-digit {
+  position: relative;
+  display: inline-block;
+  overflow: hidden;
+}
+.odo-measure {
+  visibility: hidden;
+}
+.odo-face {
+  position: absolute;
+  inset: 0;
+}
+/* Hours and minutes: the figures lead, the units stay small beside them. */
+.odo-time {
+  display: inline-block;
+  font-family: var(--ff-mono);
+  line-height: 1;
+  white-space: nowrap;
+}
+.odo-unit {
+  margin: 0 0.42em 0 0.08em;
+  font-size: 0.46em;
+  letter-spacing: 0;
+  color: var(--ink-3);
+}
+.odo-unit:last-child {
+  margin-right: 0;
+}
+/* Continuous wheel used by the gauge startup sweep. */
+.odo-wheel {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  will-change: transform;
+}
+.odo-cell {
+  display: block;
+  height: 1em;
+  line-height: 1;
+}
+.odo-sep {
+  display: inline-block;
+  /* The mono comma owns a full cell; pull its neighbours in. */
+  margin-inline: -0.15em;
+}
+.odo-in.odo-down {
+  animation: odo-in-down var(--dur-roll) var(--ease-out) both;
+}
+.odo-out.odo-down {
+  animation: odo-out-down var(--dur-roll) var(--ease-out) both;
+}
+.odo-in.odo-up {
+  animation: odo-in-up var(--dur-roll) var(--ease-out) both;
+}
+.odo-out.odo-up {
+  animation: odo-out-up var(--dur-roll) var(--ease-out) both;
+}
+@keyframes odo-in-down {
+  from {
+    transform: translateY(-100%);
+  }
+}
+@keyframes odo-out-down {
+  to {
+    transform: translateY(100%);
+  }
+}
+@keyframes odo-in-up {
+  from {
+    transform: translateY(100%);
+  }
+}
+@keyframes odo-out-up {
+  to {
+    transform: translateY(-100%);
+  }
+}
+@keyframes breathe {
+  50% {
+    opacity: 0.45;
+  }
+}
+@keyframes spin-slow {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .odo-in,
+  .odo-out {
+    animation: none;
+  }
+  .odo-out {
+    visibility: hidden;
+  }
+}
+
+/* ——— Route enter: one quiet rise, 220 ms ease-out. ——— */
+.nova-rise {
+  animation: nova-rise var(--dur-in) var(--ease-out) both;
+}
+.nova-rise-late {
+  animation: nova-rise var(--dur-in) var(--ease-out) 60ms both;
+}
+.nova-rise-later {
+  animation: nova-rise var(--dur-in) var(--ease-out) 120ms both;
+}
+@keyframes nova-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Scrollbars are left to macOS, which follows the person's own choice for them. */
+.nova-scroll {
+  scroll-padding-block: 12px;
+}
+
+/* Native desktop surface. Labels/chrome do not select or drag like web text;
+   real inputs, logs and explicitly marked regions still do. */
+html,
+body {
+  overscroll-behavior: none;
+}
+body {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+}
+input,
+textarea,
+select,
+[contenteditable="true"],
+pre,
+code,
+.selectable {
+  -webkit-user-select: text;
+  user-select: text;
+}
+img,
+a {
+  -webkit-user-drag: none;
+}
+
+/* Startup gate: one quiet splash while the saved session and settings load.
+   Keeps the shell from flashing dial → login → dial on every launch. */
+.startup-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  background: var(--board);
+  color: var(--ink);
+}
+.startup-splash-mark {
+  font-family: var(--ff-display);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0.34em;
+  padding-left: 0.34em;
+}
+.startup-splash-sub {
+  margin: 12px 0 0;
+  font-size: 13px;
+  color: var(--ink-4);
+}
+.startup-splash-hint {
+  /* Below the bar, so nothing moves when it appears. */
+  position: absolute;
+  top: calc(50% + 64px);
+  left: 0;
+  right: 0;
+  margin: 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--ink-3);
+  animation: nova-rise var(--dur-in) var(--ease-out) both;
+}
+.startup-splash-bar {
+  width: 180px;
+  height: 2px;
+  margin-top: 22px;
+  overflow: hidden;
+  background: var(--rule);
+}
+.startup-splash-bar span {
+  display: block;
+  width: 40%;
+  height: 100%;
+  background: var(--mint);
+  animation: startup-sweep 1.1s var(--ease-out) infinite;
+}
+@keyframes startup-sweep {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(360%); }
+}
+
+/* The launch/ready composition can be taller than the 900px artboard.
+   Let it scroll instead of clipping the action row. */
+.launch-wrap {
+  overflow-y: auto;
+  align-content: start;
+  align-items: start;
+  justify-items: center;
+  padding: 6px 6px 28px;
+  overscroll-behavior: contain;
+  scroll-padding-block: 12px;
+}

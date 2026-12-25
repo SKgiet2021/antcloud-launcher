@@ -1,0 +1,64 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>Antcloud</AssemblyName>
+    <RootNamespace>AntcloudClone.Desktop</RootNamespace>
+    <PlatformTarget>x64</PlatformTarget>
+    <Platform Condition="'$(Platform)' == '' or '$(Platform)' == 'AnyCPU'">x64</Platform>
+    <Platforms>x64</Platforms>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Product>Antcloud</Product>
+    <AssemblyTitle>Antcloud</AssemblyTitle>
+    <Description>Antcloud personal cloud PC</Description>
+    <ApplicationIcon>Assets\antcloud.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AntcloudClone.Core\AntcloudClone.Core.csproj" />
+    <ProjectReference Include="..\AntcloudClone.Infrastructure\AntcloudClone.Infrastructure.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" />
+    <PackageReference Include="ScreenRecorderLib" Version="7.0.1" />
+    <PackageReference Include="System.Drawing.Common" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\antcloud.ico" />
+    <Resource Include="Assets\antcloud-mark.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="..\..\..\_ui_check\out\**\*" Link="web\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="..\..\..\tools\antcloud-link\build\antcloud-link.exe" Link="link\antcloud-link.exe" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\..\tools\antcloud-link\build\antcloud-link.exe')" />
+    <Content Include="..\..\..\tools\antcloud-link\LICENSES.txt" Link="link\LICENSES.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <AntcloudClientSource>$(MSBuildProjectDirectory)\..\..\..\tools\moonlight-qt\deploy-antcloud</AntcloudClientSource>
+  </PropertyGroup>
+
+  <Target Name="CopyBundledClientToPublish" AfterTargets="Publish" Condition="Exists('$(AntcloudClientSource)\Antcloud.exe')">
+    <ItemGroup>
+      <BundledPublishClientFiles Include="$(AntcloudClientSource)\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(BundledPublishClientFiles)" DestinationFiles="@(BundledPublishClientFiles->'$(PublishDir)client\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopyBundledClient" AfterTargets="Build" Condition="Exists('$(AntcloudClientSource)\Antcloud.exe')">
+    <ItemGroup>
+      <BundledClientFiles Include="$(AntcloudClientSource)\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(BundledClientFiles)" DestinationFiles="@(BundledClientFiles->'$(OutDir)client\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>

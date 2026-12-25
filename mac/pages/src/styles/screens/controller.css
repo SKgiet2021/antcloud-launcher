@@ -1,0 +1,287 @@
+/* ————————————————————————————————————————————————————————————————————————————
+   Controller test — a live readout of the browser Gamepad API. Cards on a
+   hairline grid, axes as meters, buttons as a stateful keypad. Every colour
+   comes from tokens.css; nothing is hardcoded.
+   ———————————————————————————————————————————————————————————————————————————— */
+
+.ctl-lede {
+  margin: 14px 0 0;
+  max-width: 620px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--ink-3);
+}
+
+.ctl-note {
+  margin: 12px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--amber);
+}
+
+/* ——— empty state ——— */
+.ctl-empty {
+  margin-top: 24px;
+  padding: 52px 24px;
+  border: 1px dashed var(--rule);
+  border-radius: 16px;
+  text-align: center;
+}
+.ctl-empty-title {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink-2);
+}
+.ctl-empty-sub {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+/* ——— cards ——— */
+.ctl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 560px), 1fr));
+  gap: 18px;
+  margin-top: 24px;
+}
+.ctl-card {
+  min-width: 0;
+  padding: 18px 20px 16px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 16px;
+  background: var(--board);
+}
+.ctl-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.ctl-card-ident {
+  min-width: 0;
+}
+.ctl-card-id {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.ctl-card-head .chip {
+  flex: none;
+}
+
+/* ——— stat strip: state / mapping / timestamp age / battery ——— */
+.ctl-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rule-faint);
+}
+.ctl-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.ctl-stat-k {
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+/* ——— blocks ——— */
+.ctl-block {
+  margin-top: 18px;
+}
+.ctl-block-h {
+  margin: 0 0 10px;
+  font: 500 12px/1.4 var(--ff-mono);
+  color: var(--ink-3);
+}
+.ctl-none {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+/* ——— axes: horizontal meters from the centre ——— */
+.ctl-axes {
+  display: grid;
+  gap: 7px;
+}
+.ctl-axis {
+  display: grid;
+  grid-template-columns: 136px minmax(0, 1fr) 60px;
+  align-items: center;
+  gap: 12px;
+}
+.ctl-axis-name {
+  font-size: 12px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ctl-axis-track {
+  position: relative;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--rule-faint);
+  overflow: hidden;
+}
+.ctl-axis-zero {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  background: var(--rule);
+}
+.ctl-axis-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 4px;
+  background: var(--mint-deep);
+  transition:
+    left 90ms linear,
+    width 90ms linear;
+}
+.ctl-axis-val {
+  font-size: 12px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* ——— buttons: the stateful grid ——— */
+.ctl-buttons {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 6px;
+}
+.ctl-btn {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  min-height: 38px;
+  padding: 9px 10px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 9px;
+  background: var(--ground);
+  color: var(--ink-3);
+  transition:
+    background-color 90ms linear,
+    border-color 90ms linear,
+    color 90ms linear;
+}
+.ctl-btn[data-on] {
+  border-color: var(--mint-deep);
+  background: var(--mint-faint);
+  color: var(--ink);
+}
+.ctl-btn-name {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ctl-btn-val {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.ctl-btn[data-on] .ctl-btn-val {
+  color: var(--mint);
+}
+
+/* ——— card foot: rumble + inline error ——— */
+.ctl-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--rule-faint);
+}
+.ctl-error {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--danger);
+}
+
+@media (max-width: 1320px), (max-height: 760px) {
+  .ctl-block-h,
+  .ctl-empty-sub,
+  .ctl-none,
+  .ctl-note,
+  .ctl-error {
+    font-size: 13.5px;
+  }
+  .ctl-stat,
+  .ctl-axis-val {
+    font-size: 13.5px;
+  }
+  .ctl-stat-k,
+  .ctl-axis-name {
+    font-size: 13px;
+  }
+  .ctl-axis {
+    grid-template-columns: 150px minmax(0, 1fr) 64px;
+  }
+  .ctl-btn {
+    min-height: 42px;
+  }
+  .ctl-btn-name {
+    font-size: 13px;
+  }
+  .ctl-btn-val {
+    font-size: 12.5px;
+  }
+}
+
+@media (max-width: 1000px), (max-height: 700px) {
+  .ctl-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ctl-card {
+    padding: 20px 22px 18px;
+  }
+  .ctl-empty-sub,
+  .ctl-none,
+  .ctl-note,
+  .ctl-error {
+    font-size: 14.5px;
+  }
+  .ctl-stat,
+  .ctl-axis-val {
+    font-size: 14.5px;
+  }
+  .ctl-stat-k,
+  .ctl-axis-name,
+  .ctl-btn-name,
+  .ctl-block-h {
+    font-size: 14px;
+  }
+  .ctl-btn {
+    min-height: 46px;
+  }
+  .ctl-btn-val {
+    font-size: 13.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ctl-axis-fill,
+  .ctl-btn {
+    transition: none;
+  }
+}

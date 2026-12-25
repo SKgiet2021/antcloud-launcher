@@ -1,0 +1,21 @@
+bin/
+obj/
+.vs/
+*.user
+*.suo
+TestResults/
+*.trx
+*.coverage
+refresh.token
+
+# Generated or local-only
+out/
+node_modules/
+frontend/dist/
+artifacts/
+.tmp-*
+*.log
+*.err
+*.out
+me-official*.json
+.local/

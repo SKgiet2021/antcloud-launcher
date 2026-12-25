@@ -1,0 +1,288 @@
+/* Sign in: one centred column. Vega sits on the card and reacts to the form;
+   everything else stays quiet. */
+
+:root {
+  --au-glow: radial-gradient(620px 420px at 50% 27%, oklch(0.27 0.035 183), transparent 72%);
+}
+.au {
+  display: grid;
+  grid-template-rows: 1fr auto;
+  justify-items: center;
+  background: var(--au-glow), var(--board);
+}
+.au-brand {
+  position: absolute;
+  top: 62px;
+  left: 56px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-family: var(--ff-display);
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.2em;
+}
+.au-column {
+  align-self: center;
+  width: 460px;
+  padding-top: 26px;
+}
+.au-vega {
+  position: relative;
+  z-index: 0;
+  width: 212px;
+  margin: 0 auto -58px;
+}
+.au-card {
+  position: relative;
+  z-index: 1;
+  padding: 34px 36px 26px;
+  border-radius: 26px;
+  background: var(--plate);
+  box-shadow:
+    inset 0 1px 0 oklch(1 0 0 / 0.07),
+    0 -14px 34px -18px oklch(0 0 0 / 0.7),
+    0 30px 70px -30px oklch(0 0 0 / 0.8);
+}
+.au-card[data-shake] {
+  animation: au-shake 320ms var(--ease-in-out);
+}
+@keyframes au-shake {
+  20%,
+  60% {
+    transform: translateX(-7px);
+  }
+  40%,
+  80% {
+    transform: translateX(7px);
+  }
+}
+
+.au-words h1 {
+  font-family: var(--ff-display);
+  font-size: 29px;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+.au-words p {
+  margin: 7px 0 24px;
+  color: var(--ink-3);
+  font-size: 16px;
+  line-height: 1.45;
+}
+
+/* ——— fields ——— */
+.au-field {
+  margin-bottom: 16px;
+}
+.au-field-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 7px;
+  font-size: 15px;
+}
+.au-field-top label {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+.au-box {
+  position: relative;
+}
+.au-box input {
+  width: 100%;
+  height: 52px;
+  padding: 0 16px;
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  background: var(--board);
+  color: var(--ink);
+  font: inherit;
+  font-size: 18px;
+  transition: border-color var(--dur-out) var(--ease-out), box-shadow var(--dur-out) var(--ease-out);
+}
+.au-box input[type='password'] {
+  letter-spacing: 0.08em;
+}
+.au-box input:focus {
+  outline: none;
+  border-color: var(--mint);
+  box-shadow: 0 0 0 4px oklch(0.78 0.11 183 / 0.2);
+}
+.au-box input:-webkit-autofill {
+  -webkit-text-fill-color: var(--ink);
+  box-shadow: 0 0 0 100px var(--board) inset;
+}
+.au-box:has(.au-eye) input {
+  padding-right: 54px;
+}
+.au-code input {
+  font-family: var(--ff-mono);
+  font-size: 24px;
+  letter-spacing: 0.34em;
+}
+.au-eye {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 9px;
+  color: var(--ink-3);
+}
+.au-eye:hover {
+  background: var(--plate-2);
+  color: var(--ink);
+}
+
+/* ——— what went wrong, or is still going on ——— */
+.au-err,
+.au-note {
+  margin: 0 0 14px;
+  color: var(--ink-3);
+  font-size: 15px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.au-err {
+  display: flex;
+  gap: 9px;
+  color: var(--danger);
+}
+.au-err svg {
+  flex: none;
+  margin-top: 2px;
+}
+.au-note b {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+/* ——— buttons ——— */
+.au-submit {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 54px;
+  margin-top: 22px;
+  border-radius: 12px;
+  background: var(--mint);
+  color: var(--mint-ink);
+  font-size: 18px;
+  font-weight: 600;
+  transition: background-color var(--dur-out) var(--ease-out), scale var(--dur-out) var(--ease-out);
+}
+.au-submit:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--mint), white 16%);
+}
+.au-submit:active:not(:disabled) {
+  scale: 0.985;
+}
+.au-submit:disabled:not([data-ok]) {
+  opacity: 0.75;
+}
+.au-check {
+  animation: au-check 420ms var(--spring);
+}
+@keyframes au-check {
+  from {
+    transform: scale(0);
+  }
+}
+.au-spin {
+  animation: au-rotate 900ms linear infinite;
+}
+@keyframes au-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.au-note + .au-other,
+form + .au-other {
+  margin-top: 10px;
+}
+.au-form-note {
+  margin-top: 14px;
+}
+.au-other {
+  display: flex;
+  gap: 10px;
+}
+.au-second {
+  display: flex;
+  flex: 1;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  height: 46px;
+  border-radius: 12px;
+  color: var(--ink-2);
+  font-size: 16px;
+  font-weight: 500;
+}
+.au-second:hover:not(:disabled) {
+  background: var(--plate-2);
+  color: var(--ink);
+}
+.au-second:disabled {
+  opacity: 0.6;
+}
+.au-link {
+  border-radius: 5px;
+  color: var(--mint-bright);
+  font-weight: 500;
+}
+.au-link:hover:not(:disabled) {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.au-link:disabled {
+  color: var(--ink-4);
+}
+.au-new {
+  margin-top: 22px;
+  color: var(--ink-3);
+  font-size: 16px;
+  text-align: center;
+}
+.au-legal {
+  max-width: 1000px;
+  margin: 0;
+  padding: 0 40px 34px;
+  color: var(--ink-4);
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: center;
+}
+.au-legal a {
+  color: var(--ink-3);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.au-legal a:hover {
+  color: var(--ink);
+}
+
+/* ——— opening and leaving ——— */
+.au-column {
+  animation: au-in 420ms var(--ease-out);
+}
+@keyframes au-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .au-column,
+  .au-card[data-shake],
+  .au-check {
+    animation: none;
+  }
+}

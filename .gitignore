@@ -1,0 +1,12 @@
+.DS_Store
+.claude/
+node_modules/
+.next/
+/mac/pages/out/
+bin/
+obj/
+/mac/build/
+DerivedData/
+xcuserdata/
+.env*
+*.log

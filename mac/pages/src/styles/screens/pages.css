@@ -1,0 +1,791 @@
+/* ————————————————————————————————————————————————————————————————————————————
+   Antcloud page screens — history + logs. The ledger grammar: hairline rules,
+   mono figures, one accent, nothing louder than it has to be. Every colour
+   comes from tokens.css; nothing hardcoded.
+   ———————————————————————————————————————————————————————————————————————————— */
+
+/* ——— content region: inside the 1440×900 artboard, scrolls internally ——— */
+.page-body {
+  position: absolute;
+  inset: 150px 64px 118px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+
+/* ——— page header: kicker + display title left, quiet actions right ——— */
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px 24px;
+}
+.page-title {
+  font-family: var(--ff-display);
+  font-weight: 500;
+  font-size: 28px;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  margin: 0;
+}
+.page-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding-bottom: 4px;
+}
+
+/* ——— filter tabs: the auth-tab pattern from flow.css, restated here so the
+       pages own it without importing the login stylesheet ——— */
+.page-tabs {
+  display: flex;
+  gap: 2px;
+  width: fit-content;
+  margin-top: 22px;
+  background: var(--board);
+  border: 1px solid var(--rule-faint);
+  border-radius: 12px;
+  padding: 3px;
+}
+.page-tabs.auth-tabs {
+  margin-bottom: 0; /* flow.css adds login-panel spacing when both are bundled */
+}
+.page-tabs .page-tab {
+  flex: 0 0 auto;
+  min-height: 38px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  font: 500 14px/1 var(--ff-body);
+  padding: 10px 18px;
+  border-radius: 9px;
+  transition:
+    background-color var(--dur-out) var(--ease-out),
+    color var(--dur-out) var(--ease-out);
+}
+.page-tabs .page-tab:hover {
+  color: var(--ink);
+}
+.page-tabs .page-tab[data-on] {
+  background: var(--plate-3);
+  color: var(--ink);
+}
+
+/* ——— usage chart: a 14-day barcode of minutes ——— */
+.chart-wrap {
+  margin: 26px 0 0;
+}
+.chart-legend {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--ink-3);
+  margin-bottom: 6px;
+}
+.chart-title {
+  margin-right: auto;
+  color: var(--ink-2);
+}
+.chart-swatch + .chart-swatch,
+.chart-swatch-amber {
+  margin-left: 14px;
+}
+.chart-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+  flex: none;
+}
+.chart-swatch-mint {
+  background: var(--mint);
+}
+.chart-swatch-amber {
+  background: var(--amber-deep);
+}
+
+.chart-svg {
+  display: block;
+}
+.chart-day,
+.chart-val {
+  font-family: var(--ff-body);
+  font-size: 12.5px;
+  fill: var(--ink-4);
+}
+.chart-val {
+  fill: var(--ink-2);
+}
+/* ——— what it all adds up to ——— */
+.totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px 64px;
+  margin: 24px 0 0;
+}
+.totals dt {
+  font-size: 13.5px;
+  color: var(--ink-3);
+}
+.totals dd {
+  margin: 4px 0 0;
+  font-size: 26px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.totals .totals-sub {
+  margin-top: 3px;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+/* ——— the ledger ——— */
+.hist-tbl {
+  margin-top: 26px;
+}
+.hist-tbl td {
+  vertical-align: top;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.hist-strong {
+  color: var(--ink) !important;
+}
+.hist-more {
+  display: block;
+  font-size: 12.5px;
+  color: var(--ink-4);
+}
+.hist-err {
+  display: block;
+  font-size: 13px;
+  color: var(--amber);
+}
+.page-empty {
+  margin: 0;
+  padding: 40px 0;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--ink-3);
+}
+.page-foot {
+  margin: 14px 0 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-3);
+}
+
+/* ——— logs: toolbar ——— */
+.log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  margin-top: 18px;
+}
+.log-search {
+  width: min(320px, 100%);
+  flex: 1 1 240px;
+}
+.log-count {
+  font-size: 12.5px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+/* ——— logs: the viewer ——— */
+.log-view {
+  margin-top: 14px;
+  max-height: 430px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--board);
+  border: 1px solid var(--rule-faint);
+  border-radius: 14px;
+  padding: 16px 18px;
+  font: 400 12.5px/1.7 var(--ff-mono);
+}
+.log-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0 -8px;
+  padding: 0 8px;
+  border-radius: 8px;
+  transition: background-color var(--dur-out) var(--ease-out);
+}
+.log-line:hover {
+  background: var(--plate);
+}
+.log-time {
+  flex: none;
+  color: var(--ink-4);
+  font-variant-numeric: tabular-nums;
+}
+.log-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ink-4);
+  flex: none;
+  margin-top: 6.5px;
+}
+.log-dot-warn {
+  background: var(--amber);
+}
+.log-dot-error {
+  background: var(--danger);
+}
+.log-msg {
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.log-line[data-level="warn"] .log-msg {
+  color: var(--amber);
+}
+.log-line[data-level="error"] .log-msg {
+  color: var(--danger);
+}
+.log-empty {
+  margin: 0;
+  padding: 40px 0;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--ink-3);
+}
+
+/* ——— diagnostics: doctor output + environment facts ——— */
+.log-pre {
+  margin: 16px 0 0;
+  background: var(--board);
+  border: 1px solid var(--rule-faint);
+  border-radius: 14px;
+  padding: 16px 18px;
+  font: 400 13px/1.7 var(--ff-mono);
+  word-spacing: -0.34em;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-x: auto;
+  overscroll-behavior: contain;
+}
+.log-spec {
+  margin-top: 20px;
+  border-top: 1px solid var(--rule-faint);
+}
+.log-spec-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 18px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--rule-faint);
+}
+.log-spec-row .lab {
+  flex: none;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+.log-spec-row .mono {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* ——— Legal documents ——— */
+.legal-wrap {
+  position: absolute;
+  inset: 130px 64px 112px;
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 40px;
+}
+.legal-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+.legal-tabs button {
+  min-height: 36px;
+  padding: 8px 4px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--ink-3);
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--dur-out) var(--ease-out), background-color var(--dur-out) var(--ease-out);
+}
+.legal-tabs button:hover {
+  color: var(--ink);
+  background: var(--plate);
+}
+.legal-tabs button[data-on] {
+  color: var(--mint);
+  font-weight: 500;
+}
+.legal-doc {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-width: 0;
+  padding-right: 18px;
+  max-width: 900px;
+}
+.legal-doc h1 {
+  margin: 0 0 22px;
+  font-size: 30px;
+  font-weight: 300;
+}
+.legal-doc h2 {
+  margin: 26px 0 10px;
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.legal-doc p {
+  margin: 0 0 12px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ink-2);
+}
+.legal-doc .legal-source {
+  color: var(--ink-3);
+}
+.au-legal {
+  margin: 14px 0 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--ink-3);
+  text-align: center;
+}
+.au-legal a {
+  position: relative;
+  color: var(--ink-3);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.au-legal a::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+}
+
+.page-note {
+  margin-top: 18px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-3);
+}
+
+/* ————————————————————————————— speedtest ————————————————————————————— */
+/* A cockpit cluster. Same parts as the home gauge — 270° scale, ticks, mint
+   fill, needle at the reading — sized for five instruments across. */
+
+.cockpit {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 26px;
+  padding: 22px 10px 18px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 16px;
+  background: var(--plate);
+}
+
+.cockpit-instrument {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: 0;
+  min-width: 0;
+}
+
+.cockpit-svg {
+  width: 100%;
+  max-width: 168px;
+  height: auto;
+  overflow: visible;
+}
+
+/* The dial face */
+.cockpit-track {
+  fill: none;
+  stroke: var(--rule-faint);
+  stroke-width: 6;
+  stroke-linecap: round;
+}
+
+.cockpit-fill {
+  fill: none;
+  stroke-width: 6;
+  stroke-linecap: round;
+  transition: d 260ms var(--ease-out);
+}
+.cockpit-fill-mint { stroke: var(--mint); }
+.cockpit-fill-amber { stroke: var(--amber); }
+.cockpit-fill-danger { stroke: var(--danger); }
+
+.cockpit-tick {
+  stroke: var(--ink-4);
+  stroke-width: 1.5;
+}
+
+.cockpit-tick-label {
+  fill: var(--ink-3);
+  font-family: var(--ff-mono);
+  font-size: 10.5px;
+  word-spacing: -0.34em;
+}
+
+.cockpit-needle {
+  stroke: var(--ink);
+  stroke-width: 2;
+  stroke-linecap: round;
+  transition: all 260ms var(--ease-out);
+}
+
+.cockpit-pivot {
+  fill: var(--ink-3);
+}
+
+/* Digital readout under each dial */
+.cockpit-caption {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  margin-top: 2px;
+  text-align: center;
+}
+
+.cockpit-label {
+  font: 500 11.5px/1.4 var(--ff-mono);
+  letter-spacing: 0.09em;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.cockpit-readout {
+  font-size: 20px;
+  color: var(--ink);
+  line-height: 1.15;
+}
+
+.cockpit-unit {
+  font-size: 11.5px;
+  margin-left: 3px;
+  color: var(--ink-3);
+}
+
+.cockpit-note {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--ink-3);
+  letter-spacing: 0.01em;
+}
+
+/* Dim an instrument that has no reading yet */
+.cockpit-instrument[data-tone="idle"] .cockpit-readout {
+  color: var(--ink-4);
+}
+.cockpit-instrument[data-tone="idle"] .cockpit-svg {
+  opacity: 0.55;
+}
+
+/* A dial that is being measured right now gets a slow breathing pulse. */
+.cockpit[data-running] .cockpit-instrument[data-tone="idle"] .cockpit-svg {
+  animation: cockpit-pulse 1.6s var(--ease-out) infinite;
+}
+@keyframes cockpit-pulse {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 0.75; }
+}
+
+/* ——— run strip ——— */
+.cockpit-runner {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  margin-top: 14px;
+  padding: 12px 16px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 12px;
+  background: var(--plate);
+}
+.cockpit-runner-lab {
+  font-size: 12px;
+  letter-spacing: 0.09em;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.cockpit-runner-detail {
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--ink-3);
+  white-space: normal;
+}
+
+/* ——— verdict bar ——— */
+.cockpit-readout-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 14px;
+  margin-top: 14px;
+  padding: 14px 18px;
+  border: 1px solid var(--rule-faint);
+  border-left: 2px solid var(--mint);
+  border-radius: 12px;
+  background: var(--plate);
+}
+.cockpit-readout-bar[data-tone="amber"] { border-left-color: var(--amber); }
+.cockpit-readout-bar[data-tone="danger"] { border-left-color: var(--danger); }
+
+.cockpit-verdict {
+  font: 600 12.5px/1.4 var(--ff-mono);
+  letter-spacing: 0.11em;
+  color: var(--mint);
+  white-space: nowrap;
+}
+.cockpit-readout-bar[data-tone="amber"] .cockpit-verdict { color: var(--amber); }
+.cockpit-readout-bar[data-tone="danger"] .cockpit-verdict { color: var(--danger); }
+
+.cockpit-verdict-line {
+  min-width: 0;
+  font-size: 13.5px;
+  color: var(--ink-2);
+  line-height: 1.5;
+}
+.cockpit-range {
+  margin-left: auto;
+  font-size: 12.5px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+/* ——— the call ——— */
+.cockpit-call {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px 28px;
+  margin-top: 16px;
+  padding: 20px 22px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 14px;
+  background: var(--plate);
+}
+.cockpit-call-lab {
+  font: 500 11.5px/1.4 var(--ff-mono);
+  letter-spacing: 0.11em;
+  color: var(--ink-3);
+  margin: 0 0 6px;
+}
+.cockpit-call-value {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  font-family: var(--ff-display);
+  color: var(--ink);
+  line-height: 1.1;
+}
+.cockpit-call-res {
+  font-size: 34px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+.cockpit-call-dim {
+  font-size: 20px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+.cockpit-call-sep {
+  font-size: 18px;
+  color: var(--ink-4);
+}
+.cockpit-call-note {
+  margin: 10px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-3);
+  max-width: 62ch;
+}
+.cockpit-call-act {
+  display: grid;
+  justify-items: end;
+  gap: 2px;
+  flex: none;
+}
+.cockpit-spare {
+  font-size: 15px;
+  color: var(--ink-2);
+}
+.cockpit-spare-lab {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  letter-spacing: 0.03em;
+  margin-bottom: 8px;
+}
+
+/* ——— per-sample trace ——— */
+.cockpit-trace {
+  margin-top: 14px;
+  padding: 14px 18px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 12px;
+  background: var(--plate);
+}
+.cockpit-trace-lab {
+  font-size: 11.5px;
+  letter-spacing: 0.09em;
+  color: var(--ink-3);
+}
+
+/* ——— shared bits ——— */
+.sp-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--rule-faint);
+  overflow: hidden;
+}
+.sp-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 220ms var(--ease-out);
+}
+.sp-fill-mint { background: var(--mint); }
+
+.sp-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 58px;
+  margin: 10px 0 2px;
+}
+.sp-bar {
+  flex: 1 1 0;
+  min-width: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--mint);
+  opacity: 0.75;
+}
+
+.sp-hint {
+  margin: 12px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
+.sp-stamp {
+  font-size: 12px;
+}
+
+@media (max-width: 1320px), (max-height: 760px) {
+  .chart-legend,
+  .log-count,
+  .au-legal,
+  .page-note,
+  .cockpit-range,
+  .sp-stamp {
+    font-size: 13.5px;
+  }
+  .cockpit-tick-label {
+    font-size: 12px;
+  }
+  .page-tab,
+  .legal-tabs button {
+    min-height: 42px;
+  }
+  .cockpit-label,
+  .cockpit-call-lab,
+  .cockpit-trace-lab {
+    font-size: 13px;
+  }
+  .cockpit-note,
+  .cockpit-unit,
+  .cockpit-runner-detail,
+  .cockpit-verdict {
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 1000px), (max-height: 700px) {
+  .cockpit {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    row-gap: 18px;
+  }
+  .cockpit-runner {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+  .cockpit-range {
+    margin-left: 0;
+    white-space: normal;
+  }
+  .cockpit-call-act {
+    justify-items: start;
+  }
+  .legal-wrap {
+    grid-template-columns: 160px minmax(0, 1fr);
+    gap: 24px;
+  }
+}
+
+@media (max-width: 900px), (max-height: 660px) {
+  .chart-legend,
+  .log-count,
+  .au-legal,
+  .page-note,
+  .cockpit-range,
+  .sp-stamp,
+  .page-foot,
+  .sp-hint,
+  .log-spec-row .mono {
+    font-size: 14.5px;
+  }
+  .cockpit-note,
+  .cockpit-unit,
+  .cockpit-runner-detail,
+  .cockpit-verdict {
+    font-size: 14px;
+  }
+  .cockpit-tick-label {
+    font-size: 13px;
+  }
+  .cockpit-label,
+  .cockpit-call-lab,
+  .cockpit-trace-lab,
+  .cockpit-spare-lab {
+    font-size: 14px;
+  }
+  .page-tab,
+  .legal-tabs button {
+    min-height: 46px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cockpit[data-running] .cockpit-instrument[data-tone="idle"] .cockpit-svg {
+    animation: none;
+    opacity: 0.55;
+  }
+  .cockpit-fill,
+  .cockpit-needle,
+  .sp-fill,
+  .legal-tabs button {
+    transition: none;
+  }
+}

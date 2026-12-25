@@ -1,0 +1,154 @@
+using System.Net;
+using AntcloudClone.Core.Contracts;
+using AntcloudClone.Infrastructure.Api;
+using AntcloudClone.TestSupport;
+
+namespace AntcloudClone.Integration.Tests;
+
+public class AntcloudApiClientTests
+{
+    private static (AntcloudApiClient Client, FakeHttpHandler Handler) Create()
+    {
+        var handler = new FakeHttpHandler();
+        var http = new HttpClient(handler);
+        return (new AntcloudApiClient(http), handler);
+    }
+
+    [Fact]
+    public async Task Refresh_uses_refresh_header_and_parses_rotation()
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("{\"message\":\"success\",\"accessToken\":\"access-1\",\"refreshToken\":\"refresh-2\"}"));
+
+        var result = await client.RefreshAsync("refresh-1");
+
+        Assert.Equal("access-1", result.AccessToken);
+        Assert.Equal("refresh-2", result.RefreshToken);
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal("GET", request.Method);
+        Assert.Contains("/api/users/refreshToken", request.Uri);
+        Assert.Equal("JWT refresh-1", request.Headers["refresh"]);
+    }
+
+    [Fact]
+    public async Task Me_uses_jwt_scheme_and_maps_user()
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("""
+        {
+          "id": "6512ab34cd56ef7890123456",
+          "firstName": "Test",
+          "email": "test@example.com",
+          "currentPlan": "Supultimate",
+          "renewDate": "2026-01-15T10:00:00.000Z",
+          "totalTimeMonth": 9000,
+          "timeUsedMonth": 224,
+          "resolution": "2160",
+          "win11": false,
+          "subscriptionStatus": "paid",
+          "inactive": false,
+          "emailVerified": true,
+          "vmId": 123456789
+        }
+        """));
+
+        var user = await client.GetMeAsync("access-1");
+
+        Assert.Equal("Supultimate", user.CurrentPlan);
+        Assert.Equal(9000, user.TotalTimeMonth);
+        Assert.Equal(224, user.TimeUsedMonth);
+        Assert.Equal("2160", user.Resolution);
+        Assert.False(user.Win11);
+        Assert.Equal("paid", user.SubscriptionStatus);
+        Assert.True(user.EmailVerified);
+        Assert.Equal(123456789, user.VmId);
+        Assert.Equal("JWT access-1", handler.Requests.Single().Headers["Authorization"]);
+    }
+
+    [Fact]
+    public async Task Login_posts_credentials_and_maps_user()
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("""
+        {
+          "user": {"id":"u1","currentPlan":"Paid","totalTimeMonth":100,"timeUsedMonth":10},
+          "token": "access-1",
+          "refreshToken": "refresh-1"
+        }
+        """));
+
+        var result = await client.LoginAsync("a@b.com", "secret");
+
+        Assert.Equal("access-1", result.AccessToken);
+        Assert.Equal("refresh-1", result.RefreshToken);
+        Assert.Equal("Paid", result.User.CurrentPlan);
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal("POST", request.Method);
+        Assert.Contains("a@b.com", request.Body);
+        Assert.Contains("secret", request.Body);
+    }
+
+    [Fact]
+    public async Task Vmauth_parses_data_status_shape()
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("{\"message\":\"success\",\"data\":{\"status\":true}}"));
+
+        var accepted = await client.VmAuthAsync("access-1", "1234");
+
+        Assert.True(accepted);
+        var request = Assert.Single(handler.Requests);
+        Assert.Contains("\"code\":\"1234\"", request.Body);
+        Assert.Contains("/api/vm/vmAuthentication", request.Uri);
+    }
+
+    [Fact]
+    public async Task Check_connection_treats_400_not_ready_as_false()
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("{\"connected\":false}", HttpStatusCode.BadRequest));
+        handler.Responses.Enqueue(HttpResponses.Json("{\"connected\":true}"));
+
+        Assert.False(await client.CheckConnectionAsync("access-1"));
+        Assert.True(await client.CheckConnectionAsync("access-1"));
+    }
+
+    [Fact]
+    public async Task Get_vm_ip_parses_vmip()
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("{\"vmip\":\"203.0.113.143\"}"));
+
+        Assert.Equal("203.0.113.143", await client.GetVmIpAsync("access-1"));
+    }
+
+    [Fact]
+    public async Task Api_errors_are_redacted()
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("{\"token\":\"secret-token-value\"}", HttpStatusCode.Unauthorized));
+
+        var exception = await Assert.ThrowsAsync<AntcloudApiException>(() => client.GetMeAsync("access-1"));
+
+        Assert.DoesNotContain("secret-token-value", exception.Message);
+        Assert.Contains("[redacted]", exception.Message);
+        Assert.Equal(401, exception.StatusCode);
+    }
+
+    [Fact]
+    public async Task Version_and_maintenance_parse()
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("{\"version\":0.015,\"windowsTest\":true}"));
+        handler.Responses.Enqueue(HttpResponses.Json("{\"active\":false,\"partialActive\":true,\"message\":\"Partial\"}"));
+
+        var version = await client.GetVersionAsync();
+        var maintenance = await client.GetMaintenanceAsync();
+
+        Assert.Equal("0.015", version.Version);
+        Assert.True(version.WindowsTest);
+        Assert.False(maintenance.Active);
+        Assert.True(maintenance.PartialActive);
+        Assert.Equal("Partial", maintenance.Message);
+    }
+}

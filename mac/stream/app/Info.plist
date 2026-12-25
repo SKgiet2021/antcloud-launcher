@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>Antcloud</string>
+	<key>CFBundleGetInfoString</key>
+	<string>Stream games and other applications from another PC</string>
+	<key>CFBundleIconFile</key>
+	<string>antcloud</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.antcloud-clone.stream</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0.0</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<!-- Apps built with the macOS 26 SDK get mouse events only as often as the
+	     screen refreshes. The stream needs each one at once. -->
+	<key>NSApplicationUpdateCycleEnabled</key>
+	<false/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>GCSupportedGameControllers</key>
+	<array>
+		<dict>
+			<key>ProfileName</key>
+			<string>ExtendedGamepad</string>
+		</dict>
+	</array>
+	<key>GCSupportsControllerUserInteraction</key>
+	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Antcloud adds your voice to a recording when you turn that on.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Antcloud uses the local network to connect to your cloud PC for streaming.</string>
+	<key>CFBundleVersion</key>
+	<string>VERSION</string>
+	<key>CFBundleShortVersionString</key>
+	<string>VERSION</string>
+	<key>CFBundleDisplayName</key>
+	<string>Antcloud</string>
+	<key>CFBundleName</key>
+	<string>Antcloud</string>
+</dict>
+</plist>
