@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { calm } from "./motion";
 
 /* ————————————————————————————————————————————————————————————————————————————
    Fuel-gauge startup sweep.
@@ -44,11 +45,7 @@ export function useGaugeSweep(target: number, introMs = INTRO_MS): { value: numb
     const to = safeTarget;
     const from = current.current;
 
-    const reduced =
-      typeof window !== "undefined" &&
-      (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false);
-
-    if (reduced || Math.abs(to - from) < 0.5) {
+    if (calm() || Math.abs(to - from) < 0.5) {
       current.current = to;
       if (to > 0) introDone.current = true;
       const raf = requestAnimationFrame(() => {

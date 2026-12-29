@@ -1,11 +1,13 @@
 "use client";
 
+import { useState } from "react";
 import "../../../styles/screens/pages.css";
 import "../../../styles/screens/games.css";
 import type { Game } from "@/bridge/types";
 import { useGames } from "@/lib/nova/useGames";
 import { linkNeedsSetup, useLinkStatus } from "@/lib/nova/useLinkStatus";
 import { usePlatform } from "@/lib/nova/platform";
+import { GameSettingsDialog } from "../GameSettingsDialog";
 import { GameTile } from "../GameTile";
 import { GamesSetupNote, HELPER_OLD, NO_GAMES_YET, useGamesLocked, usePlay } from "../GameShelf";
 import { ScreenShell, Toggle } from "../ui";
@@ -14,9 +16,10 @@ import { ScreenShell, Toggle } from "../ui";
 export function GamesScreen() {
   const mac = usePlatform();
   const link = useLinkStatus(mac);
-  const { status, play, show } = useGames();
+  const { status, play, show, setSettings } = useGames();
   const start = usePlay(play);
   const locked = useGamesLocked();
+  const [settingsFor, setSettingsFor] = useState<Game | null>(null);
   const games = status?.games ?? [];
   const setup = mac && games.length === 0 ? linkNeedsSetup(link) : false;
 
@@ -43,6 +46,15 @@ export function GamesScreen() {
                 />
                 On Home
               </span>
+              <button
+                type="button"
+                className="game-setup"
+                data-game-id={game.id}
+                aria-label={`Set up ${game.name}`}
+                onClick={() => setSettingsFor(game)}
+              >
+                Set up
+              </button>
             </li>
           ))}
         </ul>
@@ -71,6 +83,14 @@ export function GamesScreen() {
           )}
         </div>
       </div>
+      {settingsFor && (
+        <GameSettingsDialog
+          game={settingsFor}
+          active={status?.active?.id === settingsFor.id}
+          onClose={() => setSettingsFor(null)}
+          onSave={setSettings}
+        />
+      )}
     </ScreenShell>
   );
 }

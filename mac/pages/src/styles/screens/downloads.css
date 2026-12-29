@@ -1,0 +1,61 @@
+/* Turn off when downloads finish. */
+.dl-guard {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  background: var(--plate);
+  margin-top: 20px;
+  text-align: left;
+}
+.dl-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.dl-copy {
+  display: grid;
+  gap: 4px;
+  max-width: 56ch;
+}
+.dl-title {
+  font-size: 15px;
+  color: var(--ink);
+}
+.dl-note,
+.dl-block,
+.dl-line {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+.dl-block {
+  color: var(--amber);
+}
+.dl-block a,
+.dl-line a {
+  color: var(--mint);
+}
+.dl-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+}
+.dl-keep {
+  padding: 5px 10px;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.dl-keep:hover,
+.dl-keep:focus-visible {
+  border-color: var(--mint);
+}

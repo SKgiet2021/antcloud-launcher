@@ -1,0 +1,959 @@
+/* ————————————————————————————————————————————————————————————————————————————
+   Vega, inside Settings. The same rail, rows and tokens as the neighbours;
+   the service rows, the model symbols and the picker add their own rules.
+   ———————————————————————————————————————————————————————————————————————————— */
+
+.vega-settings {
+  min-width: 0;
+  max-width: 100%;
+  padding-bottom: 8px;
+}
+
+.vega-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px 24px;
+  margin-top: 8px;
+}
+
+.vega-lead {
+  margin: 0;
+  max-width: 430px;
+  font-size: 14px;
+  color: var(--ink-2);
+}
+
+.vega-head-side {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px 14px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.vega-use {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+}
+
+.vega-use-text {
+  font-size: 14px;
+  color: var(--ink-2);
+}
+
+.vega-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vega-open .keycap {
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
+.vega-start {
+  margin: 8px 0 0;
+  max-width: 520px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
+
+.vega-missing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 12px 0 0;
+  padding: 9px 12px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 10px;
+  background: var(--plate);
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.45;
+  animation: vega-fade var(--dur-in) var(--ease-out);
+}
+
+/* ——— Who does the work ——— */
+
+.vega-agent-section {
+  margin-top: 22px;
+}
+
+.vega-agent-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.vega-agent-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 12px 14px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 12px;
+  background: var(--plate);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  transition:
+    background-color var(--dur-out) var(--ease-out),
+    border-color var(--dur-out) var(--ease-out),
+    box-shadow var(--dur-out) var(--ease-out);
+}
+
+.vega-agent-card:hover:not([aria-disabled="true"]) {
+  border-color: var(--rule);
+  background: var(--plate-2);
+}
+
+.vega-agent-card[aria-checked="true"] {
+  border-color: var(--mint-deep);
+  background: var(--plate-2);
+  box-shadow: inset 0 0 0 1px var(--mint-deep);
+}
+
+.vega-agent-card[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.vega-agent-mark {
+  position: relative;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border: 1.5px solid var(--rule);
+  border-radius: 50%;
+  background: var(--ground);
+}
+
+.vega-agent-card[aria-checked="true"] .vega-agent-mark {
+  border-color: var(--mint);
+}
+
+.vega-agent-card[aria-checked="true"] .vega-agent-mark::after {
+  content: "";
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: var(--mint);
+}
+
+.vega-agent-copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.vega-agent-name {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.vega-agent-desc {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+
+.vega-agent-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 10px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.vega-agent-saving,
+.vega-agent-always {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+
+.vega-confirm-note {
+  margin-top: 10px;
+  color: var(--ink-2);
+}
+
+.vega-section {
+  min-width: 0;
+  margin-top: 30px;
+}
+
+.vega-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  font-family: var(--ff-display);
+  font-weight: 500;
+  font-size: 17px;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.vega-tag {
+  font: 500 11.5px/1.4 var(--ff-body);
+  color: var(--ink-4);
+}
+
+.vega-section-note {
+  margin-top: 6px;
+}
+
+.vega-group {
+  margin-top: 10px;
+}
+
+.vega-row {
+  flex-wrap: wrap;
+  row-gap: 10px;
+}
+
+.vega-row > .set-row-txt {
+  flex: 1 1 180px;
+}
+
+.vega-control {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.vega-input {
+  width: 280px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.vega-error {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--amber);
+}
+
+.vega-empty {
+  margin: 0;
+  padding: 12px 0;
+  font-size: 13px;
+  color: var(--ink-3);
+  border-bottom: 1px solid var(--rule-faint);
+}
+
+/* ——— Services ——— */
+
+.vega-service-row > .set-row-txt {
+  flex: 1 1 230px;
+}
+
+.vega-service-host {
+  font-family: var(--ff-mono);
+  font-size: 12px;
+  color: var(--ink-4);
+  overflow-wrap: anywhere;
+}
+
+.vega-service-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+
+.vega-key-state {
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.vega-service-count {
+  color: var(--ink-3);
+}
+
+.vega-service-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--amber);
+}
+
+.vega-service-key {
+  flex: 1 0 100%;
+  min-width: 0;
+}
+
+.vega-service-key .vega-key-edit {
+  justify-content: flex-end;
+}
+
+.vega-key {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.vega-key-saved,
+.vega-key-edit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.vega-key-edit .vega-input {
+  flex: 1 1 180px;
+  width: 220px;
+}
+
+.vega-key .vega-error {
+  text-align: right;
+}
+
+/* ——— Add a service ——— */
+
+.vega-add-row {
+  padding: 12px 0;
+}
+
+.vega-addform {
+  display: grid;
+  gap: 12px;
+  margin: 4px 0 2px;
+  padding: 14px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 12px;
+  background: var(--plate);
+}
+
+.vega-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.vega-choice {
+  min-height: 34px;
+  padding: 7px 11px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 9px;
+  background: var(--ground);
+  color: var(--ink-2);
+  font: 400 13px/1.2 var(--ff-body);
+  transition:
+    background-color var(--dur-out) var(--ease-out),
+    color var(--dur-out) var(--ease-out),
+    border-color var(--dur-out) var(--ease-out);
+}
+
+.vega-choice:hover {
+  color: var(--ink);
+  border-color: var(--rule);
+}
+
+.vega-choice-on {
+  background: var(--plate-3);
+  border-color: var(--rule);
+  color: var(--ink);
+}
+
+.vega-add-fields {
+  display: grid;
+  gap: 10px;
+}
+
+.vega-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.vega-field > span:first-child {
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.vega-add-input {
+  width: 100%;
+  max-width: 520px;
+  min-width: 0;
+}
+
+.vega-field-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+
+.vega-add-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.vega-add-status {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+/* ——— Models for each job ——— */
+
+.vega-job-sub {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vega-job-ctl {
+  justify-content: flex-end;
+}
+
+.vega-job[data-next] {
+  border-radius: 10px;
+  box-shadow: inset 3px 0 0 var(--mint);
+}
+
+.vega-job-note {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.vega-picked {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.vega-picked-empty {
+  font-size: 13px;
+  color: var(--ink-4);
+}
+
+.vega-picked-name {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.vega-picked-service {
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.vega-picked-note {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.vega-symbols {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.vega-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 6px;
+  background: var(--plate);
+  color: var(--ink-2);
+  font: 500 11px/1.5 var(--ff-body);
+  white-space: nowrap;
+}
+
+.vega-badge[data-known="no"] {
+  border-color: var(--amber-deep);
+  color: var(--amber);
+}
+
+.vega-badge[data-kind="other"] {
+  color: var(--ink-4);
+}
+
+.vega-symbol-icons {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ink-3);
+}
+
+.vega-icon {
+  display: inline-block;
+  flex: none;
+  vertical-align: middle;
+  color: currentColor;
+}
+
+/* ——— Tests ——— */
+
+.vega-test {
+  min-width: 0;
+  padding: 12px 0 2px;
+}
+
+.vega-test-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vega-test-copy b {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.vega-test-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.vega-test-inline {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.vega-status {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+
+.vega-status[data-tone="ok"] {
+  color: var(--mint);
+}
+
+.vega-status[data-tone="error"] {
+  color: var(--amber);
+}
+
+.vega-privacy {
+  margin-top: 14px;
+}
+
+/* ——— Model picker ——— */
+
+.vega-picker-scrim {
+  z-index: 90;
+  padding: 20px;
+}
+
+.vega-picker {
+  display: flex;
+  flex-direction: column;
+  width: min(720px, calc(100vw - 32px));
+  max-width: 100%;
+  max-height: calc(100vh - 40px);
+  min-height: 0;
+  padding: 22px 24px;
+  overflow: hidden;
+}
+
+.vega-picker-head {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.vega-picker-heading {
+  min-width: 0;
+}
+
+.vega-picker-title {
+  margin: 0;
+  font-family: var(--ff-display);
+  font-weight: 500;
+  font-size: 21px;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.vega-picker-for {
+  margin: 3px 0 0;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+.vega-picker-note {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.vega-picker-search {
+  flex: none;
+  width: 100%;
+  margin-top: 12px;
+}
+
+.vega-chips {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.vega-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 9px;
+  background: var(--ground);
+  color: var(--ink-2);
+  font: 400 12.5px/1.2 var(--ff-body);
+  transition:
+    background-color var(--dur-out) var(--ease-out),
+    color var(--dur-out) var(--ease-out),
+    border-color var(--dur-out) var(--ease-out);
+}
+
+.vega-chip:hover {
+  color: var(--ink);
+  border-color: var(--rule);
+}
+
+.vega-chip-on {
+  background: var(--plate-3);
+  border-color: var(--rule);
+  color: var(--ink);
+}
+
+.vega-chip-legend {
+  flex: none;
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-4);
+}
+
+.vega-picker-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-top: 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+}
+
+.vega-picker-error {
+  margin: 0 0 8px;
+}
+
+.vega-pick-section {
+  margin-top: 10px;
+}
+
+.vega-pick-h {
+  margin: 0 0 4px;
+  font: 500 13px/1.4 var(--ff-body);
+  color: var(--ink-3);
+}
+
+.vega-pick-list {
+  display: grid;
+  gap: 2px;
+}
+
+.vega-opt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  transition:
+    background-color var(--dur-out) var(--ease-out),
+    border-color var(--dur-out) var(--ease-out);
+}
+
+.vega-opt:hover:not(:disabled) {
+  background: var(--plate);
+}
+
+.vega-opt-active {
+  background: var(--plate);
+}
+
+.vega-opt-picked {
+  border-color: var(--rule);
+  background: var(--plate-2);
+}
+
+.vega-opt-off,
+.vega-opt:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.vega-opt-main {
+  display: inline-flex;
+  flex: 1 1 160px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.vega-opt-name {
+  font-size: 13.5px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.vega-opt-id {
+  font-family: var(--ff-mono);
+  font-size: 11.5px;
+  color: var(--ink-4);
+  overflow-wrap: anywhere;
+}
+
+.vega-opt-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.vega-opt-context {
+  font-family: var(--ff-mono);
+  font-size: 11.5px;
+  color: var(--ink-4);
+}
+
+.vega-suggested {
+  padding: 1px 6px;
+  border: 1px solid var(--mint-deep);
+  border-radius: 6px;
+  background: var(--mint-faint);
+  color: var(--ink);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.vega-pick-empty {
+  margin: 10px 0;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+.vega-pick-more {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 8px;
+}
+
+.vega-pick-count {
+  font-size: 12px;
+  color: var(--ink-4);
+}
+
+.vega-warning {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--amber-deep);
+  border-radius: 10px;
+  background: var(--amber-faint);
+}
+
+.vega-warning p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.vega-warning-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vega-type-own {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rule-faint);
+}
+
+.vega-type-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.vega-picker-name {
+  flex: 1 1 180px;
+  width: auto;
+  min-width: 0;
+}
+
+.vega-picker-service {
+  flex: 0 1 170px;
+  min-width: 0;
+}
+
+/* ——— Focus and motion ——— */
+
+.vega-settings .seg {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.vega-settings .seg-opt {
+  white-space: normal;
+}
+
+.vega-settings :is(input, select, button):focus-visible,
+.vega-picker :is(input, select, button):focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
+}
+
+.vega-picker .vega-opt:focus-visible {
+  outline-offset: -1px;
+}
+
+@keyframes vega-fade {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (max-width: 960px) {
+  .vega-head-side {
+    justify-content: flex-start;
+  }
+
+  .vega-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .vega-agent-cards {
+    grid-template-columns: 1fr;
+  }
+
+  .vega-row > .set-row-txt {
+    flex: 0 0 auto;
+  }
+
+  .vega-control,
+  .vega-service-actions,
+  .vega-key-saved,
+  .vega-key-edit,
+  .vega-job-ctl,
+  .vega-test-inline,
+  .vega-service-key .vega-key-edit {
+    justify-content: flex-start;
+  }
+
+  .vega-input {
+    width: 100%;
+    max-width: 420px;
+  }
+
+  .vega-key .vega-error {
+    text-align: left;
+  }
+
+  .vega-picker {
+    padding: 18px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vega-missing,
+  .vega-picker,
+  .vega-picker-scrim {
+    animation: none;
+  }
+
+  .vega-agent-card {
+    transition: none;
+  }
+}

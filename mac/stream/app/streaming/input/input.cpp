@@ -30,7 +30,9 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
       m_MouseButtonsDown(),
       m_ButtonsHeldFromCapture(0),
       m_FakeCaptureActive(false),
+      m_Watching(false),
       m_CaptureSystemKeysMode(prefs.captureSysKeysMode),
+      m_ShortcutKeysHeld(false),
       m_MouseCursorCapturedVisibilityState(SDL_DISABLE),
       m_LongPressTimer(0),
       m_StreamWidth(streamWidth),
@@ -142,6 +144,24 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     m_SpecialKeyCombos[KeyComboDismissWarning].keyCode = SDLK_w;
     m_SpecialKeyCombos[KeyComboDismissWarning].scanCode = SDL_SCANCODE_W;
     m_SpecialKeyCombos[KeyComboDismissWarning].enabled = true;
+
+    // Ctrl+Alt+Shift+T asks the launcher to lower the picture for this stream.
+    m_SpecialKeyCombos[KeyComboLowerQuality].keyCombo = KeyComboLowerQuality;
+    m_SpecialKeyCombos[KeyComboLowerQuality].keyCode = SDLK_t;
+    m_SpecialKeyCombos[KeyComboLowerQuality].scanCode = SDL_SCANCODE_T;
+    m_SpecialKeyCombos[KeyComboLowerQuality].enabled = true;
+    m_SpecialKeyCombos[KeyComboToggleMini].keyCombo = KeyComboToggleMini;
+    m_SpecialKeyCombos[KeyComboToggleMini].keyCode = SDLK_p;
+    m_SpecialKeyCombos[KeyComboToggleMini].scanCode = SDL_SCANCODE_P;
+    m_SpecialKeyCombos[KeyComboToggleMini].enabled = true;
+    m_SpecialKeyCombos[KeyComboSaveReplay].keyCombo = KeyComboSaveReplay;
+    m_SpecialKeyCombos[KeyComboSaveReplay].keyCode = SDLK_r;
+    m_SpecialKeyCombos[KeyComboSaveReplay].scanCode = SDL_SCANCODE_R;
+#ifdef Q_OS_DARWIN
+    m_SpecialKeyCombos[KeyComboSaveReplay].enabled = true;
+#else
+    m_SpecialKeyCombos[KeyComboSaveReplay].enabled = false;
+#endif
 
     m_OldIgnoreDevices = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES);
     m_OldIgnoreDevicesExcept = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);
@@ -360,6 +380,12 @@ void SdlInputHandler::notifyFocusLost()
 
     // The same goes for a mouse button: Mission Control keeps its release to itself.
     raiseAllMouseButtons();
+
+    // The keys were let go elsewhere, so the stream has the whole keyboard when it comes back.
+    if (m_ShortcutKeysHeld) {
+        m_ShortcutKeysHeld = false;
+        updateKeyboardGrabState();
+    }
 }
 
 bool SdlInputHandler::isCaptureActive()
@@ -380,6 +406,11 @@ void SdlInputHandler::updateKeyboardGrabState()
     if (m_CaptureSystemKeysMode == StreamingPreferences::CSK_FULLSCREEN &&
             !(windowFlags & SDL_WINDOW_FULLSCREEN)) {
         // Ungrab if it's fullscreen only and we left fullscreen
+        shouldGrab = false;
+    }
+
+    // The launcher's own shortcuts, Vega's among them, begin with Ctrl+Option.
+    if (m_ShortcutKeysHeld) {
         shouldGrab = false;
     }
 
@@ -421,6 +452,11 @@ bool SdlInputHandler::isSystemKeyCaptureActive()
     }
 
     return true;
+}
+
+void SdlInputHandler::setWatching(bool watching)
+{
+    m_Watching = watching;
 }
 
 void SdlInputHandler::setCaptureActive(bool active)
@@ -480,8 +516,29 @@ void SdlInputHandler::setCaptureActive(bool active)
     updateKeyboardGrabState();
 }
 
+void SdlInputHandler::setMouseFree(bool free, bool capture)
+{
+    if (m_AbsoluteMouseMode == free) {
+        return;
+    }
+
+    setCaptureActive(false);
+    raiseAllKeys();
+    m_AbsoluteMouseMode = free;
+    if (capture) {
+        setCaptureActive(true);
+    }
+
+    if (Session::get() != nullptr) {
+        Session::get()->showNote(m_AbsoluteMouseMode ? "Mouse is free" : "Mouse is locked to the stream");
+    }
+}
+
 void SdlInputHandler::handleTouchFingerEvent(SDL_TouchFingerEvent* event)
 {
+    if (m_Watching) {
+        return;
+    }
 #if SDL_VERSION_ATLEAST(2, 0, 10)
     if (SDL_GetTouchDeviceType(event->touchId) != SDL_TOUCH_DEVICE_DIRECT) {
         // Ignore anything that isn't a touchscreen. We may get callbacks

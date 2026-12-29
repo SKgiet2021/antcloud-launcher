@@ -46,7 +46,7 @@ final class AppKitShellService: ShellService {
 
 @MainActor
 final class AppKitWindowService: WindowService {
-    private static let streamID = "com.antcloud-clone.stream"
+    static let streamID = "com.antcloud-clone.stream"
 
     weak var windowController: AppWindowController?
 
@@ -117,6 +117,21 @@ final class PasteboardClipboardService: ClipboardService {
 }
 
 struct UserNotificationService: NotificationService {
+    static func registerCategories() {
+        let keepOn = UNNotificationAction(
+            identifier: TurnOffNotice.keepOnActionId,
+            title: TurnOffNotice.keepOnTitle,
+            options: []
+        )
+        let category = UNNotificationCategory(
+            identifier: TurnOffNotice.categoryId,
+            actions: [keepOn],
+            intentIdentifiers: [],
+            options: []
+        )
+        UNUserNotificationCenter.current().setNotificationCategories([category])
+    }
+
     func notify(title: String, body: String, kind: String?) async -> Bool {
         let center = UNUserNotificationCenter.current()
         do {
@@ -127,6 +142,9 @@ struct UserNotificationService: NotificationService {
             content.body = body
             if let kind {
                 content.userInfo = ["kind": kind]
+                if kind == TurnOffNotice.kind {
+                    content.categoryIdentifier = TurnOffNotice.categoryId
+                }
             }
             let request = UNNotificationRequest(
                 identifier: UUID().uuidString,

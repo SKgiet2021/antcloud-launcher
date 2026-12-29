@@ -160,7 +160,7 @@ public sealed class FakeSocketSession : ISocketSession
     public Action? IsConnectedRead { get; set; }
 
     public SocketConnectionOptions? LastOptions { get; private set; }
-    public List<(string Name, object? Payload)> Emits { get; } = new();
+    public EmitLog Emits { get; } = new();
     public bool Disposed { get; private set; }
     public int ConnectCalls { get; private set; }
 
@@ -256,6 +256,8 @@ public sealed class FakeClientLauncher : IClientLauncher
 
     public IClientProcess? AttachResult { get; set; }
     public Exception? LaunchException { get; set; }
+    /// <summary>Number of the next launches that fail before any process is made.</summary>
+    public int FailLaunchesRemaining { get; set; }
     /// <summary>Optional gate so a test can hold a launch in flight.</summary>
     public TaskCompletionSource? LaunchGate { get; set; }
 
@@ -275,6 +277,12 @@ public sealed class FakeClientLauncher : IClientLauncher
         LastAppName = appName;
         LastSettings = settings;
         LastPin = pin;
+        if (FailLaunchesRemaining > 0)
+        {
+            FailLaunchesRemaining--;
+            throw new InvalidOperationException("launch failed (test)");
+        }
+
         if (LaunchException is not null)
         {
             throw LaunchException;
@@ -318,6 +326,8 @@ public sealed class FakeClientProcess : IClientProcess
     /// <summary>Simulates a hidden client whose graceful quit never arrives.</summary>
     public bool IgnoreQuit { get; set; }
     public event EventHandler<string>? OutputLine;
+    /// <summary>The controller hears this process. A line printed before that is lost.</summary>
+    public bool IsHeard => OutputLine is not null;
 
     public void EmitLine(string line) => OutputLine?.Invoke(this, line);
     public Task WaitForExitAsync(CancellationToken ct = default) => _exit.Task;
@@ -339,11 +349,34 @@ public sealed class FakeClientProcess : IClientProcess
     }
 
     public List<string> Notes { get; } = new();
+    public List<bool> MiniStreamRequests { get; } = new();
 
     public Task ShowNoteAsync(string text)
     {
         Notes.Add(text);
         return Task.CompletedTask;
+    }
+
+    public List<bool> MouseFreeCalls { get; } = new();
+
+    public Task<bool> SetMouseFreeAsync(bool free)
+    {
+        MouseFreeCalls.Add(free);
+        return Task.FromResult(true);
+    }
+
+    public Task<bool> SetMiniStreamAsync(bool on)
+    {
+        MiniStreamRequests.Add(on);
+        return Task.FromResult(true);
+    }
+
+    public int ReplaySaveCalls { get; private set; }
+
+    public Task<bool> SaveReplayAsync()
+    {
+        ReplaySaveCalls++;
+        return Task.FromResult(true);
     }
 
     public void SetVisible(bool visible) => Visible = visible;
@@ -414,6 +447,25 @@ public sealed class FakeVmAddressResolver : IVmAddressResolver
         var resolved = Handler is not null ? Handler(apiAddress) : Result ?? apiAddress;
         return Task.FromResult(resolved);
     }
+}
+
+/// <summary>What was sent, in order. Tests read it while the controller still sends, so every look is at a copy.</summary>
+public sealed class EmitLog : IEnumerable<(string Name, object? Payload)>
+{
+    private readonly List<(string Name, object? Payload)> _items = new();
+
+    public int Count { get { lock (_items) { return _items.Count; } } }
+    public (string Name, object? Payload) this[int index] { get { lock (_items) { return _items[index]; } } }
+    public void Add((string Name, object? Payload) item) { lock (_items) { _items.Add(item); } }
+    public void Clear() { lock (_items) { _items.Clear(); } }
+    public int FindIndex(Predicate<(string Name, object? Payload)> match) { lock (_items) { return _items.FindIndex(match); } }
+
+    public IEnumerator<(string Name, object? Payload)> GetEnumerator()
+    {
+        lock (_items) { return _items.ToList().GetEnumerator(); }
+    }
+
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }
 
 public static class Wait

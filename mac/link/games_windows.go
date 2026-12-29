@@ -14,6 +14,11 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+// windowsCall runs one of Windows' functions by its address. The next line makes
+// Go keep what the arguments point to on the heap: on the stack it could move
+// while Windows still writes to the old place.
+//
+//go:uintptrescapes
 func windowsCall(fn uintptr, args ...uintptr) uintptr {
 	r, _, _ := syscall.SyscallN(fn, args...)
 	return r

@@ -141,12 +141,14 @@ public class NovaBridgeNativeToolsTests
     public async Task Link_sign_in_opens_only_the_real_sign_in_page(string url, bool opens)
     {
         var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
-        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new { state = "sign-in", signInUrl = url }));
         using var link = new AntcloudLinkHost(
             "/bin/cat", string.Empty, path);
         try
         {
             link.Start();
+            // The helper only counts once it runs.
+            Assert.True(SpinWait.SpinUntil(() => link.Pid is not null, TimeSpan.FromSeconds(10)));
+            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new { state = "sign-in", signInUrl = url }));
             var shell = new NullNativeShell();
             var (bridge, _, _) = CreateBridge(link: link, shell: shell);
 
@@ -154,6 +156,8 @@ public class NovaBridgeNativeToolsTests
                 await bridge.InvokeAsync("link.status", null), HostJson.Options);
             Assert.Equal("sign-in", status.GetProperty("state").GetString());
             Assert.Equal(opens, status.GetProperty("canSignIn").GetBoolean());
+            // An older helper leaves the account out; the app then shows none.
+            Assert.Null(status.GetProperty("account").GetString());
 
             if (opens)
             {
@@ -169,6 +173,143 @@ public class NovaBridgeNativeToolsTests
         finally
         {
             File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task Link_status_names_the_account_of_this_side()
+    {
+        var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        using var link = new AntcloudLinkHost("/bin/cat", string.Empty, path);
+        try
+        {
+            link.Start();
+            Assert.True(SpinWait.SpinUntil(() => link.Pid is not null, TimeSpan.FromSeconds(10)));
+            await File.WriteAllTextAsync(path, """{ "state": "waiting", "account": "friend@example.com" }""");
+            var (bridge, _, _) = CreateBridge(link: link);
+
+            var status = JsonSerializer.SerializeToElement(
+                await bridge.InvokeAsync("link.status", null), HostJson.Options);
+
+            Assert.Equal("friend@example.com", status.GetProperty("account").GetString());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task Link_status_does_not_report_a_status_from_before_the_helper_started()
+    {
+        var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        await File.WriteAllTextAsync(path,
+            """{ "state": "connected", "account": "old@example.com", "signInUrl": "https://login.tailscale.com/a/old" }""");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow - TimeSpan.FromMinutes(1));
+        using var link = new AntcloudLinkHost("/bin/cat", string.Empty, path);
+        try
+        {
+            link.Start();
+            Assert.True(SpinWait.SpinUntil(() => link.Pid is not null, TimeSpan.FromSeconds(10)));
+            var (bridge, _, _) = CreateBridge(link: link);
+
+            var status = JsonSerializer.SerializeToElement(
+                await bridge.InvokeAsync("link.status", null), HostJson.Options);
+
+            Assert.Equal("starting", status.GetProperty("state").GetString());
+            Assert.Null(status.GetProperty("account").GetString());
+            Assert.False(status.GetProperty("canSignIn").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, status.GetProperty("detail").ValueKind);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task Link_status_gives_out_the_error_detail_only_in_the_error_state()
+    {
+        var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        using var link = new AntcloudLinkHost("/bin/cat", string.Empty, path);
+        try
+        {
+            link.Start();
+            Assert.True(SpinWait.SpinUntil(() => link.Pid is not null, TimeSpan.FromSeconds(10)));
+            var (bridge, _, _) = CreateBridge(link: link);
+
+            await File.WriteAllTextAsync(path, """{ "state": "connected", "detail": "not an error" }""");
+            var connected = JsonSerializer.SerializeToElement(
+                await bridge.InvokeAsync("link.status", null), HostJson.Options);
+            Assert.Equal(JsonValueKind.Null, connected.GetProperty("detail").ValueKind);
+
+            await File.WriteAllTextAsync(path, """{ "state": "error", "detail": "the other PC does not answer" }""");
+            var error = JsonSerializer.SerializeToElement(
+                await bridge.InvokeAsync("link.status", null), HostJson.Options);
+            Assert.Equal("the other PC does not answer", error.GetProperty("detail").GetString());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task Link_status_detail_never_contains_the_sign_in_address_or_a_key_and_is_short()
+    {
+        var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        var url = "https://login.tailscale.com/a/secret";
+        var statusJson = JsonSerializer.Serialize(new
+        {
+            state = "error",
+            signInUrl = url,
+            detail = $"failed to sign in at {url}: tskey-auth-supersecret key=another {new string('x', 500)}"
+        });
+        using var link = new AntcloudLinkHost("/bin/cat", string.Empty, path);
+        try
+        {
+            link.Start();
+            Assert.True(SpinWait.SpinUntil(() => link.Pid is not null, TimeSpan.FromSeconds(10)));
+            await File.WriteAllTextAsync(path, statusJson);
+            var (bridge, _, _) = CreateBridge(link: link);
+
+            var status = JsonSerializer.SerializeToElement(
+                await bridge.InvokeAsync("link.status", null), HostJson.Options);
+            var detail = status.GetProperty("detail").GetString();
+
+            Assert.NotNull(detail);
+            Assert.DoesNotContain(url, detail);
+            Assert.DoesNotContain("login.tailscale.com", detail);
+            Assert.DoesNotContain("tskey-auth-supersecret", detail);
+            Assert.DoesNotContain("another", detail);
+            Assert.True(detail!.Length <= 300);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task Link_sign_out_drops_the_account_of_this_side()
+    {
+        var folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            var node = Directory.CreateDirectory(Path.Combine(folder.FullName, "node"));
+            using var link = new AntcloudLinkHost(
+                "/bin/cat", string.Empty, Path.Combine(folder.FullName, "status.json"));
+            link.Start();
+            Assert.True(SpinWait.SpinUntil(() => link.Pid is not null, TimeSpan.FromSeconds(10)));
+            var (bridge, _, _) = CreateBridge(link: link);
+
+            await bridge.InvokeAsync("link.signOut", null);
+
+            Assert.False(Directory.Exists(node.FullName));
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
         }
     }
 

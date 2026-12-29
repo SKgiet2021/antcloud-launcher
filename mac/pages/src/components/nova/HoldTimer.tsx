@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { whileShown } from "@/lib/nova/onScreen";
 import styles from "./HoldTimer.module.css";
 
 const CHOICES = [
@@ -100,13 +101,13 @@ export function HoldTimer() {
     const stopMs = Date.parse(stopAt);
     if (stopMs <= Date.now()) return;
 
-    const id = window.setInterval(() => {
+    const stop = whileShown(() => {
       const current = Date.now();
       setNow(current);
-      if (current >= stopMs) window.clearInterval(id);
+      if (current >= stopMs) stop();
     }, 1000);
 
-    return () => window.clearInterval(id);
+    return stop;
   }, [stopAt]);
 
   if (!supported || !bridge) return null;

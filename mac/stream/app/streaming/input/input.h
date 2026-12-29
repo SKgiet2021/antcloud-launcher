@@ -8,6 +8,7 @@
 #include "backend/computermanager.h"
 
 #include <SDL.h>
+#include <QList>
 
 struct GamepadState {
     SDL_GameController* controller;
@@ -105,6 +106,9 @@ public:
 
     void raiseAllKeys();
 
+    // Lets go of every button, stick and trigger on the PC.
+    void releaseAllGamepads();
+
     // Types text on the PC. Line endings in the buffer are tidied in place.
     void typeText(char* text);
 
@@ -126,6 +130,32 @@ public:
     bool isSystemKeyCaptureActive();
 
     void setCaptureActive(bool active);
+
+    // Locks the mouse to the stream or frees it, without leaving keys held on the PC.
+    void setMouseFree(bool free, bool capture = true);
+    // While the small stream window is only watching, input stops here.
+    void setWatching(bool watching);
+
+#ifdef Q_OS_DARWIN
+    // The distance of moves the last motion event took along, once.
+    double takeBatchedMotion()
+    {
+        const double distance = m_BatchedMotion;
+        m_BatchedMotion = 0;
+        return distance;
+    }
+
+    // Vega drives the PC straight through the stream, also while the window
+    // is small or hidden. These ignore m_Watching and the person's settings.
+    bool vegaMove(double x, double y, int streamWidth, int streamHeight);
+    bool vegaButton(const QString& button, bool down);
+    bool vegaScroll(int amount);
+    bool vegaHScroll(int amount);
+    bool vegaTurn(int dx, int dy);
+    bool vegaKey(int vk, bool down);
+    void vegaText(const QString& text);
+    void releaseVegaInputs();
+#endif
 
     bool isMouseInVideoRegion(int mouseX, int mouseY, int windowWidth = -1, int windowHeight = -1);
 
@@ -152,6 +182,9 @@ private:
         KeyComboToggleCaptureSysKeys,
         KeyComboToggleMic,
         KeyComboDismissWarning,
+        KeyComboLowerQuality,
+        KeyComboToggleMini,
+        KeyComboSaveReplay,
         KeyComboMax
     };
 
@@ -214,10 +247,19 @@ private:
     int m_MouseButtonsDown[SDL_BUTTON_X2 + 1]; // What each button holds down on the PC, or 0
     Uint32 m_ButtonsHeldFromCapture;
     bool m_FakeCaptureActive;
+    bool m_Watching;
+    // How far the mouse went in moves that were taken along with an earlier one.
+    double m_BatchedMotion = 0;
+#ifdef Q_OS_DARWIN
+    // What Vega keeps down, so it can let go of all of it at the end of a run.
+    QList<int> m_VegaButtonsDown;
+    QList<int> m_VegaKeysDown;
+#endif
     QString m_OldIgnoreDevices;
     QString m_OldIgnoreDevicesExcept;
     QStringList m_IgnoreDeviceGuids;
     StreamingPreferences::CaptureSysKeysMode m_CaptureSystemKeysMode;
+    bool m_ShortcutKeysHeld;
     int m_MouseCursorCapturedVisibilityState;
 
     struct {

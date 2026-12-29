@@ -821,6 +821,10 @@ public sealed class SystemClientProcess : IClientProcess
 
     public Task<bool> TypeTextAsync(string text) => SendCommandAsync(new { cmd = "type", text });
 
+    public Task<bool> SetMouseFreeAsync(bool free) => SendCommandAsync(new { cmd = "mouse", free });
+    public Task<bool> SetMiniStreamAsync(bool on) => SendCommandAsync(new { cmd = "mini", on });
+    public Task<bool> SaveReplayAsync() => SendCommandAsync(new { cmd = "replay.save" });
+
     /// <summary>Best effort: a client that is starting or closing has no pipe.</summary>
     private async Task<bool> SendCommandAsync(object command)
     {

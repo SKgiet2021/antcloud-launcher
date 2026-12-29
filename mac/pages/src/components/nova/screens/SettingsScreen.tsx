@@ -1,7 +1,7 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useEffect, useState, type ReactNode } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import "../../../styles/screens/settings-dev.css";
 import { nova, toast, useNova } from "@/lib/nova/useNova";
 import { confirmActionDialog } from "@/lib/nova/stopDialog";
@@ -11,10 +11,20 @@ import { failureText } from "@/lib/nova/failureText";
 import { codecLabel, daysUntil, fmtDate, fmtDur, fmtPlanTotal, fmtRtt, presetLabel, streamLine } from "@/lib/nova/format";
 import { CLIPBOARD_HOTKEY, type StreamPreset, type StreamSettings } from "@/lib/nova/types";
 import { deviceName, shortcut, usePlatform } from "@/lib/nova/platform";
+import {
+  HELPER_INSTALL_LINE,
+  HELPER_REMOVE_LINE,
+  helperAccountChanged,
+  helperWasConnected,
+  rememberAccountChanged,
+  rememberHelper,
+} from "@/lib/nova/helperInstall";
 import { useLinkStatus } from "@/lib/nova/useLinkStatus";
 import { BridgeMethods, isNovaBridge, type LinkStatus, type UpdateCheckResult } from "@/bridge/types";
 import { StreamShortcuts } from "../Shortcuts";
 import { DesktopAlertsSettings } from "./DesktopAlertsSettings";
+import { ScheduleSettings } from "./ScheduleSettings";
+import { VegaSettings } from "./VegaSettings";
 import {
   LOCAL_BASELINE_VERSION,
   LOCAL_CUSTOM_REVISION,
@@ -39,8 +49,11 @@ const LEAVE_OPTIONS: ReadonlyArray<{
 /** Most used first. */
 const SECTIONS = [
   { id: "stream", label: "Stream" },
+  { id: "vega", label: "Vega", macOnly: true },
   { id: "clipboard", label: "Clipboard" },
+  { id: "helper", label: "PC helper", macOnly: true },
   { id: "capture", label: "Recording" },
+  { id: "schedule", label: "Ready at a time" },
   { id: "hotkeys", label: "Shortcuts and controller" },
   { id: "app", label: "Alerts and motion" },
   { id: "account", label: "Account" },
@@ -48,6 +61,11 @@ const SECTIONS = [
   { id: "help", label: "Help and logs" },
 ] as const;
 type Section = (typeof SECTIONS)[number]["id"];
+
+/** Two minutes of a running stream with the link still waiting. */
+const WAITING_CHECK_MS = 2 * 60 * 1000;
+/** Without internet the link stays "starting" and says nothing about it. */
+const STARTING_CHECK_MS = 20 * 1000;
 
 async function applyPresetWithFeedback(preset: StreamPreset): Promise<void> {
   try {
@@ -60,26 +78,34 @@ async function applyPresetWithFeedback(preset: StreamPreset): Promise<void> {
   }
 }
 
-function sectionFrom(value: unknown): Section | null {
-  return SECTIONS.some((s) => s.id === value) ? (value as Section) : null;
+function sectionFrom(value: unknown, mac: boolean): Section | null {
+  const id = value === "pc-helper" ? "helper" : value;
+  const match = SECTIONS.find((s) => s.id === id && (!("macOnly" in s) || mac));
+  return match ? match.id : null;
+}
+
+function visibleSections(mac: boolean) {
+  return SECTIONS.filter((s) => !("macOnly" in s) || mac);
 }
 
 /** Settings — an index on the left, one topic at a time on the right. */
 export function SettingsScreen() {
+  const mac = usePlatform();
   const location = useLocation();
-  const requestedSection = sectionFrom((location.state as { section?: unknown } | null)?.section);
-  const querySection = sectionFrom(new URLSearchParams(location.search).get("section"));
+  const requestedSection = sectionFrom((location.state as { section?: unknown } | null)?.section, mac);
+  const querySection = sectionFrom(new URLSearchParams(location.search).get("section"), mac);
   const initialSection = requestedSection ?? querySection ?? "stream";
   return <SettingsScreenBody key={`${location.key}:${location.search}`} initialSection={initialSection} />;
 }
 
 function SettingsScreenBody({ initialSection }: { initialSection: Section }) {
+  const mac = usePlatform();
   const [section, setSection] = useState<Section>(initialSection);
   return (
     <ScreenShell>
       <div className="set-wrap">
         <nav className="set-rail nova-rise" aria-label="Settings sections">
-          {SECTIONS.map((s) => (
+          {visibleSections(mac).map((s) => (
             <button key={s.id} type="button" data-on={section === s.id || undefined} onClick={() => setSection(s.id)}>
               {s.label}
             </button>
@@ -87,8 +113,11 @@ function SettingsScreenBody({ initialSection }: { initialSection: Section }) {
         </nav>
         <div className="set-pane nova-scroll nova-rise-late" key={section}>
           {section === "stream" && <StreamPane />}
+          {section === "vega" && mac && <VegaSettings />}
           {section === "clipboard" && <ClipboardPane />}
+          {section === "helper" && mac && <HelperPane />}
           {section === "capture" && <CapturePane />}
+          {section === "schedule" && <ScheduleSettings />}
           {section === "hotkeys" && <HotkeysPane />}
           {section === "app" && <AppPane />}
           {section === "account" && <AccountPane />}
@@ -346,7 +375,7 @@ function CapturePane() {
 
   return (
     <>
-      <PaneHead title="Recording" sub="Used the next time you record a stream. You start one from the Streaming page." />
+      <PaneHead title="Recording" sub="Recording settings are used the next time you record. Instant replay works while a stream is open; you start recording from the Streaming page." />
       <div className="set-group">
         <Row title="Frame rate">
           <Seg
@@ -383,8 +412,35 @@ function CapturePane() {
         </Row>
         <Row title="Saved in" value={mac ? "Movies/Antcloud" : "Videos\\Antcloud"} />
       </div>
+      <div className="set-group">
+        <Row title="Instant replay" note="Keeps the last part of the stream so you can save it with a shortcut in the stream. Off keeps nothing.">
+          <SwitchLike checked={n.settings.instantReplay} onChange={(v) => void save({ instantReplay: v })} label="Instant replay" />
+        </Row>
+        {n.settings.instantReplay && (
+          <Row title="Save the last" note={`Press ${shortcut("Ctrl+Alt+Shift+R", mac)} in the stream. Kept in memory, up to 1 GB. At very high picture quality a replay can be shorter.`}>
+            <Seg
+              options={["30 seconds", "1 minute", "2 minutes"] as const}
+              value={replayLengthLabel(n.settings.instantReplaySeconds)}
+              onChange={(v) => void save({ instantReplaySeconds: replayLengthSeconds(v) })}
+              ariaLabel="Instant replay length"
+            />
+          </Row>
+        )}
+      </div>
     </>
   );
+}
+
+function replayLengthLabel(seconds: number): "30 seconds" | "1 minute" | "2 minutes" {
+  if (seconds === 30) return "30 seconds";
+  if (seconds === 120) return "2 minutes";
+  return "1 minute";
+}
+
+function replayLengthSeconds(label: "30 seconds" | "1 minute" | "2 minutes"): number {
+  if (label === "30 seconds") return 30;
+  if (label === "2 minutes") return 120;
+  return 60;
 }
 
 function HotkeysPane() {
@@ -420,6 +476,319 @@ const LINK_STATE: Record<string, string> = {
   off: "Off",
 };
 
+async function requestLinkSignIn(): Promise<void> {
+  const bridge: unknown = (window as unknown as { nova?: unknown }).nova;
+  if (!isNovaBridge(bridge)) return;
+  try {
+    await bridge.invoke(BridgeMethods.linkSignIn);
+  } catch {
+    toast.error("Sign-in did not open", "Wait a few seconds and try again.");
+  }
+}
+
+/** True once something has gone on for this long without a break. */
+function useLasting(on: boolean, ms: number): boolean {
+  const [lasting, setLasting] = useState(false);
+  useEffect(() => {
+    setLasting(false);
+    if (!on) return;
+    const timer = setTimeout(() => setLasting(true), ms);
+    return () => clearTimeout(timer);
+  }, [on, ms]);
+  return on && lasting;
+}
+
+/** Why the sign-in page cannot open right now, or null when it can. */
+function signInProblem(status: LinkStatus | null, startingLong: boolean): string | null {
+  if (!status || status.canSignIn) return null;
+  if (!status.available) return "This copy of Antcloud can't do this. Get the newest version.";
+  switch (status.state) {
+    case "starting":
+      return startingLong
+        ? "Still getting ready. Check the internet on this Mac."
+        : "Getting ready. This takes a few seconds.";
+    case "sign-in":
+      return "The owner of this Tailscale account still has to approve this Mac on the Tailscale website.";
+    case "error":
+      if (
+        status.detail &&
+        /address\s+(?:is\s+)?already\s+in\s+use|only one usage of each socket address/i.test(status.detail)
+      ) {
+        return "Another copy of Antcloud or its helper is running on this Mac. Quit it or restart your Mac.";
+      }
+      return "That did not work, and Antcloud is trying again. Check the internet on this Mac.";
+    default:
+      return "This part of Antcloud is not running yet. If this stays, quit Antcloud and open it again.";
+  }
+}
+
+function HelperPane() {
+  const n = useNova();
+  const mac = usePlatform();
+  const status = useLinkStatus();
+  const [signingIn, setSigningIn] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [remembered, setRemembered] = useState(helperWasConnected);
+  const [accountChanged, setAccountChanged] = useState(helperAccountChanged);
+
+  const streaming = n.snapshot.state === "Streaming";
+  const state = status?.available ? status.state : undefined;
+  const waiting = state === "waiting";
+  const connected = state === "connected";
+  const starting = state === "starting";
+  const signedIn = waiting || connected;
+  const account = status?.account;
+  const waitingLong = useLasting(streaming && waiting, WAITING_CHECK_MS);
+  const startingLong = useLasting(starting, STARTING_CHECK_MS);
+  const problem = signingOut ? "Signing out. This takes a few seconds." : signInProblem(status, startingLong);
+  // The PC only answers while it streams, so a finished setup is remembered.
+  // One that stays silent during a long stream needs another look.
+  const setUp = connected || (remembered && !waitingLong);
+
+  useEffect(() => {
+    if (!connected) return;
+    rememberHelper(true);
+    rememberAccountChanged(false);
+    setRemembered(true);
+    setAccountChanged(false);
+  }, [connected]);
+
+  const signIn = async () => {
+    if (signingIn) return;
+    setSigningIn(true);
+    try {
+      await requestLinkSignIn();
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const signOut = async () => {
+    const bridge: unknown = (window as unknown as { nova?: unknown }).nova;
+    if (signingOut || !isNovaBridge(bridge)) return;
+    const approved = await confirmActionDialog({
+      title: "Use another account on this Mac?",
+      body: "Antcloud signs out of Tailscale on this Mac. Then you sign in again with the account you want. Your PC needs the same one.",
+      confirmLabel: "Sign out",
+    });
+    if (!approved) return;
+    setSigningOut(true);
+    try {
+      await bridge.invoke(BridgeMethods.linkSignOut);
+      // The PC may still have the old account.
+      rememberHelper(false);
+      rememberAccountChanged(true);
+      setRemembered(false);
+      setAccountChanged(true);
+    } catch {
+      toast.error("This Mac is still signed in", "Wait a few seconds and try again.");
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
+  const typeLine = async (line: string, name: string): Promise<boolean> => {
+    if (!streaming) return false;
+    const cmd = nova.createClipboardPasteCommand(line);
+    const result = await nova.pasteToVm(cmd.text);
+    if (result.ok) {
+      toast.ok(`${name} line sent`, "Press Return in the PowerShell window on your PC.");
+    } else {
+      toast.error(`${name} line not sent`, result.message ?? "Try again.");
+    }
+    return result.ok;
+  };
+
+  const typeRemoveLine = async () => {
+    if (!(await typeLine(HELPER_REMOVE_LINE, "Remove"))) return;
+    rememberHelper(false);
+    rememberAccountChanged(false);
+    setRemembered(false);
+    setAccountChanged(false);
+  };
+
+  const copyInstallLine = async () => {
+    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+      toast.error("Copy failed", "The clipboard is unavailable.");
+      return;
+    }
+    try {
+      await clipboard.writeText(HELPER_INSTALL_LINE);
+      // Without the helper the PC does not share the clipboard yet.
+      toast.ok(
+        "Install line copied",
+        `Click the PowerShell window on your PC, then press ${shortcut(CLIPBOARD_HOTKEY, mac)}.`,
+      );
+    } catch {
+      toast.error("Copy failed", "The clipboard is unavailable.");
+    }
+  };
+
+  return (
+    <>
+      <PaneHead
+        title="Set up your PC helper"
+        sub="Lets Antcloud show the games on your PC and start them. Streaming works fully without it, so it is optional. You do this once, and it takes about five minutes."
+      />
+      <div className="set-helper-status" role="status" aria-live="polite">
+        {connected ? (
+          <span className="chip chip-mint">Your PC helper is connected</span>
+        ) : (
+          setUp &&
+          signedIn && (
+            <span>Your PC helper is set up. It connects about half a minute after your stream starts.</span>
+          )
+        )}
+      </div>
+      <ol className="set-steps" aria-label="PC helper setup steps">
+        <li className="set-step" data-done={signedIn || undefined} data-state={signedIn ? "done" : "todo"}>
+          <div className="set-step-body">
+            <b>Sign in on this Mac</b>
+            {signedIn ? (
+              <>
+                <p>This Mac is signed in{account && ` as ${account}`}. Your PC needs the same account.</p>
+                <div className="set-step-actions">
+                  <Btn
+                    variant="quiet"
+                    className="btn-sm"
+                    disabled={signingOut}
+                    aria-busy={signingOut || undefined}
+                    onClick={() => void signOut()}
+                  >
+                    Use another account
+                  </Btn>
+                </div>
+              </>
+            ) : (
+              <>
+                <p>
+                  A web page opens. Sign in there with Google, Microsoft or Apple, for example. That gives you a
+                  free account at Tailscale, the service that joins this Mac and your PC. Remember what you
+                  picked, because your PC needs the same account. Then come back here: this step turns to Done by
+                  itself.
+                </p>
+                <div className="set-step-actions">
+                  <Btn
+                    variant="quiet"
+                    className="btn-sm"
+                    disabled={signingIn || signingOut || !status?.canSignIn}
+                    aria-busy={signingIn || undefined}
+                    onClick={() => void signIn()}
+                  >
+                    Sign in
+                  </Btn>
+                </div>
+                <div aria-live="polite">{problem && <p className="set-step-note">{problem}</p>}</div>
+              </>
+            )}
+          </div>
+          <span className="set-step-state">{signedIn ? "Done" : starting ? "Checking" : "To do"}</span>
+        </li>
+        <li className="set-step" data-done={setUp || undefined} data-state={setUp ? "done" : "todo"}>
+          <div className="set-step-body">
+            <b>Install the helper on your PC</b>
+            {streaming ? (
+              <ol className="set-substeps">
+                <li>
+                  In the stream, click the Start button (the Windows logo at the bottom of the screen). Type
+                  powershell and press Return. A window with a blinking line opens.
+                </li>
+                <li>
+                  Come back here and press &quot;Type the install line&quot;. The line appears in that window.
+                </li>
+                <li>
+                  Click that window and press Return. Within a few minutes it says &quot;The Antcloud helper is
+                  running&quot;.
+                </li>
+              </ol>
+            ) : (
+              <p>Start your PC first and wait until you see its desktop. Then come back here.</p>
+            )}
+            <div className="set-step-actions">
+              {accountChanged && (
+                <Btn
+                  variant="quiet"
+                  className="btn-sm"
+                  disabled={!streaming}
+                  onClick={() => void typeRemoveLine()}
+                >
+                  Type the remove line
+                </Btn>
+              )}
+              <Btn
+                variant="quiet"
+                className="btn-sm"
+                disabled={!streaming}
+                onClick={() => void typeLine(HELPER_INSTALL_LINE, "Install")}
+              >
+                Type the install line
+              </Btn>
+            </div>
+            <details className="set-line">
+              <summary>Show the line</summary>
+              <div className="set-install">
+                <code>{HELPER_INSTALL_LINE}</code>
+                <Btn variant="quiet" className="btn-sm" onClick={() => void copyInstallLine()}>
+                  Copy
+                </Btn>
+              </div>
+            </details>
+            <p className="set-step-note">
+              {accountChanged
+                ? "Your PC still has the old account. Type the remove line first, then the install line."
+                : "It downloads the helper from this app's page on GitHub, checks it, and starts it. If Windows asks about the network, choose Allow. Not sure it worked? Do this step again, that is safe."}
+            </p>
+          </div>
+          <span className="set-step-state">{setUp ? "Done" : "To do"}</span>
+        </li>
+        <li className="set-step" data-done={setUp || undefined} data-state={setUp ? "done" : "todo"}>
+          <div className="set-step-body">
+            <b>Sign in on your PC with the same account</b>
+            <p>
+              Wait about half a minute after step 2. Then click the small arrow (^) next to the clock on your PC,
+              right-click the round dot and choose Sign in. No Sign in there yet? Wait a little and look again.
+              {account && ` Use ${account} there too.`} Steps 2 and 3 turn to Done together.
+            </p>
+            <div className="set-step-notes" aria-live="polite">
+              {waiting && !setUp && (
+                <p className="set-step-note">It connects about 30 seconds after the stream starts.</p>
+              )}
+              {waitingLong && (
+                <p className="set-step-note">
+                  Still nothing? Check that both sides use the same account. The list of the round dot shows
+                  the one on your PC when the helper is up to date. If no account is shown there, do step 2
+                  again to update the helper. Is it the wrong one on this Mac? Press &quot;Use another
+                  account&quot; in step 1. Is it the wrong one on your PC? Remove the helper below, then do
+                  steps 2 and 3 again.
+                </p>
+              )}
+            </div>
+          </div>
+          <span className="set-step-state">{setUp ? "Done" : "To do"}</span>
+        </li>
+      </ol>
+      <div className="set-group">
+        <Row
+          title="Remove the helper from your PC"
+          note={
+            streaming
+              ? "Open PowerShell on your PC as in step 2, press this button, then press Return there. This deletes the helper and its sign-in from your PC. Your games and files stay."
+              : "Deletes the helper and its sign-in from your PC. Your games and files stay. Start your PC first."
+          }
+        >
+          <Btn variant="quiet" className="btn-sm" disabled={!streaming} onClick={() => void typeRemoveLine()}>
+            Type the remove line
+          </Btn>
+        </Row>
+      </div>
+      <p className="set-sub set-foot">
+        Tailscale asks for a new sign-in after about six months. Then do step 1 or 3 again.
+      </p>
+    </>
+  );
+}
+
 /** The built-in link to the cloud PC. It follows the clipboard switch; a build without it shows nothing. */
 function LinkRow() {
   const mac = usePlatform();
@@ -434,17 +803,8 @@ function LinkRow() {
     ) : null;
   }
 
-  const signIn = async () => {
-    const bridge: unknown = (window as unknown as { nova?: unknown }).nova;
-    if (!isNovaBridge(bridge)) return;
-    try {
-      await bridge.invoke(BridgeMethods.linkSignIn);
-    } catch {
-      toast.error("Sign-in did not open", "Wait a few seconds and try again.");
-    }
-  };
-
   const signInNeeded = mac && status.state === "sign-in";
+  const setupNeeded = mac && (status.state === "sign-in" || status.state === "off");
   return (
     <>
       <Row
@@ -455,16 +815,25 @@ function LinkRow() {
             : "Carries the copied text and your list of games. It connects about 30 seconds after the stream starts."
         }
         below={
-          signInNeeded ? (
-            <span style={{ display: "block", marginTop: 4, opacity: 0.8 }}>
-              Without it you can still send text: copy it on your Mac and press{" "}
-              {shortcut(CLIPBOARD_HOTKEY, mac)} in the stream.
-            </span>
+          setupNeeded ? (
+            <>
+              {signInNeeded && (
+                <span style={{ display: "block", marginTop: 4, opacity: 0.8 }}>
+                  Without it you can still send text: copy it on your Mac and press{" "}
+                  {shortcut(CLIPBOARD_HOTKEY, mac)} in the stream.
+                </span>
+              )}
+              <span style={{ display: "block", marginTop: 4 }}>
+                <Link className="set-link" to="/settings" state={{ section: "helper" }}>
+                  Set up your PC helper
+                </Link>
+              </span>
+            </>
           ) : undefined
         }
         value={status.canSignIn ? undefined : (LINK_STATE[status.state] ?? "Starting")}
       >
-        <Btn onClick={() => void signIn()}>Sign in</Btn>
+        <Btn onClick={() => void requestLinkSignIn()}>Sign in</Btn>
       </Row>
       {mac && status.clipboardAccess === "denied" && (
         <Row

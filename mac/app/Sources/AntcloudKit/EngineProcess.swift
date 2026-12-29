@@ -98,6 +98,8 @@ public final class EngineProcess: @unchecked Sendable {
     private var shutdownGeneration = 0
     private var sigtermSent = false
     private var sigkillSent = false
+    private var stdoutEnded = false
+    private var exit: (status: Int32, wasSignaled: Bool)?
     private var linesHeard = 0
     private var keepsWatch = false
     private var isWatching = false
@@ -236,8 +238,17 @@ public final class EngineProcess: @unchecked Sendable {
     /// failed with `offline` if the engine disappears. Every call is answered:
     /// the engine skips a line that is too long without a word.
     public func callFromPage(id: JSONValue, method: String, payload: JSONValue) {
-        let call = NovaCall(id: id, method: method, payload: payload)
-        guard let data = try? BridgeCodec.encodeLine(.call(call)), data.count <= configuration.maxLineBytes else {
+        call(id: id, method: method, payload: payload)
+    }
+
+    /// The same call on behalf of the app itself, with an id the page never uses.
+    public func callFromApp(id: JSONValue, method: String, payload: JSONValue) {
+        call(id: id, method: method, payload: payload)
+    }
+
+    private func call(id: JSONValue, method: String, payload: JSONValue) {
+        let request = NovaCall(id: id, method: method, payload: payload)
+        guard let data = try? BridgeCodec.encodeLine(.call(request)), data.count <= configuration.maxLineBytes else {
             emit(.response(NovaResponse(id: id, error: Self.tooLongError)))
             return
         }
@@ -279,10 +290,12 @@ public final class EngineProcess: @unchecked Sendable {
     }
 
     private func handleStdoutEOF() {
+        stdoutEnded = true
         guard phase != .terminated else { return }
         if let last = lineFramer.finish() {
             handleLine(last)
         }
+        if exit != nil { finishExitLocked() }
     }
 
     private func handleLine(_ line: Data) {
@@ -378,8 +391,17 @@ public final class EngineProcess: @unchecked Sendable {
 
     // MARK: Termination
 
+    /// The exit can be known before the last lines were read, and they may hold an answer. Something the engine
+    /// started may keep its output open, so the wait for the end is short.
     private func handleProcessExit(status: Int32, wasSignaled: Bool) {
-        guard phase != .terminated else { return }
+        guard phase != .terminated, exit == nil else { return }
+        exit = (status, wasSignaled)
+        guard !stdoutEnded else { return finishExitLocked() }
+        stateQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.finishExitLocked() }
+    }
+
+    private func finishExitLocked() {
+        guard phase != .terminated, let (status, wasSignaled) = exit else { return }
         let wasUnexpected = phase == .running || phase == .idle
         phase = .terminated
         endSilenceLocked()

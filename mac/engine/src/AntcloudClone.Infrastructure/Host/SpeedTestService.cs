@@ -355,15 +355,17 @@ public sealed class SpeedTestService
 
         // The transfer can finish inside the warm-up window on a very fast
         // line. In that case the whole run is the measurement: discarding it
-        // would report no download at all for the fastest connections.
-        if (warmupAt is null || afterWarmup == 0)
+        // would report no download at all for the fastest connections. The same
+        // goes for one that ends right after it: the last bytes divided by next
+        // to no time gave thousands of Mbps.
+        var whole = Stopwatch.GetElapsedTime(started).TotalSeconds;
+        var seconds = whole - (warmupAt ?? whole);
+        if (seconds <= 0.2)
         {
-            var whole = Stopwatch.GetElapsedTime(started).TotalSeconds;
             return whole <= 0 ? null : Math.Round(total * 8 / whole / 1_000_000, 1);
         }
 
-        var seconds = Stopwatch.GetElapsedTime(started).TotalSeconds - warmupAt.Value;
-        return seconds <= 0 ? null : Math.Round(afterWarmup * 8 / seconds / 1_000_000, 1);
+        return Math.Round(afterWarmup * 8 / seconds / 1_000_000, 1);
     }
 
     /// <summary>

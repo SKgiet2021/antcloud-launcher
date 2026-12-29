@@ -63,8 +63,9 @@ export function fmtBitrate(kbps: number | null) {
   return `${fmtInt(kbps)} kbps`;
 }
 
-export const fmtTime = (d: Date) =>
-  `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+/** The time as the Mac shows it: "7:50 PM", or "19:50" where the 24-hour clock is on. */
+const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+export const fmtTime = (d: Date) => clock.format(d).replace(/\s/g, " ");
 
 /** "Mon 3 Nov". A missing/invalid date is unknown, never a fabricated date. */
 export const fmtDate = (d: Date | null | undefined) => {

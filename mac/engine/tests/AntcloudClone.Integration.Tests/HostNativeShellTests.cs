@@ -24,6 +24,7 @@ public sealed class HostNativeShellTests
     [InlineData("failed")]
     [InlineData("lost")]
     [InlineData("done")]
+    [InlineData("turnoff")]
     [InlineData("test")]
     public async Task Every_alert_reaches_the_mac_app_with_a_title_and_a_body(string kind)
     {

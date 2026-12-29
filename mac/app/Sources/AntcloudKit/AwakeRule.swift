@@ -10,6 +10,7 @@ public enum AwakeRule {
 
     public static func needsAwake(snapshot: JSONValue) -> Bool {
         guard let state = snapshot["state"]?.stringValue else { return false }
-        return statesWithMachineOn.contains(state)
+        // A start that waits for the last session to end goes on by itself.
+        return statesWithMachineOn.contains(state) || snapshot["startWaits"]?.boolValue == true
     }
 }

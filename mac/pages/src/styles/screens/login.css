@@ -8,7 +8,6 @@
   display: grid;
   grid-template-rows: 1fr auto;
   justify-items: center;
-  background: var(--au-glow), var(--board);
 }
 .au-brand {
   position: absolute;

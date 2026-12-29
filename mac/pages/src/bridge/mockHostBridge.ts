@@ -1,5 +1,6 @@
 import { MockSessionController, type NovaEvent, type NovaState } from "@/lib/nova/mockController";
-import type { StreamPreset, StreamSettings, StreamStatus, PlanSnapshot, SessionState } from "@/lib/nova/types";
+import { MockVegaHost } from "./mockVega";
+import type { StreamPreset, StreamSettings, StreamStatus, PlanSnapshot, ScheduleConfig, SessionState } from "@/lib/nova/types";
 import {
   BridgeEvents,
   BridgeMethods,
@@ -34,6 +35,7 @@ export class MockHostBridge implements NovaBridge {
   private prev: NovaState | null = null;
   private unsubMock: () => void;
   private unsubEvents: () => void;
+  private vega = new MockVegaHost();
 
   constructor(private readonly mock: MockSessionController) {
     this.prev = mock.state;
@@ -91,6 +93,14 @@ export class MockHostBridge implements NovaBridge {
       case BridgeMethods.settingsApplyPreset:
         m.applyPreset((payload as { preset: StreamPreset }).preset);
         return Promise.resolve({ ok: true }) as Promise<T>;
+      case BridgeMethods.scheduleGet:
+        return Promise.resolve(m.state.schedule) as Promise<T>;
+      case BridgeMethods.scheduleSet:
+        return m.setSchedule(payload as ScheduleConfig) as Promise<T>;
+      case BridgeMethods.scheduleSkip: {
+        const skip = payload as { readyAt: string; undo?: boolean };
+        return m.skipNextStart(skip.readyAt, skip.undo === true) as Promise<T>;
+      }
       case BridgeMethods.keepAliveToggle:
         m.toggleKeepAlive();
         return Promise.resolve({ ok: true }) as Promise<T>;
@@ -118,6 +128,12 @@ export class MockHostBridge implements NovaBridge {
           ok: true,
           message: "Staged — press Ctrl+Alt+Shift+V inside the VM.",
         }) as Promise<T>;
+      case BridgeMethods.sessionMiniStream:
+        await m.setMiniStream(Boolean((payload as { on?: boolean } | undefined)?.on));
+        return null as T;
+      case BridgeMethods.sessionSaveReplay:
+        await m.saveReplay();
+        return null as T;
       case BridgeMethods.shellOpenPlans:
       case BridgeMethods.shellOpenSupport:
       case BridgeMethods.windowMinimize:
@@ -134,6 +150,18 @@ export class MockHostBridge implements NovaBridge {
         };
         return Promise.resolve(r) as Promise<T>;
       }
+      case BridgeMethods.vegaGet:
+      case BridgeMethods.vegaAsk:
+      case BridgeMethods.vegaSet:
+      case BridgeMethods.vegaAddService:
+      case BridgeMethods.vegaRemoveService:
+      case BridgeMethods.vegaSetKey:
+      case BridgeMethods.vegaRemoveKey:
+      case BridgeMethods.vegaTest:
+      case BridgeMethods.vegaModels:
+      case BridgeMethods.vegaShow:
+      case BridgeMethods.vegaForget:
+        return this.vega.invoke<T>(method, payload);
       default:
         return Promise.reject(new Error(`Unknown bridge method: ${method}`));
     }
@@ -209,6 +237,9 @@ export class MockHostBridge implements NovaBridge {
 
     if (JSON.stringify(prev.settings) !== JSON.stringify(cur.settings))
       this.emit(BridgeEvents.settingsChanged, { ...cur.settings });
+
+    if (JSON.stringify(prev.schedule) !== JSON.stringify(cur.schedule))
+      this.emit(BridgeEvents.scheduleChanged, { ...cur.schedule, days: [...cur.schedule.days] });
 
     const prevIds = new Set(prev.archive.map((r) => r.id));
     if (cur.archive.some((r) => !prevIds.has(r.id))) this.emit(BridgeEvents.historyChanged, this.historyWire());

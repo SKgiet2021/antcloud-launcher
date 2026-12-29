@@ -6,22 +6,29 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"tailscale.com/envknob"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netns"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest/integration"
 	"tailscale.com/tstest/integration/testcontrol"
+	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 )
 
@@ -113,6 +120,31 @@ func waitState(t *testing.T, l *Link, want string, limit time.Duration) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("%s: state is %+v, want %s", l.Mode, l.Status(), want)
+}
+
+// Both sides need the same account, so each one shows which it has. The log does not.
+func TestStatusNamesTheAccountAndTheLogDoesNot(t *testing.T) {
+	var mu sync.Mutex
+	var logged strings.Builder
+	l := &Link{Mode: modeClient, Dir: t.TempDir(), LocalAddr: pcAddr, ControlURL: startServer(t, true),
+		Logf: func(f string, a ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			fmt.Fprintf(&logged, f+"\n", a...)
+		}}
+	stop := runLink(t, l)
+	waitState(t, l, stateWaiting, 60*time.Second)
+	account := l.Status().Account
+	stop()
+	if !strings.Contains(account, "@") {
+		t.Fatalf("account is %q", account)
+	}
+	if l.Status().Account != "" {
+		t.Fatal("a closed link still names an account")
+	}
+	if strings.Contains(logged.String(), account) {
+		t.Fatalf("the log names the account:\n%s", logged.String())
+	}
 }
 
 func addr(host string, port int) string { return net.JoinHostPort(host, strconv.Itoa(port)) }
@@ -479,5 +511,329 @@ func TestStatusFileIsOnlyWrittenWhenSomethingChanges(t *testing.T) {
 	}
 	if bytes.Equal(first, changed) {
 		t.Fatal("changed status was not written")
+	}
+}
+
+func TestHTTPServerTimeLimitsFitTheLongestAnswer(t *testing.T) {
+	s := gamesHTTPServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	if s.ReadTimeout <= 0 || s.ReadTimeout > 30*time.Second {
+		t.Errorf("read timeout %v does not fit a small body without holding a connection", s.ReadTimeout)
+	}
+	if s.WriteTimeout <= s.ReadTimeout || s.WriteTimeout < 2*time.Minute {
+		t.Errorf("write timeout %v is too short for the pairing question", s.WriteTimeout)
+	}
+	if s.ReadHeaderTimeout <= 0 || s.IdleTimeout <= 0 {
+		t.Errorf("header or idle timeout missing: %v %v", s.ReadHeaderTimeout, s.IdleTimeout)
+	}
+}
+
+// A sender whose check is still running must not hold up the UDP loop, and a
+// refused sender is not asked again for 30 seconds.
+func TestUDPChecksDoNotHoldUpTheLoop(t *testing.T) {
+	if udpRefusedFor != 30*time.Second {
+		t.Fatalf("refused UDP sender remembered for %v, want 30 s", udpRefusedFor)
+	}
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := net.Dial("udp", pc.LocalAddr().String())
+	if err != nil {
+		pc.Close()
+		t.Fatal(err)
+	}
+	c2, err := net.Dial("udp", pc.LocalAddr().String())
+	if err != nil {
+		pc.Close()
+		c1.Close()
+		t.Fatal(err)
+	}
+	a2 := c2.LocalAddr().String()
+	started2 := make(chan struct{}, 1)
+	block2 := make(chan struct{})
+	finished2 := make(chan struct{}, 4)
+	var allowCalls atomic.Int32
+	allow := func(addr net.Addr) bool {
+		allowCalls.Add(1)
+		if addr.String() == a2 {
+			select {
+			case started2 <- struct{}{}:
+			default:
+			}
+			<-block2
+			select {
+			case finished2 <- struct{}{}:
+			default:
+			}
+			return false
+		}
+		return true
+	}
+	dials := make(chan net.Conn, 4)
+	dial := func(context.Context) (net.Conn, error) {
+		a, b := net.Pipe()
+		dials <- b
+		return a, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		serveUDP(ctx, pc, allow, dial, func(string, ...any) {})
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		pc.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+		c1.Close()
+		c2.Close()
+		for {
+			select {
+			case p := <-dials:
+				p.Close()
+			default:
+				return
+			}
+		}
+	})
+	send := func(c net.Conn, s string) { _, _ = c.Write([]byte(s)) }
+
+	send(c1, "knock") // the first packet only starts the check
+	var peer1 net.Conn
+	select {
+	case peer1 = <-dials:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sender 1 was never allowed and dialed")
+	}
+	got := ""
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		send(c1, "hello")
+		_ = peer1.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		b := make([]byte, 32)
+		n, err := peer1.Read(b)
+		if err == nil {
+			got = string(b[:n])
+			break
+		}
+	}
+	if got != "hello" {
+		t.Fatalf("sender 1 packet was %q, want hello (a2 %s, allow %d)", got, a2, allowCalls.Load())
+	}
+
+	send(c2, "first")
+	select {
+	case <-started2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sender 2 check never started")
+	}
+	send(c2, "second")
+	send(c1, "during")
+	_ = peer1.SetReadDeadline(time.Now().Add(1 * time.Second))
+	b := make([]byte, 32)
+	n, err := peer1.Read(b)
+	if err != nil || string(b[:n]) != "during" {
+		t.Fatalf("sender 1 while sender 2 was checked: %q %v", b[:n], err)
+	}
+	if allowCalls.Load() != 2 {
+		t.Fatalf("allow called %d times while sender 2 was pending, want 2", allowCalls.Load())
+	}
+	select {
+	case p := <-dials:
+		t.Fatalf("sender 2 was dialed while its check was running: %v", p.RemoteAddr())
+	default:
+	}
+
+	close(block2)
+	select {
+	case <-finished2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sender 2 check did not finish")
+	}
+	time.Sleep(50 * time.Millisecond)
+	for i := 0; i < 5; i++ {
+		send(c2, "refused")
+	}
+	time.Sleep(150 * time.Millisecond)
+	if allowCalls.Load() != 2 {
+		t.Fatalf("refused sender was checked again within 30 s: allow called %d times", allowCalls.Load())
+	}
+	select {
+	case p := <-dials:
+		t.Fatalf("refused sender was dialed: %v", p.RemoteAddr())
+	default:
+	}
+}
+
+// holdConn blocks until closed; it stands in for the local program behind a
+// raw TCP port so that the test can keep connections open.
+type holdConn struct {
+	closed chan struct{}
+	done   atomic.Bool
+}
+
+func newHoldConn() *holdConn {
+	return &holdConn{closed: make(chan struct{})}
+}
+
+func (h *holdConn) stop() {
+	if !h.done.Swap(true) {
+		close(h.closed)
+	}
+}
+func (h *holdConn) Read([]byte) (int, error) {
+	<-h.closed
+	return 0, io.EOF
+}
+
+func (h *holdConn) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (h *holdConn) Close() error {
+	h.stop()
+	return nil
+}
+
+func (h *holdConn) CloseWrite() error {
+	return h.Close()
+}
+
+func (h *holdConn) LocalAddr() net.Addr {
+	return nil
+}
+
+func (h *holdConn) RemoteAddr() net.Addr {
+	return nil
+}
+
+func (h *holdConn) SetDeadline(time.Time) error {
+	return nil
+}
+
+func (h *holdConn) SetReadDeadline(time.Time) error {
+	return nil
+}
+
+func (h *holdConn) SetWriteDeadline(time.Time) error {
+	return nil
+}
+
+// Each listener handles at most 64 connections at once; a new one waits until
+// one old connection ends.
+func TestTCPListenerStopsAtSixtyFour(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allowed atomic.Int32
+	var dialed atomic.Int32
+	allow := func(net.Addr) bool { allowed.Add(1); return true }
+	dial := func(context.Context) (net.Conn, error) {
+		dialed.Add(1)
+		return newHoldConn(), nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		serveTCP(ctx, ln, allow, dial, func(string, ...any) {})
+		close(done)
+	}()
+	var clients []net.Conn
+	t.Cleanup(func() {
+		cancel()
+		ln.Close()
+		for _, c := range clients {
+			c.Close()
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	})
+	for i := 0; i < tcpMaxConns+1; i++ {
+		c, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("connection %d: %v", i, err)
+		}
+		clients = append(clients, c)
+	}
+	waitCount := func(want int32) {
+		t.Helper()
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if allowed.Load() == want {
+				return
+			}
+			if allowed.Load() > want {
+				t.Fatalf("allowed %d connections, want at most %d", allowed.Load(), want)
+			}
+		}
+		t.Fatalf("allowed %d connections, want %d", allowed.Load(), want)
+	}
+	waitCount(tcpMaxConns)
+	time.Sleep(100 * time.Millisecond)
+	if allowed.Load() != tcpMaxConns || dialed.Load() != tcpMaxConns {
+		t.Fatalf("over the limit: allowed %d dialed %d, want %d", allowed.Load(), dialed.Load(), tcpMaxConns)
+	}
+	clients[0].Close()
+	waitCount(tcpMaxConns + 1)
+}
+
+func TestTheLinkStaysWithOneCloudPC(t *testing.T) {
+	now := time.Now()
+	pc := func(id string, online bool, age time.Duration) *ipnstate.PeerStatus {
+		return &ipnstate.PeerStatus{ID: tailcfg.StableNodeID(id), HostName: hostNodeName, UserID: 7,
+			Online: online, Created: now.Add(-age)}
+	}
+	status := func(peers ...*ipnstate.PeerStatus) *ipnstate.Status {
+		st := &ipnstate.Status{Self: &ipnstate.PeerStatus{UserID: 7}, Peer: map[key.NodePublic]*ipnstate.PeerStatus{}}
+		for _, p := range peers {
+			st.Peer[key.NewNode().Public()] = p
+		}
+		return st
+	}
+	l := &Link{}
+	for i, c := range []struct {
+		st   *ipnstate.Status
+		want tailcfg.StableNodeID
+	}{
+		{status(pc("a", true, 9*time.Hour), pc("b", false, time.Hour)), "a"},
+		{status(pc("a", true, 9*time.Hour), pc("b", true, time.Hour)), "a"}, // the newer one does not take over
+		{status(pc("a", false, 9*time.Hour), pc("b", true, time.Hour)), "b"},
+		{status(pc("a", true, 9*time.Hour), pc("b", true, time.Hour)), "b"},
+	} {
+		if got := l.host(c.st); got == nil || got.ID != c.want {
+			t.Fatalf("step %d: got %v, want %s", i, got, c.want)
+		}
+	}
+}
+
+func TestAStatusThatCouldNotBeWrittenIsWrittenLater(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "link")
+	l := &Link{Dir: dir, Logf: t.Logf}
+	waiting := Status{State: stateWaiting}
+	l.setStatus(waiting) // no folder yet
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l.setStatus(waiting)
+	if b, err := os.ReadFile(filepath.Join(dir, statusFileName)); err != nil || !strings.Contains(string(b), stateWaiting) {
+		t.Fatalf("%s %v", b, err)
+	}
+}
+
+func TestTheLogGetsNoAddressesOrPaths(t *testing.T) {
+	for _, err := range []error{
+		&net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(100, 64, 1, 2), Port: 5}, Err: errors.New("refused by 100.64.1.2:5")},
+		&os.PathError{Op: "open", Path: "/Users/someone/Secret.txt", Err: errors.New("refused")},
+		errors.New("refused fd7a:115c:a1e0::1"),
+	} {
+		if s := safeErr(err); !strings.Contains(s, "refused") || strings.Contains(s, "100.64") ||
+			strings.Contains(s, "Secret") || strings.Contains(s, "fd7a") {
+			t.Errorf("%q", s)
+		}
 	}
 }

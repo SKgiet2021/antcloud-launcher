@@ -3,6 +3,7 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import "../../../styles/screens/pages.css";
 import "../../../styles/screens/controller.css";
+import { whileShown } from "@/lib/nova/onScreen";
 import { ScreenShell, Btn, Chip, Dot } from "../ui";
 
 /* ————————————————————————————————————————————————————————————————————————————
@@ -167,10 +168,10 @@ export function ControllerScreen() {
     };
 
     poll();
-    const timer = window.setInterval(poll, POLL_MS);
+    const stop = whileShown(poll, POLL_MS);
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, []);
 

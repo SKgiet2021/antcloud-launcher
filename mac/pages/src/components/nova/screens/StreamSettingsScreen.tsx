@@ -413,6 +413,13 @@ export function StreamSettingsScreen() {
                 label="Auto fallback on packet loss"
               />
               <SwitchRow
+                lab="Auto quality"
+                note="When the connection is weak for 20 seconds, lowers the picture until you connect again. The stream closes and opens again for that, which takes a few seconds. Off: it only asks first. It never does this while you record."
+                checked={s.autoQuality}
+                onChange={(v) => nova.setSettings({ autoQuality: v })}
+                label="Auto quality"
+              />
+              <SwitchRow
                 lab="Suggest settings before connecting"
                 note="Based on the delay to your cloud PC. Not shown when you set your own."
                 checked={s.recommendProfile}

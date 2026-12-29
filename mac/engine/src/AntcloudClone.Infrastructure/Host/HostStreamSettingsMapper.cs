@@ -44,7 +44,8 @@ public static class HostStreamSettingsMapper
             ShowPerformanceOverlay = ui.ShowPerformanceOverlay,
             AutoPair = ui.AutoPair,
             AutoFallback = ui.AutoFallback,
-            RecommendProfile = ui.RecommendProfile
+            RecommendProfile = ui.RecommendProfile,
+            AutoQuality = ui.AutoQuality
         };
     }
 
@@ -89,7 +90,8 @@ public static class HostStreamSettingsMapper
             ShowPerformanceOverlay = core.ShowPerformanceOverlay,
             AutoPair = core.AutoPair,
             AutoFallback = core.AutoFallback,
-            RecommendProfile = core.RecommendProfile
+            RecommendProfile = core.RecommendProfile,
+            AutoQuality = core.AutoQuality
         };
     }
 

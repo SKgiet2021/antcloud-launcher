@@ -2,7 +2,7 @@
 
 import { failureText } from "@/lib/nova/failureText";
 import { useEffect, useState } from "react";
-import { BridgeEvents, BridgeMethods, isNovaBridge, type Game, type GamesStatus, type NovaBridge } from "@/bridge/types";
+import { BridgeEvents, BridgeMethods, isNovaBridge, type Game, type GamesStatus, type GameSettings, type NovaBridge } from "@/bridge/types";
 import { toast } from "./useNova";
 
 function findBridge(): NovaBridge | null {
@@ -43,12 +43,31 @@ export function useGames() {
     }
   };
 
+  const setSettings = async (game: Game, settings: GameSettings): Promise<boolean> => {
+    try {
+      const result = await bridge?.invoke<{ games: GamesStatus; mouseNow: boolean | null }>(
+        BridgeMethods.gamesSetSettings,
+        { id: game.id, settings },
+      );
+      if (!result || !isGames(result.games)) return false;
+      setStatus(result.games);
+      if (result.mouseNow === false) {
+        toast.error("Saved for next time", "The stream did not take the mouse change now.");
+      }
+      return true;
+    } catch (error) {
+      toast.error("Could not save your changes", failureText(error));
+      return false;
+    }
+  };
+
   return {
     status,
     /** Resolves to false when the app refused, after telling the person why. */
     play: (game: Game) => call(BridgeMethods.gamesPlay, { id: game.id }),
     cancel: () => call(BridgeMethods.gamesCancel),
     show: (game: Game, shown: boolean) => call(BridgeMethods.gamesShow, { id: game.id, shown }),
+    setSettings,
   };
 }
 

@@ -26,6 +26,8 @@ public sealed partial record SessionSnapshot
     /// <summary>The last probe result, e.g. "all hosts busy".</summary>
     public string? QueueLastResult { get; init; }
     public int? TimeLeftMinutes { get; init; }
+    /// <summary>When the PC began booting for this session; null while it is off.</summary>
+    public DateTimeOffset? OnSince { get; init; }
     public string? Error { get; init; }
     public bool KeepAliveEnabled { get; init; }
     public DateTimeOffset UpdatedAt { get; init; }

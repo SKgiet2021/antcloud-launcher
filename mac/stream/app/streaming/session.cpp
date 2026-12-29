@@ -5,8 +5,10 @@
 #include "backend/richpresencemanager.h"
 #ifdef Q_OS_DARWIN
 #include "backend/ipcmanager.h"
+#include "backend/macmini.h"
 #include "backend/macvisibility.h"
 #include "streaming/macrecorder.h"
+#include "streaming/macreplay.h"
 #endif
 
 #include <Limelight.h>
@@ -55,13 +57,22 @@
 #define SDL_CODE_RECHECK_DECODING 107
 #define SDL_CODE_TYPE_TEXT 108
 #define SDL_CODE_LEAVE_STREAM 109
+#define SDL_CODE_SET_MINI 110
+#define SDL_CODE_SET_MOUSE_FREE 112
+#define SDL_CODE_VEGA_TASK 113
 
 #define NOTE_DURATION_MS 2500
 
 #include <openssl/rand.h>
 
+#include <cmath>
+#include <deque>
+#include <utility>
+
 #include <QtEndian>
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QJsonArray>
 #include <QThreadPool>
 #include <QSvgRenderer>
 #include <QPainter>
@@ -100,8 +111,35 @@ QSemaphore Session::s_ActiveSessionSemaphore(1);
 // Desired window visibility from the launcher. This outlives individual
 // Session objects so a command sent before the window exists still applies.
 static std::atomic<bool> s_StreamVisible(true);
+// True while Vega has a run on this stream. Its pictures are needed even
+// while the window is hidden or small.
+static std::atomic<bool> s_VegaDecoding(false);
 static bool s_HideQuitGuardActive = false;
 static bool s_SavedQuitOnLastWindowClosed = true;
+
+static void* streamNsWindow(SDL_Window* window)
+{
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (window != nullptr && SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_COCOA) {
+        return (void*)info.info.cocoa.window;
+    }
+    return nullptr;
+}
+
+// Its shortcut and a double-click on it only ever bring the full size back. Both can come
+// at once, so neither may be a toggle.
+static void miniLeaveRequested()
+{
+    Session::requestMiniStream(false);
+}
+
+static void miniTransitionFinished(bool done)
+{
+    if (Session::get() != nullptr) {
+        Session::get()->miniTransitionComplete(done);
+    }
+}
 #endif
 
 void Session::clStageStarting(int stage)
@@ -277,12 +315,14 @@ void Session::showConnectionWarning()
     m_OverlayManager.setOverlayColor(Overlay::OverlayStatusUpdate, {0xCC, 0x00, 0x00, 0xFF});
 #ifdef Q_OS_DARWIN
 #define DISMISS_HINT "(Press Control-Option-Shift-W to dismiss)"
+#define LOWER_HINT "Lower the picture quality: Control-Option-Shift-T   "
 #else
 #define DISMISS_HINT "(Press Ctrl+F4 to dismiss)"
+#define LOWER_HINT "Lower the picture quality: Ctrl+Alt+Shift+T   "
 #endif
     m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate,
                                        m_StreamConfig.bitrate > 5000 ?
-                                           "Slow connection to PC\nReduce your bitrate   " DISMISS_HINT :
+                                           "Slow connection to PC\n" LOWER_HINT DISMISS_HINT :
                                            "Poor connection to PC   " DISMISS_HINT);
     m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, true);
 }
@@ -301,6 +341,21 @@ void Session::postNote(const QString& text)
     if (SDL_PushEvent(&event) <= 0) {
         SDL_free(event.user.data1);
     }
+}
+
+void Session::setMouseFree(bool free)
+{
+    if (s_ActiveSession == nullptr || s_ActiveSession->m_Window == nullptr ||
+            s_ActiveSession->m_InputHandler == nullptr) {
+        return;
+    }
+
+    // Apply on the SDL event loop that owns the window and input handler.
+    SDL_Event event = {};
+    event.type = SDL_USEREVENT;
+    event.user.code = SDL_CODE_SET_MOUSE_FREE;
+    event.user.data1 = (void*)(uintptr_t)(free ? 1 : 0);
+    SDL_PushEvent(&event);
 }
 
 void Session::showNote(const char* text)
@@ -698,6 +753,11 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
 #ifdef Q_OS_DARWIN
       m_WindowHidden(false),
       m_HiddenFullScreenFlag(0),
+      m_MiniStream(false),
+      m_PreMiniFullScreen(false),
+      m_PreMiniCapture(false),
+      m_MiniBusy(false),
+      m_MiniNext(MiniNextNone),
 #endif
       m_AsyncConnectionSuccess(false),
       m_PortTestResults(0),
@@ -1609,7 +1669,12 @@ void Session::toggleFullscreen()
 #endif
 
     // Actually enter/leave fullscreen
-    SDL_SetWindowFullscreen(m_Window, fullScreen ? m_FullScreenFlag : 0);
+    if (SDL_SetWindowFullscreen(m_Window, fullScreen ? m_FullScreenFlag : 0) < 0) {
+        // The window keeps its size, so no event would bring the decoder back
+        SDL_Event event = {};
+        event.type = SDL_RENDER_TARGETS_RESET;
+        SDL_PushEvent(&event);
+    }
 
 #ifdef Q_OS_DARWIN
     // SDL on macOS has a bug that causes the window size to be reset to crazy
@@ -1827,7 +1892,10 @@ void Session::flushWindowEvents()
     SDL_Event flushEvent = {};
     flushEvent.type = SDL_USEREVENT;
     flushEvent.user.code = SDL_CODE_FLUSH_WINDOW_EVENT_BARRIER;
-    SDL_PushEvent(&flushEvent);
+    if (SDL_PushEvent(&flushEvent) <= 0) {
+        // Nothing will come to end it, and window events would be ignored for good.
+        m_FlushingWindowEventsRef--;
+    }
 }
 
 class ExecThread : public QThread
@@ -1900,9 +1968,11 @@ void Session::updateDecodeSuspension()
 #ifdef Q_OS_DARWIN
         // Hiding the application does not set SDL_WINDOW_HIDDEN.
         suspended = suspended || m_WindowHidden;
+        MacReplay::setVisible(!suspended);
 
-        // A recording goes on while the window is hidden.
-        suspended = suspended && !MacRecorder::isActive();
+        // A recording or a Vega run goes on while the window is hidden.
+        suspended = suspended && !MacRecorder::isActive() &&
+                !s_VegaDecoding.load(std::memory_order_acquire);
 #endif
     }
 
@@ -1911,6 +1981,13 @@ void Session::updateDecodeSuspension()
         return;
     }
     m_DecodeSuspended = suspended;
+
+#ifdef Q_OS_DARWIN
+    if (!suspended) {
+        // Nobody may take the last picture from before the pause for a new one.
+        MacRecorder::forgetPicture();
+    }
+#endif
 
     if (m_VideoDecoder != nullptr) {
         m_VideoDecoder->setDecodeHold(suspended);
@@ -1946,6 +2023,190 @@ void Session::postText(const QString& text)
     if (SDL_PushEvent(&event) <= 0) {
         SDL_free(event.user.data1);
     }
+}
+
+bool Session::isVegaReady()
+{
+    return s_ActiveSession != nullptr && s_ActiveSession->m_Window != nullptr &&
+            s_ActiveSession->m_InputHandler != nullptr;
+}
+
+bool Session::streamSize(int& width, int& height)
+{
+    if (s_ActiveSession == nullptr) {
+        return false;
+    }
+    width = s_ActiveSession->m_ActiveVideoWidth > 0 ? s_ActiveSession->m_ActiveVideoWidth
+                                                     : s_ActiveSession->m_StreamConfig.width;
+    height = s_ActiveSession->m_ActiveVideoHeight > 0 ? s_ActiveSession->m_ActiveVideoHeight
+                                                       : s_ActiveSession->m_StreamConfig.height;
+    return width > 0 && height > 0;
+}
+
+void Session::setVegaDecoding(bool on, bool recheck)
+{
+    s_VegaDecoding.store(on, std::memory_order_release);
+    if (recheck) {
+        recheckDecoding();
+    }
+}
+
+bool Session::runOnStreamThread(std::function<void()> work)
+{
+    if (!isVegaReady()) {
+        return false;
+    }
+    // One heap task per event, freed after it runs on the SDL thread.
+    SDL_Event event = {};
+    event.type = SDL_USEREVENT;
+    event.user.code = SDL_CODE_VEGA_TASK;
+    event.user.data1 = new std::function<void()>(std::move(work));
+    if (SDL_PushEvent(&event) <= 0) {
+        delete static_cast<std::function<void()>*>(event.user.data1);
+        return false;
+    }
+    return true;
+}
+
+bool Session::postVegaInput(const QJsonObject& command,
+                            std::function<void(bool, const QString&)> done)
+{
+    if (!isVegaReady()) {
+        return false;
+    }
+    return runOnStreamThread([command, done]() {
+        if (s_ActiveSession == nullptr || s_ActiveSession->m_InputHandler == nullptr) {
+            if (done) {
+                done(false, QStringLiteral("The stream ended."));
+            }
+            return;
+        }
+        SdlInputHandler* handler = s_ActiveSession->m_InputHandler;
+        const QString cmd = command.value(QStringLiteral("cmd")).toString();
+        bool ok = false;
+        QString error;
+        if (cmd == QLatin1String("vega.move")) {
+            int width = 0, height = 0;
+            const QJsonValue xValue = command.value(QStringLiteral("x"));
+            const QJsonValue yValue = command.value(QStringLiteral("y"));
+            if (!xValue.isDouble() || !yValue.isDouble()) {
+                error = QStringLiteral("x and y must be numbers.");
+            }
+            else if (!streamSize(width, height)) {
+                error = QStringLiteral("The stream is not running.");
+            }
+            else {
+                const double x = xValue.toDouble(), y = yValue.toDouble();
+                if (x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0) {
+                    error = QStringLiteral("x and y must be between 0 and 1.");
+                }
+                else if (!handler->vegaMove(x, y, width, height)) {
+                    error = QStringLiteral("The pointer could not be moved.");
+                }
+                else {
+                    ok = true;
+                }
+            }
+        }
+        else if (cmd == QLatin1String("vega.button")) {
+            const QJsonValue downValue = command.value(QStringLiteral("down"));
+            const QJsonValue buttonValue = command.value(QStringLiteral("button"));
+            if (!downValue.isBool() || !buttonValue.isString()) {
+                error = QStringLiteral("button and down are needed.");
+            }
+            else if (!handler->vegaButton(buttonValue.toString(), downValue.toBool())) {
+                error = QStringLiteral("button must be left, right, middle, back or forward.");
+            }
+            else {
+                ok = true;
+            }
+        }
+        else if (cmd == QLatin1String("vega.scroll")) {
+            const QJsonValue amountValue = command.value(QStringLiteral("amount"));
+            if (!amountValue.isDouble() || amountValue.toDouble() != std::floor(amountValue.toDouble())) {
+                error = QStringLiteral("amount must be a whole number.");
+            }
+            else if (!handler->vegaScroll((int)amountValue.toDouble())) {
+                error = QStringLiteral("amount is out of range.");
+            }
+            else {
+                ok = true;
+            }
+        }
+        else if (cmd == QLatin1String("vega.hscroll")) {
+            const QJsonValue amountValue = command.value(QStringLiteral("amount"));
+            if (!amountValue.isDouble() || amountValue.toDouble() != std::floor(amountValue.toDouble())) {
+                error = QStringLiteral("amount must be a whole number.");
+            }
+            else if (!handler->vegaHScroll((int)amountValue.toDouble())) {
+                error = QStringLiteral("amount is out of range.");
+            }
+            else {
+                ok = true;
+            }
+        }
+        else if (cmd == QLatin1String("vega.turn")) {
+            const QJsonValue dxValue = command.value(QStringLiteral("dx"));
+            const QJsonValue dyValue = command.value(QStringLiteral("dy"));
+            if (!dxValue.isDouble() || !dyValue.isDouble() ||
+                    dxValue.toDouble() != std::floor(dxValue.toDouble()) ||
+                    dyValue.toDouble() != std::floor(dyValue.toDouble())) {
+                error = QStringLiteral("dx and dy must be whole numbers.");
+            }
+            else if (!handler->vegaTurn((int)dxValue.toDouble(), (int)dyValue.toDouble())) {
+                error = QStringLiteral("dx and dy are out of range.");
+            }
+            else {
+                ok = true;
+            }
+        }
+        else if (cmd == QLatin1String("vega.key")) {
+            const QJsonValue vkValue = command.value(QStringLiteral("vk"));
+            const QJsonValue downValue = command.value(QStringLiteral("down"));
+            if (!vkValue.isDouble() || !downValue.isBool() ||
+                    vkValue.toDouble() != std::floor(vkValue.toDouble())) {
+                error = QStringLiteral("vk and down are needed.");
+            }
+            else if (!handler->vegaKey((int)vkValue.toDouble(), downValue.toBool())) {
+                error = QStringLiteral("vk is out of range.");
+            }
+            else {
+                ok = true;
+            }
+        }
+        else if (cmd == QLatin1String("vega.text")) {
+            const QJsonValue textValue = command.value(QStringLiteral("text"));
+            if (!textValue.isString()) {
+                error = QStringLiteral("text must be a string.");
+            }
+            else {
+                // The text itself is never logged.
+                handler->vegaText(textValue.toString());
+                ok = true;
+            }
+        }
+        else {
+            error = QStringLiteral("Unknown command.");
+        }
+        if (done) {
+            done(ok, error);
+        }
+    });
+}
+
+bool Session::postVegaRelease(std::function<void()> done)
+{
+    if (!isVegaReady()) {
+        return false;
+    }
+    return runOnStreamThread([done]() {
+        if (s_ActiveSession != nullptr && s_ActiveSession->m_InputHandler != nullptr) {
+            s_ActiveSession->m_InputHandler->releaseVegaInputs();
+        }
+        if (done) {
+            done();
+        }
+    });
 }
 
 bool Session::leaveFromOutside(bool systemQuit)
@@ -2007,11 +2268,25 @@ void Session::applyStreamVisibility(bool visible)
     }
 
     if (!visible) {
+#ifdef Q_OS_DARWIN
+        // A hidden stream is not small: put the old window back first.
+        bool miniWasFullScreen = m_MiniStream && m_PreMiniFullScreen;
+        m_MiniNext = MiniNextNone;
+        if (m_MiniStream || m_MiniBusy) {
+            macLeaveMiniWindow(streamNsWindow(m_Window), false);
+            m_MiniStream = false;
+            m_MiniBusy = false;
+            m_InputHandler->setWatching(false);
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Antcloud mini stream off");
+        }
+#endif
         // Release input before hiding so it cannot keep reaching the host and
         // no mouse or keyboard capture stays attached to the hidden window.
         m_InputHandler->setCaptureActive(false);
         SDL_CaptureMouse(SDL_FALSE);
         m_InputHandler->raiseAllKeys();
+        // A stick rarely rests at exactly 0, and nothing else of it gets through now.
+        m_InputHandler->releaseAllGamepads();
         for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
             LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
         }
@@ -2026,6 +2301,11 @@ void Session::applyStreamVisibility(bool visible)
 
         // Native hide leaves the SDL window, connection and audio session running.
         m_HiddenFullScreenFlag = SDL_GetWindowFlags(m_Window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
+#ifdef Q_OS_DARWIN
+        if (miniWasFullScreen) {
+            m_HiddenFullScreenFlag = m_FullScreenFlag;
+        }
+#endif
         m_WindowHidden = true;
 
         // Nobody watches a hidden stream, so the screen may turn off. It is silent
@@ -2071,6 +2351,168 @@ void Session::applyStreamVisibility(bool visible)
 
     // Decoding for a hidden window only wastes power.
     updateDecodeSuspension();
+}
+
+bool Session::isMiniStream()
+{
+    return s_ActiveSession != nullptr && s_ActiveSession->m_MiniStream;
+}
+
+void Session::requestMiniStream(bool on)
+{
+    if (s_ActiveSession == nullptr || s_ActiveSession->m_Window == nullptr ||
+            s_ActiveSession->m_InputHandler == nullptr) {
+        return;
+    }
+
+    SDL_Event event = {};
+    event.type = SDL_USEREVENT;
+    event.user.code = SDL_CODE_SET_MINI;
+    event.user.data1 = (void*)(uintptr_t)(on ? 1 : 0);
+    SDL_PushEvent(&event);
+}
+
+void Session::toggleMiniStream()
+{
+    if (m_Window == nullptr) {
+        return;
+    }
+    // While the window still changes, turn round what was asked last.
+    const bool wanted = m_MiniNext != MiniNextNone ? m_MiniNext == MiniNextOn : m_MiniStream;
+    setMiniStream(!wanted);
+}
+
+void Session::setMiniStream(bool on)
+{
+    if (m_Window == nullptr) {
+        return;
+    }
+    if (m_MiniBusy) {
+        // The window is still changing: do what was asked last once it has.
+        m_MiniNext = on ? MiniNextOn : MiniNextOff;
+        return;
+    }
+    if (on == m_MiniStream) {
+        return;
+    }
+
+    if (on) {
+        if (m_WindowHidden) {
+            return;
+        }
+        enterMiniStream();
+    }
+    else {
+        leaveMiniStream();
+    }
+}
+
+void Session::enterMiniStream()
+{
+    void* nsWindow = streamNsWindow(m_Window);
+    if (nsWindow == nullptr) {
+        return;
+    }
+
+    m_PreMiniFullScreen = (SDL_GetWindowFlags(m_Window) & m_FullScreenFlag) != 0;
+    m_PreMiniCapture = false;
+    if (m_InputHandler != nullptr) {
+        m_PreMiniCapture = m_InputHandler->isCaptureActive();
+        // Let go of everything the PC was told is still down before watching.
+        m_InputHandler->setCaptureActive(false);
+        SDL_CaptureMouse(SDL_FALSE);
+        m_InputHandler->raiseAllKeys();
+        m_InputHandler->releaseAllGamepads();
+        for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
+            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
+        }
+        m_InputHandler->setWatching(true);
+    }
+    SDL_ShowCursor(SDL_ENABLE);
+
+    m_AudioMuted = false;
+    m_MiniStream = true;
+    m_MiniBusy = true;
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Antcloud mini stream on");
+    showNote("Watching only");
+
+    // SDL waits here until the Space is left, and keys reach no window meanwhile.
+    macPrepareMiniWindow(miniLeaveRequested);
+    if (m_PreMiniFullScreen) {
+        if (SDL_SetWindowFullscreen(m_Window, 0) < 0) {
+            SDL_Event event = {};
+            event.type = SDL_RENDER_TARGETS_RESET;
+            SDL_PushEvent(&event);
+        }
+    }
+
+    const int width = m_ActiveVideoWidth > 0 ? m_ActiveVideoWidth : m_StreamConfig.width;
+    const int height = m_ActiveVideoHeight > 0 ? m_ActiveVideoHeight : m_StreamConfig.height;
+    macEnterMiniWindow(nsWindow, width, height, miniLeaveRequested, miniTransitionFinished);
+}
+
+void Session::leaveMiniStream()
+{
+    void* nsWindow = streamNsWindow(m_Window);
+    if (nsWindow == nullptr) {
+        macLeaveMiniWindow(nullptr, true);
+        m_MiniStream = false;
+        miniTransitionComplete(false);
+        return;
+    }
+
+    macLeaveMiniWindow(nsWindow, true);
+    m_MiniStream = false;
+    m_MiniBusy = true;
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Antcloud mini stream off");
+
+    if (m_PreMiniFullScreen) {
+        if (SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag) < 0) {
+            SDL_Event event = {};
+            event.type = SDL_RENDER_TARGETS_RESET;
+            SDL_PushEvent(&event);
+            miniTransitionComplete(false);
+        }
+        else if (SDL_GetHintBoolean(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, SDL_TRUE)) {
+            // Wait for AppKit to finish entering the Space before taking the mouse.
+            macNotifyWhenEnteredFullScreen(nsWindow, miniTransitionFinished);
+        }
+        else {
+            miniTransitionComplete(true);
+        }
+    }
+    else {
+        miniTransitionComplete(true);
+    }
+}
+
+void Session::miniTransitionComplete(bool done)
+{
+    m_MiniBusy = false;
+    if (m_MiniStream && !done) {
+        // The window did not get small, so the game must not stay without its controls.
+        m_MiniStream = false;
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Antcloud mini stream failed");
+        if (m_PreMiniFullScreen && !m_WindowHidden) {
+            SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
+        }
+    }
+    if (!m_MiniStream && !m_WindowHidden && m_InputHandler != nullptr) {
+        m_InputHandler->setWatching(false);
+        // After a wait in vain another app may be in front. A click takes the mouse then.
+        const bool capture = m_PreMiniCapture &&
+                (done || (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_INPUT_FOCUS) != 0);
+        m_InputHandler->setCaptureActive(capture);
+        if (!capture) {
+            SDL_ShowCursor(SDL_ENABLE);
+        }
+    }
+
+    const MiniNext next = m_MiniNext;
+    m_MiniNext = MiniNextNone;
+    if (next != MiniNextNone) {
+        setMiniStream(next == MiniNextOn);
+    }
 }
 
 void Session::showLaunchWarnings()
@@ -2349,6 +2791,10 @@ void Session::execInternal()
     // causes an IME popup when certain keys are held down
     // on macOS.
     SDL_StopTextInput();
+#ifdef Q_OS_DARWIN
+    // Files dropped on the stream window go to the launcher.
+    SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
+#endif
 
     // Disable the screen saver if requested
 #ifdef Q_OS_DARWIN
@@ -2399,7 +2845,19 @@ void Session::execInternal()
 #ifdef Q_OS_WIN32
     Uint32 lastHoldCheckTicks = SDL_GetTicks();
 #endif
+#ifdef Q_OS_DARWIN
+    // The person's own moves, to tell a hand from a resting mouse jitter.
+    std::deque<std::pair<Uint32, double>> personMoves;
+#endif
     for (;;) {
+#ifdef Q_OS_DARWIN
+        if (IpcManager::instance() != nullptr) {
+            IpcManager::instance()->tickVega();
+        }
+        if (MacReplay::wantsTick() && MacReplay::tick(SDL_GetTicks())) {
+            LiRequestIdrFrame();
+        }
+#endif
 #ifdef Q_OS_WIN32
         // The launcher toggles the hold state without sending SDL window
         // events, so poll the real window flags periodically on the event thread.
@@ -2432,7 +2890,12 @@ void Session::execInternal()
 #ifdef Q_OS_WIN32
         if (!SDL_WaitEventTimeout(&event, 150)) {
 #else
-        if (!SDL_WaitEventTimeout(&event, 1000)) {
+#ifdef Q_OS_DARWIN
+        const int waitMs = MacReplay::wantsTick() ? 250 : 1000;
+#else
+        const int waitMs = 1000;
+#endif
+        if (!SDL_WaitEventTimeout(&event, waitMs)) {
 #endif
             presence.runCallbacks();
             continue;
@@ -2455,6 +2918,71 @@ void Session::execInternal()
         }
 #endif
 #ifdef Q_OS_DARWIN
+        // Vega's synthetic input never comes through here: only the person's
+        // own events reach SDL. Tell the client when the person took over.
+        {
+            bool personInput = false;
+            switch (event.type) {
+            case SDL_KEYDOWN:
+                // Control, Option, Shift and Command alone may be the start of a Mac shortcut.
+                personInput = event.key.keysym.sym < SDLK_LCTRL || event.key.keysym.sym > SDLK_RGUI;
+                break;
+            case SDL_MOUSEBUTTONDOWN:
+                personInput = event.button.which != SDL_TOUCH_MOUSEID;
+                break;
+            case SDL_MOUSEWHEEL:
+                personInput = event.wheel.which != SDL_TOUCH_MOUSEID &&
+                        (event.wheel.x != 0 || event.wheel.y != 0 ||
+                         event.wheel.preciseX != 0.0f || event.wheel.preciseY != 0.0f);
+                break;
+            case SDL_MOUSEMOTION:
+                if (event.motion.which != SDL_TOUCH_MOUSEID) {
+                    const Uint32 now = SDL_GetTicks();
+                    while (!personMoves.empty() && now - personMoves.front().first > 500) {
+                        personMoves.pop_front();
+                    }
+                    // The input handler takes the moves right behind one along with it.
+                    const double distance = std::hypot((double)event.motion.xrel,
+                                                       (double)event.motion.yrel) +
+                            m_InputHandler->takeBatchedMotion();
+                    if (distance > 0.0) {
+                        personMoves.push_back({now, distance});
+                    }
+                    double total = 0;
+                    for (const auto& sample : personMoves) {
+                        total += sample.second;
+                    }
+                    if (total > 40.0) {
+                        personInput = true;
+                        personMoves.clear();
+                    }
+                }
+                break;
+            default:
+                break;
+            }
+            // The small window only watches: the pointer over it touches nothing on the PC.
+            if (personInput && !m_WindowHidden && !m_MiniStream && !m_MiniBusy && IpcManager::instance() != nullptr) {
+                IpcManager::instance()->noteVegaHand();
+            }
+        }
+        // Tell the launcher that somebody used a key, mouse or controller, so
+        // it never turns the PC off within ten minutes of use.
+        if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP ||
+                event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP ||
+                event.type == SDL_MOUSEMOTION || event.type == SDL_MOUSEWHEEL ||
+                (event.type == SDL_CONTROLLERAXISMOTION && event.caxis.value != 0) ||
+                event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP ||
+                event.type == SDL_FINGERDOWN || event.type == SDL_FINGERMOTION || event.type == SDL_FINGERUP) {
+            static Uint32 s_LastInputReport = 0;
+            const Uint32 nowTicks = SDL_GetTicks();
+            if (s_LastInputReport == 0 || nowTicks - s_LastInputReport >= 2000) {
+                s_LastInputReport = nowTicks;
+                QJsonObject fields;
+                fields.insert(QStringLiteral("at"), QDateTime::currentMSecsSinceEpoch());
+                IpcManager::post(QStringLiteral("input"), fields);
+            }
+        }
         // The hidden stream must not forward input to the remote PC even if a
         // keyboard, mouse or background gamepad event still reaches SDL.
         // Released buttons, centred sticks and (un)plugged controllers pass, so
@@ -2474,12 +3002,44 @@ void Session::execInternal()
                  )) {
             continue;
         }
+        // While only watching, nothing but the local shortcuts reaches the PC. Controllers that
+        // come or go are still noted, so that they work when the window is big again.
+        if (m_MiniStream &&
+                (event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP ||
+                 event.type == SDL_MOUSEMOTION || event.type == SDL_MOUSEWHEEL ||
+                 event.type == SDL_CONTROLLERAXISMOTION || event.type == SDL_CONTROLLERBUTTONDOWN ||
+                 event.type == SDL_CONTROLLERBUTTONUP || event.type == SDL_FINGERDOWN ||
+                 event.type == SDL_FINGERMOTION || event.type == SDL_FINGERUP
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+                 || event.type == SDL_CONTROLLERSENSORUPDATE ||
+                 event.type == SDL_CONTROLLERTOUCHPADDOWN || event.type == SDL_CONTROLLERTOUCHPADUP ||
+                 event.type == SDL_CONTROLLERTOUCHPADMOTION
+#endif
+                 )) {
+            continue;
+        }
 #endif
         switch (event.type) {
         case SDL_QUIT:
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Quit event received");
             goto DispatchDeferredCleanup;
+
+#ifdef Q_OS_DARWIN
+        case SDL_DROPFILE:
+        {
+            const char* path = event.drop.file;
+            if (path != nullptr && IpcManager::instance() != nullptr) {
+                QJsonObject fields;
+                QJsonArray paths;
+                paths.append(QString::fromUtf8(path));
+                fields.insert(QStringLiteral("paths"), paths);
+                IpcManager::post(QStringLiteral("drop"), fields);
+            }
+            SDL_free(event.drop.file);
+            break;
+        }
+#endif
 
         case SDL_USEREVENT:
             switch (event.user.code) {
@@ -2530,6 +3090,22 @@ void Session::execInternal()
             case SDL_CODE_LEAVE_STREAM:
                 m_InputHandler->leaveStream();
                 break;
+            case SDL_CODE_SET_MINI:
+                setMiniStream(event.user.data1 != nullptr);
+                break;
+            case SDL_CODE_SET_MOUSE_FREE:
+                // The launcher may be in front: never take the pointer that the stream did not have.
+                m_InputHandler->setMouseFree(event.user.data1 != nullptr, m_InputHandler->isCaptureActive());
+                break;
+            case SDL_CODE_VEGA_TASK:
+            {
+                auto* work = static_cast<std::function<void()>*>(event.user.data1);
+                if (work != nullptr) {
+                    (*work)();
+                    delete work;
+                }
+                break;
+            }
 #endif
             default:
                 SDL_assert(false);
@@ -2540,7 +3116,11 @@ void Session::execInternal()
             // Early handling of some events
             switch (event.window.event) {
             case SDL_WINDOWEVENT_FOCUS_LOST:
-                if (m_Preferences->muteOnFocusLoss) {
+                if (m_Preferences->muteOnFocusLoss
+#ifdef Q_OS_DARWIN
+                        && !m_MiniStream
+#endif
+                        ) {
                     m_AudioMuted = true;
                 }
                 m_InputHandler->notifyFocusLost();
@@ -2736,8 +3316,8 @@ void Session::execInternal()
                 // is set up, this ensures the window re-creation is already done.
                 if (needsPostDecoderCreationCapture) {
 #ifdef Q_OS_DARWIN
-                    // Don't capture input if the window must start hidden.
-                    if (!m_WindowHidden) {
+                    // Don't capture input if the window must start hidden or is only watching.
+                    if (!m_WindowHidden && !m_MiniStream && !m_MiniBusy) {
                         m_InputHandler->setCaptureActive(true);
                     }
 #else
@@ -2829,6 +3409,21 @@ DispatchDeferredCleanup:
         QGuiApplication::setQuitOnLastWindowClosed(s_SavedQuitOnLastWindowClosed);
         s_HideQuitGuardActive = false;
     }
+    // A stream can end while the small window is up: drop its monitor and save
+    // where it was before the window goes away.
+    if ((m_MiniStream || m_MiniBusy) && m_Window != nullptr) {
+        const bool wasMini = m_MiniStream;
+        macCleanupMiniWindow(streamNsWindow(m_Window));
+        m_MiniStream = false;
+        m_MiniBusy = false;
+        m_MiniNext = MiniNextNone;
+        if (m_InputHandler != nullptr) {
+            m_InputHandler->setWatching(false);
+        }
+        if (wasMini) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Antcloud mini stream off");
+        }
+    }
 #endif
     // Uncapture the mouse and hide the window immediately,
     // so we can return to the Qt GUI ASAP.
@@ -2845,6 +3440,13 @@ DispatchDeferredCleanup:
 
     // Raise any keys that are still down
     m_InputHandler->raiseAllKeys();
+#ifdef Q_OS_DARWIN
+    // Vega's run ends with the stream: let go of everything it holds.
+    m_InputHandler->releaseVegaInputs();
+    if (IpcManager::instance() != nullptr) {
+        IpcManager::instance()->vegaStreamEnded();
+    }
+#endif
 
     // Destroy the input handler now. This must be destroyed
     // before allowwing the UI to continue execution or it could
@@ -2856,6 +3458,8 @@ DispatchDeferredCleanup:
     // Complete a running recording, and let the launcher hear about it.
     MacRecorder::finish(8000);
     MacRecorder::releasePicture();
+    MacReplay::finish(8000);
+    MacReplay::reset();
     if (IpcManager::instance() != nullptr) {
         QCoreApplication::sendPostedEvents(IpcManager::instance(), QEvent::MetaCall);
     }
@@ -2868,6 +3472,11 @@ DispatchDeferredCleanup:
     delete m_VideoDecoder;
     m_VideoDecoder = nullptr;
     SDL_AtomicUnlock(&m_DecoderLock);
+
+#ifdef Q_OS_DARWIN
+    // The decoder worked until now and may have left one more picture.
+    MacRecorder::releasePicture();
+#endif
 
     // Propagate state changes from the SDL window back to the Qt window
     //

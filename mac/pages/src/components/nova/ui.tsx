@@ -325,11 +325,13 @@ export function Seg<T extends string>({
   value,
   onChange,
   ariaLabel,
+  disabled = false,
 }: {
   options: readonly T[];
   value: T;
   onChange: (v: T) => void;
   ariaLabel: string;
+  disabled?: boolean;
 }) {
   return (
     <div className="seg" role="radiogroup" aria-label={ariaLabel}>
@@ -340,6 +342,7 @@ export function Seg<T extends string>({
           role="radio"
           aria-checked={o === value}
           className={cn("seg-opt", o === value && "seg-on")}
+          disabled={disabled}
           onClick={() => onChange(o)}
         >
           {o}
@@ -392,6 +395,37 @@ export function Ring({
   );
 }
 
+/** At most this many points are drawn, however long the window behind them is. */
+export const SPARKLINE_MAX_POINTS = 120;
+
+/**
+ * One value for each group of readings, evenly spread over the whole window.
+ * Each group keeps its highest reading so a short peak is not lost, and the
+ * newest reading is always the last point.
+ */
+export function sparklinePoints(
+  values: readonly number[],
+  maxPoints = SPARKLINE_MAX_POINTS,
+): number[] {
+  if (values.length === 0) return [];
+  if (maxPoints <= 1) return [values[values.length - 1]];
+  if (values.length <= maxPoints) return values.slice();
+  const out: number[] = [];
+  const count = values.length - 1;
+  const groups = maxPoints - 1;
+  for (let i = 0; i < groups; i++) {
+    const start = Math.floor((i * count) / groups);
+    const end = Math.floor(((i + 1) * count) / groups);
+    let peak = values[start];
+    for (let j = start + 1; j < end; j++) {
+      if (values[j] > peak) peak = values[j];
+    }
+    out.push(peak);
+  }
+  out.push(values[count]);
+  return out;
+}
+
 /** Network sparkline: latency/bitrate tail, amber above the warn threshold. */
 export function Sparkline({
   values,
@@ -405,7 +439,7 @@ export function Sparkline({
   warnAbove?: number;
 }) {
   const pad = 3;
-  const data = values.slice(-120);
+  const data = sparklinePoints(values);
   if (data.length < 2) {
     return (
       <svg width={width} height={height} aria-hidden="true">

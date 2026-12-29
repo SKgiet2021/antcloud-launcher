@@ -9,6 +9,37 @@ namespace AntcloudClone.Integration.Tests;
 
 public sealed class EngineHostTests
 {
+    [Theory]
+    [InlineData("session.login")]
+    [InlineData("session.start")]
+    public async Task Review_an_error_does_not_expose_the_account_to_the_page(string method)
+    {
+        var input = new TestInput();
+        var output = new LineOutput();
+        const string message = "Failed for owner@example.invalid at 192.0.2.9";
+        var host = new EngineHost(input, output, (_, _, _) => Task.FromException<object?>(
+            method == "session.login" ? new NovaBridgeException("invalid", message) : new IOException(message)));
+        input.Enqueue(CallLine(1, method));
+        input.Complete();
+        await host.RunAsync();
+        var error = (await ReadJsonAsync(output)).GetProperty("error").GetString();
+        Assert.Contains("Failed", error);
+        Assert.DoesNotContain("owner@", error);
+        Assert.DoesNotContain("192.0.2.9", error);
+    }
+
+    [Theory]
+    [InlineData("client=/Users/Example Owner/Applications/Test.app", "Example Owner")]
+    [InlineData("request?refreshToken=placeholder&retry=1", "placeholder")]
+    [InlineData("{\"access_token\":\"placeholder\"}", "placeholder")]
+    [InlineData("connect [2001:db8::ff]:443", "2001:db8")]
+    public void Review_diagnostics_hide_private_details(string line, string privatePart)
+    {
+        var logs = new HostLogBuffer();
+        logs.Add("info", line);
+        Assert.DoesNotContain(privatePart, Assert.Single(logs.Snapshot()).Msg);
+    }
+
     [Fact]
     public async Task Call_returns_a_response_matching_id_and_result()
     {

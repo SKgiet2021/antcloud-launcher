@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Sky } from "./Sky";
 import { askMacApp, inMacApp } from "@/lib/nova/platform";
 
 export const FRAME_W = 1440;
@@ -84,6 +85,7 @@ export function Frame({ children, label }: { children: ReactNode; label: string 
   return (
     <TitleBarSlot.Provider value={slot}>
       <div ref={host} className="nova-viewport" data-mac={mac || undefined} role="region" aria-label={label}>
+        <Sky />
         {mac && <div ref={setSlot} className="mac-titlebar" />}
         {artboard}
       </div>

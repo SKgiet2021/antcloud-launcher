@@ -43,4 +43,10 @@ describe("menuState", () => {
     // The app then asks before it quits, and Stop can be chosen.
     expect(menuState("Error", undefined, false, true)).toMatchObject({ machineOn: true, canStart: true });
   });
+
+  it("ticks the small stream only while streaming", () => {
+    expect(menuState("Streaming", "Idle", false, false, false, true)).toMatchObject({ mini: true });
+    expect(menuState("KeepAlive", "Idle", false, false, false, true)).toMatchObject({ mini: false });
+    expect(menuState("Idle", undefined, false)).toMatchObject({ mini: false });
+  });
 });

@@ -102,6 +102,45 @@ public class SpeedTestServiceTests
         Assert.NotNull(result.Suggested);
     }
 
+    // At 400 Mbps the download lasts about as long as the warm-up that does not count.
+    [Fact]
+    public async Task A_download_that_ends_right_after_the_warm_up_counts_as_a_whole()
+    {
+        using var latency = new LocalLatencyServer();
+        var handler = new ScriptedHandler((request, _) => Task.FromResult(
+            request.RequestUri!.AbsolutePath.Contains("__down")
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new LateEnd()) }
+                : FastDownload()));
+
+        var result = await Build(handler, latency.Port).RunAsync();
+
+        Assert.InRange(result.DownloadMbps!.Value, 1, 400);
+    }
+
+    /// <summary>25 MB at once, except for the last bytes: they come 510 ms after the start.</summary>
+    private sealed class LateEnd : MemoryStream
+    {
+        private readonly System.Diagnostics.Stopwatch _clock = new();
+
+        public LateEnd() : base(new byte[25_000_000])
+        {
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            _clock.Start();
+            if (Position < Length && Length - Position <= buffer.Length)
+            {
+                while (_clock.ElapsedMilliseconds < 510)
+                {
+                    await Task.Delay(5, ct);
+                }
+            }
+
+            return Read(buffer.Span);
+        }
+    }
+
     [Fact]
     public async Task Upload_leg_reports_progress_while_it_runs()
     {

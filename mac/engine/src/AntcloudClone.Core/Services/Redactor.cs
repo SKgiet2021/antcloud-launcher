@@ -9,7 +9,7 @@ public static class Redactor
         RegexOptions.Compiled);
 
     private const string PrivateFields =
-        "pin|otp|code|token|accessToken|refreshToken|verificationToken|password|auth|secret|salt|user|email|phone|" +
+        "pin|otp|code|token|access_?token|refresh_?token|verification_?token|password|auth|secret|salt|user|email|phone|" +
         "mobile|phoneNumber|firstName|lastName|name|address|location|city|_?id|userId|vmId|vmip|ip";
 
     // The second form is an answer quoted inside another one: \"mobile\":\"...\"
@@ -26,7 +26,7 @@ public static class Redactor
         RegexOptions.Compiled);
 
     private static readonly Regex KeyValueSecret = new(
-        @"\b(?<name>token|access_token|refresh_token|pin|salt|clientchallenge|serverchallengeresp|clientpairingsecret|clientcert|rikey|rikeyid)=(?<value>[^&\s;]+)",
+        @"\b(?<name>token|access_?token|refresh_?token|verification_?token|pin|salt|clientchallenge|serverchallengeresp|clientpairingsecret|clientcert|rikey|rikeyid)=(?<value>[^&\s;]+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex AuthorizationHeader = new(
@@ -41,6 +41,9 @@ public static class Redactor
     private static readonly Regex Address = new(
         @"(?<![\d.])(?!127\.|0\.0\.0\.0)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.]*\d)(?::\d+)?",
         RegexOptions.Compiled);
+
+    private static readonly Regex IPv6 = new(@"(?<![a-fA-F0-9:])[a-fA-F0-9:]{2,45}(?![a-fA-F0-9:])", RegexOptions.Compiled);
+    private static readonly Regex HomeFolder = new(@"/Users/[^/""\r\n]+/", RegexOptions.Compiled);
 
     private static readonly Regex InternalIds = new(
         @"\b(?:qemu(?:-server)?/\d+|VM(?:ID)?\s*[:=]?\s*\d{6,}|node(?:s)?/[A-Za-z0-9_-]+)\b",
@@ -64,6 +67,10 @@ public static class Redactor
         output = SessionCookie.Replace(output, "${prefix}[redacted]");
         output = EmailAddress.Replace(output, "[redacted-email]");
         output = PhoneNumber.Replace(output, "[redacted-phone]");
+        output = HomeFolder.Replace(output, "/Users/[redacted]/");
+        output = IPv6.Replace(output, match => match.Value.Contains(':') &&
+            System.Net.IPAddress.TryParse(match.Value, out var address) &&
+            !System.Net.IPAddress.IsLoopback(address) ? "[redacted-ip]" : match.Value);
         output = Address.Replace(output, "[redacted-ip]");
         output = InternalIds.Replace(output, "[redacted-vm]");
         output = HypervisorName.Replace(output, "[redacted-hypervisor]");

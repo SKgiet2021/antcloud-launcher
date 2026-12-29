@@ -96,6 +96,35 @@ public class HostSettingsStoreTests
     }
 
     [Fact]
+    public void Instant_replay_is_off_by_default_and_keeps_only_30_60_or_120_seconds()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "nova-settings-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            var store = new HostSettingsStore(path);
+            Assert.False(store.Current.InstantReplay);
+            Assert.Equal(60, store.Current.InstantReplaySeconds);
+
+            using var document = JsonDocument.Parse("{\"instantReplay\":true,\"instantReplaySeconds\":120}");
+            store.ApplyPatch(document.RootElement);
+            Assert.True(store.Current.InstantReplay);
+            Assert.Equal(120, store.Current.InstantReplaySeconds);
+            Assert.True(new HostSettingsStore(path).Current.InstantReplay);
+
+            using var invalid = JsonDocument.Parse("{\"instantReplaySeconds\":45}");
+            store.ApplyPatch(invalid.RootElement);
+            Assert.Equal(60, store.Current.InstantReplaySeconds);
+        }
+        finally
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+    }
+
+    [Fact]
     public void Maps_ui_settings_to_core()
     {
         var store = new HostSettingsStore(Path.Combine(Path.GetTempPath(), "nova-unused-" + Guid.NewGuid().ToString("N") + ".json"));
@@ -234,6 +263,26 @@ public class HostBridgeServiceTests
         public void Emit(string eventName, object? payload) => Events.Add((eventName, payload));
     }
 
+    private sealed class ReplayRecordingFake : IRecordingService
+    {
+        public List<(bool Enabled, int Seconds)> ReplayConfigurations { get; } = new();
+        public UiRecordingStatus Status { get; } = new();
+        public event EventHandler<UiRecordingStatus>? Changed { add { } remove { } }
+
+        public Task ConfigureReplayAsync(bool enabled, int seconds, CancellationToken ct = default)
+        {
+            ReplayConfigurations.Add((enabled, seconds));
+            return Task.CompletedTask;
+        }
+
+        public Task<UiRecordingStatus> StartAsync(UiRecordingRequest? request, CancellationToken ct = default) => Task.FromResult(Status);
+        public UiRecordingStatus Pause() => Status;
+        public UiRecordingStatus Resume() => Status;
+        public UiRecordingStatus Stop() => Status;
+        public UiScreenshotResult Screenshot(string? format = null) => new() { Ok = true, Path = "shot" };
+        public void Dispose() { }
+    }
+
     private sealed class FakeShell : INativeShell
     {
         public bool PlansOpened { get; private set; }
@@ -338,6 +387,35 @@ public class HostBridgeServiceTests
         Assert.Equal("Supultimate", plan.PlanName);
         Assert.Equal(8776, plan.LeftMinutes);
         Assert.Contains(sink.Events, e => e.Event == "session.planChanged");
+    }
+
+    [Fact]
+    public async Task Instant_replay_settings_are_sent_when_streaming_and_when_they_change()
+    {
+        var controller = new FakeSessionController();
+        var recording = new ReplayRecordingFake();
+        var (bridge, _, _, _, _) = CreateWithDeps(controller, recording: recording);
+
+        using (var before = JsonDocument.Parse("{\"instantReplay\":true,\"instantReplaySeconds\":30}"))
+        {
+            await bridge.InvokeAsync("settings.set", before.RootElement);
+        }
+        Assert.Empty(recording.ReplayConfigurations);
+
+        controller.RaiseSnapshot(new SessionSnapshot { State = SessionState.Streaming });
+        Assert.Equal(new[] { (true, 30) }, recording.ReplayConfigurations);
+
+        using (var changed = JsonDocument.Parse("{\"instantReplaySeconds\":120}"))
+        {
+            await bridge.InvokeAsync("settings.set", changed.RootElement);
+        }
+        Assert.Equal(new[] { (true, 30), (true, 120) }, recording.ReplayConfigurations);
+
+        using (var off = JsonDocument.Parse("{\"instantReplay\":false}"))
+        {
+            await bridge.InvokeAsync("settings.set", off.RootElement);
+        }
+        Assert.Equal(new[] { (true, 30), (true, 120), (false, 120) }, recording.ReplayConfigurations);
     }
 
     [Fact]
@@ -475,6 +553,8 @@ public class HostBridgeServiceTests
 
         var uiMethods = Regex.Matches(methodsBlock.Groups["body"].Value, @"""(?<name>[A-Za-z][A-Za-z0-9.]*)""")
             .Select(match => match.Groups["name"].Value)
+            // The Mac app answers Vega's calls itself; the engine never sees them.
+            .Where(name => !name.StartsWith("vega.", StringComparison.Ordinal))
             .ToHashSet(StringComparer.Ordinal);
         var hostMethods = Regex.Matches(File.ReadAllText(hostSource), @"case\s+""(?<name>[A-Za-z][A-Za-z0-9.]*)""")
             .Select(match => match.Groups["name"].Value)
@@ -510,7 +590,9 @@ public class HostBridgeServiceTests
         public event EventHandler<StreamStatus>? StreamStatusChanged;
 
         public void RaiseLatency(double ms)
-            => StreamStatusChanged?.Invoke(this, new StreamStatus { LatencyMs = ms });
+            => RaiseStatus(new StreamStatus { LatencyMs = ms });
+
+        public void RaiseStatus(StreamStatus status) => StreamStatusChanged?.Invoke(this, status);
 
         public event EventHandler<int>? TimeLeftWarning { add { } remove { } }
         public event EventHandler? KeepAliveRequested { add { } remove { } }
@@ -526,6 +608,11 @@ public class HostBridgeServiceTests
         public int StopCalls { get; private set; }
         public int SetKeepAliveIntentCalls { get; private set; }
         public bool? LastKeepAliveIntent { get; private set; }
+        public int SetStreamMiniCalls { get; private set; }
+        public bool? LastStreamMini { get; private set; }
+        public bool StreamMiniResult { get; set; } = true;
+        public int SaveReplayCalls { get; private set; }
+        public bool ReplaySaveResult { get; set; } = true;
         public StartSessionOptions? LastStartOptions { get; private set; }
         public int MutatingCalls { get; private set; }
         public bool AdoptResult { get; set; }
@@ -642,6 +729,21 @@ public class HostBridgeServiceTests
         }
 
         public ClipboardCommand CreateClipboardPasteCommand(string? text = null) => new() { Text = text };
+
+        public Task<bool> SetStreamMiniAsync(bool on, CancellationToken ct = default)
+        {
+            SetStreamMiniCalls++;
+            LastStreamMini = on;
+            MutatingCalls++;
+            return Task.FromResult(StreamMiniResult);
+        }
+
+        public Task<bool> SaveReplayAsync(CancellationToken ct = default)
+        {
+            SaveReplayCalls++;
+            MutatingCalls++;
+            return Task.FromResult(ReplaySaveResult);
+        }
     }
 
     private static (NovaBridgeService Bridge, FakeSink Sink) Create(FakeSessionController controller)
@@ -699,6 +801,7 @@ public class HostBridgeServiceTests
                 State = SessionState.Ready,
                 VmIp = "10.0.0.7",
                 TimeLeftMinutes = 42,
+                OnSince = new DateTimeOffset(2026, 10, 27, 18, 2, 0, TimeSpan.Zero),
                 ReconnectOffered = true
             },
             Plan = new PlanSnapshot { PlanName = "Supultimate", LeftMinutes = 8776 }
@@ -713,6 +816,7 @@ public class HostBridgeServiceTests
         Assert.Equal("Ready", snapshot.GetProperty("state").GetString());
         Assert.Equal("10.0.0.7", snapshot.GetProperty("vmIp").GetString());
         Assert.Equal(42, snapshot.GetProperty("timeLeftMinutes").GetInt32());
+        Assert.Equal("2026-10-27T18:02:00.0000000+00:00", snapshot.GetProperty("onSince").GetString());
         Assert.True(snapshot.GetProperty("reconnectOffered").GetBoolean());
         Assert.Equal("Supultimate", plan.GetProperty("planName").GetString());
         Assert.Equal(8776, plan.GetProperty("leftMinutes").GetInt32());
@@ -749,6 +853,7 @@ public class HostBridgeServiceTests
             State = SessionState.Ready,
             VmIp = "10.0.0.7",
             ReconnectOffered = true,
+            OnSince = new DateTimeOffset(2026, 10, 27, 17, 55, 0, TimeSpan.Zero),
             UpdatedAt = new DateTimeOffset(2026, 10, 27, 18, 0, 0, TimeSpan.Zero)
         });
 
@@ -760,6 +865,7 @@ public class HostBridgeServiceTests
         Assert.True(document.RootElement.GetProperty("__nova_event").GetBoolean());
         Assert.Equal("session.snapshotChanged", document.RootElement.GetProperty("event").GetString());
         Assert.True(payload.GetProperty("reconnectOffered").GetBoolean());
+        Assert.Equal("2026-10-27T17:55:00.0000000+00:00", payload.GetProperty("onSince").GetString());
         Assert.Equal("Ready", payload.GetProperty("state").GetString());
     }
 
@@ -937,6 +1043,68 @@ public class HostBridgeServiceTests
     }
 
     [Fact]
+    public async Task Small_stream_needs_a_live_stream_and_sends_the_wish()
+    {
+        var controller = new FakeSessionController
+        {
+            Snapshot = new SessionSnapshot { State = SessionState.Streaming }
+        };
+        var (bridge, _) = Create(controller);
+
+        await bridge.InvokeAsync("session.miniStream", Payload(new { on = true }));
+
+        Assert.Equal(1, controller.SetStreamMiniCalls);
+        Assert.True(controller.LastStreamMini);
+
+        controller.StreamMiniResult = false;
+        var notReady = await Assert.ThrowsAsync<NovaBridgeException>(
+            () => bridge.InvokeAsync("session.miniStream", Payload(new { on = false })));
+        Assert.Equal("streamNotReady", notReady.Code);
+        Assert.Equal("The stream window is not ready.", notReady.Message);
+
+        controller.Snapshot = new SessionSnapshot { State = SessionState.Idle };
+        var idle = await Assert.ThrowsAsync<NovaBridgeException>(
+            () => bridge.InvokeAsync("session.miniStream", Payload(new { on = true })));
+        Assert.Equal("notStreaming", idle.Code);
+        Assert.Equal("There is no stream to make small.", idle.Message);
+    }
+
+    [Fact]
+    public async Task Save_replay_needs_a_live_stream_and_instant_replay_on()
+    {
+        var controller = new FakeSessionController
+        {
+            Snapshot = new SessionSnapshot { State = SessionState.Streaming }
+        };
+        var (bridge, _, _, _, _) = CreateWithDeps(controller);
+
+        var off = await Assert.ThrowsAsync<NovaBridgeException>(
+            () => bridge.InvokeAsync("session.saveReplay", null));
+        Assert.Equal("replayOff", off.Code);
+        Assert.Equal("Instant replay is off. Turn it on in Settings, Recording.", off.Message);
+
+        using (var on = JsonDocument.Parse("{\"instantReplay\":true}"))
+        {
+            await bridge.InvokeAsync("settings.set", on.RootElement);
+        }
+
+        await bridge.InvokeAsync("session.saveReplay", null);
+        Assert.Equal(1, controller.SaveReplayCalls);
+
+        controller.ReplaySaveResult = false;
+        var notReady = await Assert.ThrowsAsync<NovaBridgeException>(
+            () => bridge.InvokeAsync("session.saveReplay", null));
+        Assert.Equal("streamNotReady", notReady.Code);
+        Assert.Equal("The stream window is not ready.", notReady.Message);
+
+        controller.Snapshot = new SessionSnapshot { State = SessionState.Idle };
+        var idle = await Assert.ThrowsAsync<NovaBridgeException>(
+            () => bridge.InvokeAsync("session.saveReplay", null));
+        Assert.Equal("notStreaming", idle.Code);
+        Assert.Equal("There is no stream to save a replay from.", idle.Message);
+    }
+
+    [Fact]
     public async Task KeepAlive_toggle_while_keeping_alive_stops_the_session()
     {
         var controller = new FakeSessionController
@@ -1073,6 +1241,79 @@ public class HostBridgeServiceTests
         Assert.Equal("Mic: blocked by macOS, see System Settings", NovaBridgeService.MicNote(blocked, mac: true));
         Assert.Equal("Mic: no microphone found on this Mac", NovaBridgeService.MicNote(none, mac: true));
         Assert.Contains("Windows", NovaBridgeService.MicNote(blocked, mac: false));
+    }
+
+    [Fact]
+    public async Task What_a_stream_reports_in_one_second_reaches_the_pages_as_one()
+    {
+        var controller = new FakeSessionController
+        {
+            Snapshot = new SessionSnapshot { State = SessionState.Streaming }
+        };
+        var (_, sink, _, _, _) = CreateWithDeps(controller);
+        UiStreamStatus[] Sent() => sink.Events.ToArray()
+            .Where(e => e.Event == "session.streamStatusChanged")
+            .Select(e => (UiStreamStatus)e.Payload!)
+            .ToArray();
+
+        // The first numbers are there at once.
+        controller.RaiseStatus(new StreamStatus { LatencyMs = 1, ConnectionStatus = 0 });
+        Assert.Equal(1, Assert.Single(Sent()).LatencyMs);
+
+        // Seven lines a second, each with all the numbers so far.
+        for (var i = 2; i <= 8; i++)
+        {
+            controller.RaiseStatus(new StreamStatus { LatencyMs = i, ConnectionStatus = 0 });
+        }
+
+        await Wait.UntilAsync(() => Sent().Length > 1);
+        await Task.Delay(300);
+        Assert.Equal([1, 8], Sent().Select(s => s.LatencyMs));
+
+        // A connection that turns bad and the first picture do not wait.
+        controller.RaiseStatus(new StreamStatus { LatencyMs = 9, ConnectionStatus = 1 });
+        Assert.Equal(1, Sent()[^1].ConnectionStatus);
+        controller.RaiseStatus(new StreamStatus { LatencyMs = 9, ConnectionStatus = 1, FirstVideoPacket = true });
+        Assert.True(Sent()[^1].FirstVideoPacket);
+        Assert.Equal(4, Sent().Length);
+
+        // The last numbers of a stream come before its end, and none after it.
+        controller.RaiseStatus(new StreamStatus { LatencyMs = 10, ConnectionStatus = 1, FirstVideoPacket = true });
+        controller.RaiseSnapshot(new SessionSnapshot { State = SessionState.Idle });
+        await Task.Delay(300);
+        var names = sink.Events.ToArray().Select(e => e.Event).ToList();
+        Assert.Equal(10, Sent()[^1].LatencyMs);
+        Assert.True(names.LastIndexOf("session.streamStatusChanged") < names.IndexOf("session.snapshotChanged"));
+    }
+
+    [Fact]
+    public async Task Shutdown_flushes_the_waiting_status_once_and_sends_nothing_after_it()
+    {
+        var controller = new FakeSessionController
+        {
+            Snapshot = new SessionSnapshot { State = SessionState.Streaming }
+        };
+        var (bridge, sink, _, _, _) = CreateWithDeps(controller);
+        UiStreamStatus[] Sent() => sink.Events.ToArray()
+            .Where(e => e.Event == "session.streamStatusChanged")
+            .Select(e => (UiStreamStatus)e.Payload!)
+            .ToArray();
+
+        controller.RaiseStatus(new StreamStatus { LatencyMs = 1, ConnectionStatus = 0 });
+        Assert.Equal(1, Assert.Single(Sent()).LatencyMs);
+
+        // The next one waits for the gather timer.
+        controller.RaiseStatus(new StreamStatus { LatencyMs = 2, ConnectionStatus = 0 });
+        Assert.Single(Sent());
+
+        bridge.Shutdown();
+        Assert.Equal([1, 2], Sent().Select(s => s.LatencyMs));
+
+        // The timer is gone with the bridge: nothing more while quitting or after it.
+        bridge.Shutdown();
+        controller.RaiseStatus(new StreamStatus { LatencyMs = 3, ConnectionStatus = 1 });
+        await Task.Delay(300);
+        Assert.Equal([1, 2], Sent().Select(s => s.LatencyMs));
     }
 
     [Fact]

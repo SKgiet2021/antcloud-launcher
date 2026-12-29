@@ -16,6 +16,12 @@ public interface IClientProcess
     Task ShowNoteAsync(string text) => Task.CompletedTask;
     /// <summary>Type text on the cloud PC. False when the client could not take it.</summary>
     Task<bool> TypeTextAsync(string text) => Task.FromResult(false);
+    /// <summary>Lock or free the mouse in a running stream. False when the client could not take it.</summary>
+    Task<bool> SetMouseFreeAsync(bool free) => Task.FromResult(false);
+    /// <summary>Turn the small floating stream window on or off. False when the client could not take it.</summary>
+    Task<bool> SetMiniStreamAsync(bool on) => Task.FromResult(false);
+    /// <summary>Save an instant replay from the running stream window. False when the client could not take it.</summary>
+    Task<bool> SaveReplayAsync() => Task.FromResult(false);
     void SetVisible(bool visible);
     bool IsVisible { get; }
     void Kill();

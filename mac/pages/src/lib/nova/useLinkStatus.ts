@@ -2,8 +2,9 @@
 
 import { useEffect, useState } from "react";
 import { BridgeMethods, isNovaBridge, type LinkStatus } from "@/bridge/types";
+import { whileShown } from "./onScreen";
 
-/** How often the link state is refreshed. */
+/** How often the link state is refreshed while the window can be seen. */
 export const LINK_POLL_MS = 3000;
 
 function findBridge() {
@@ -27,10 +28,10 @@ export function useLinkStatus(enabled = true): LinkStatus | null {
         .then((value) => alive && setStatus(value))
         .catch(() => alive && setStatus(null));
     read();
-    const timer = setInterval(read, LINK_POLL_MS);
+    const stop = whileShown(read, LINK_POLL_MS);
     return () => {
       alive = false;
-      clearInterval(timer);
+      stop();
     };
   }, [enabled]);
 

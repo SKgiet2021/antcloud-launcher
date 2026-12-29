@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
+using AntcloudClone.Core.Services;
 using AntcloudClone.Infrastructure.Host;
 
 namespace AntcloudClone.Host;
@@ -301,11 +302,11 @@ public sealed class EngineHost : INovaEventSink
             // system's own words ("nodename nor servname provided").
             error = !IsLoginMethod(method) ? ex.Code
                 : ex.Code == "offline" ? "network: the service could not be reached"
-                : ex.Message;
+                : Redactor.Redact(ex.Message);
         }
         catch (Exception ex)
         {
-            error = ex.Message;
+            error = Redactor.Redact(ex.Message);
         }
 
         try

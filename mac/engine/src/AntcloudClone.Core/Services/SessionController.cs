@@ -57,6 +57,11 @@ public sealed partial class SessionController : ISessionController
     private bool _clientQuitRequested;
     private int _streamLossSignalled;
     private bool _clientVideoStarted;
+    // Startup steps of the hidden client's current process seen in its log,
+    // and a counter bumped whenever one of them arrives for the first time.
+    // The client's reader feeds them from another thread.
+    private int _holdClientStepMask;
+    private int _holdClientProgress;
     private bool _clientPairing;
     private bool _clientPairingFailed;
     private string? _clientPairingError;
@@ -125,6 +130,7 @@ public sealed partial class SessionController : ISessionController
         _tokens = tokens ?? throw new ArgumentNullException(nameof(tokens));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _options = options ?? new SessionControllerOptions();
+        _quality = new AutoQualityPolicy(_options.AutoQuality);
         _addressResolver = addressResolver ?? new PassThroughVmAddressResolver();
         // Default to memory: a controller must not touch the user's profile
         // unless the host opts in with a real store. Tests rely on this.
@@ -430,7 +436,9 @@ public sealed partial class SessionController : ISessionController
             _accessToken = accessToken;
             _accessTokenAt = _clock.UtcNow;
             _plan = plan;
-            SetSnapshot(s => s with { State = SessionState.Idle, Error = null });
+            // Restoring sign-in can finish after the owner has already started the PC.
+            TrySetSnapshot(s => s.State is SessionState.LoggedOut or SessionState.Idle or SessionState.Error,
+                s => s with { State = SessionState.Idle, Error = null });
             return plan;
         }
         finally
@@ -467,6 +475,7 @@ public sealed partial class SessionController : ISessionController
         _clientQuitRequested = false;
         _autoReconnectAttempts = 0;
         _clientVideoStarted = false;
+        ResetHoldClientProgress();
         _clientPairing = false;
         _clientPairingFailed = false;
         _clientPairingError = null;
@@ -507,6 +516,8 @@ public sealed partial class SessionController : ISessionController
             }
         }
 
+        var recorded = _heldSessions.Load();
+        var recordedOnSince = recorded?.OnSince ?? recorded?.StartedAt;
         var visible = attached.IsVisible;
         if (!TrySetSnapshot(
                 s => ReferenceEquals(_client, attached) && !attached.HasExited && s.State != SessionState.LoggedOut,
@@ -516,7 +527,8 @@ public sealed partial class SessionController : ISessionController
                     KeepAliveEnabled = !visible,
                     Error = null,
                     QueuePosition = null,
-                    LeavePrompt = false
+                    LeavePrompt = false,
+                    OnSince = s.OnSince ?? recordedOnSince
                 }))
         {
             // It was already closing, and nobody would notice that it is gone.
@@ -671,7 +683,7 @@ public sealed partial class SessionController : ISessionController
             using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
             lock (_gate)
             {
-                if (userStops != _userStops)
+                if (_holdShutdown || userStops != _userStops)
                 {
                     Diagnostic?.Invoke(this, "start abandoned; stopped before it began");
                     return;
@@ -899,7 +911,7 @@ public sealed partial class SessionController : ISessionController
 
             vmIp = vmIp.Trim();
             Diagnostic?.Invoke(this, "existing recorded VM found at " + vmIp);
-            if (!PublishReconnectOffer(vmIp, settings, startedAt: recorded.StartedAt, ct: ct))
+            if (!PublishReconnectOffer(vmIp, settings, startedAt: recorded.StartedAt, onSince: recorded.OnSince, ct: ct))
             {
                 Diagnostic?.Invoke(this, "recorded VM adoption ignored; state changed");
                 return true;
@@ -943,12 +955,14 @@ public sealed partial class SessionController : ISessionController
                 // surviving client instead of launching a second stream.
                 existing.SetVisible(true);
                 _lastSessionLossAt = null;
+                var recordedOnSince = _heldSessions.Load()?.OnSince;
                 SetSnapshot(s => s with
                 {
                     State = SessionState.Streaming,
                     Error = null,
                     KeepAliveEnabled = false,
-                    QueuePosition = null
+                    QueuePosition = null,
+                    OnSince = s.OnSince ?? recordedOnSince
                 });
                 Diagnostic?.Invoke(this, "reattached to the surviving client");
                 return true;
@@ -992,6 +1006,7 @@ public sealed partial class SessionController : ISessionController
         StreamSettings? settings = null,
         Func<SessionSnapshot, bool>? predicate = null,
         DateTimeOffset? startedAt = null,
+        DateTimeOffset? onSince = null,
         string diagnostic = "reconnect offered",
         CancellationToken ct = default)
     {
@@ -1009,7 +1024,8 @@ public sealed partial class SessionController : ISessionController
                 QueuePosition = null,
                 QueueAttempt = null,
                 QueueNextAttemptAt = null,
-                QueueLastResult = null
+                QueueLastResult = null,
+                OnSince = s.OnSince ?? onSince
             });
         if (!committed)
         {
@@ -1022,7 +1038,7 @@ public sealed partial class SessionController : ISessionController
         }
 
         _lastSessionLossAt = null;
-        _heldSessions.Save(new HeldSessionRecord(vmIp, startedAt ?? _clock.UtcNow));
+        _heldSessions.Save(new HeldSessionRecord(vmIp, startedAt ?? _clock.UtcNow, OnSince: onSince ?? Snapshot.OnSince));
         Diagnostic?.Invoke(this, diagnostic + " at " + vmIp);
         WatchReconnectOffer();
         return true;
@@ -1495,22 +1511,90 @@ public sealed partial class SessionController : ISessionController
                 }
             }
 
+            launched = await LaunchClientAndWaitForStreamAsync(
+                vmIp!, settings, pin, announceConnecting: true,
+                socketReconnectAttempt: reconnectSocketAttemptStarted, token: token);
+
             if (!TrySetSnapshot(
-                    _ => !token.IsCancellationRequested,
-                    s => s with { State = SessionState.Connecting, Error = null, KeepAliveEnabled = false }))
+                    s => !token.IsCancellationRequested && s.State == SessionState.Connecting,
+                    s => s with { State = SessionState.Streaming, Error = null }))
             {
                 token.ThrowIfCancellationRequested();
+                // The user hid the stream before it was confirmed. It stays hidden.
             }
 
-            _holdProfileActive = false;
+            connectSucceeded = true;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // The client exited while pairing. The monitor parks the VM in
+            // KeepAlive; leave the state for that transition.
+        }
+        catch (Exception ex) when (attempt.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            // The attempt was already abandoned, so its failure is not news.
+            Diagnostic?.Invoke(this, "abandoned connect failed: " + ex.Message);
+        }
+        catch (OperationCanceledException ex)
+        {
+            SetError(ex.Message);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // A launcher failure (missing client, spawn error) must not leave
+            // the UI stuck in Connecting forever.
+            SetError(ex.Message);
+            throw;
+        }
+        finally
+        {
+            if (!connectSucceeded && launched is not null)
+            {
+                AbortConnectAttemptClient(launched);
+            }
 
-            _clientQuitRequested = false;
-            _clientVideoStarted = false;
-            _streamLossSignalled = 0;
-            _clientPairing = false;
-            _clientPairingFailed = false;
-            _clientPairingError = null;
-            launched = await _launcher.LaunchAsync(vmIp!, _options.AppName, settings, pin, hidden: false, token);
+            if (reconnectSocketAttemptStarted)
+            {
+                EndReconnectSocketAttempt();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Launches the streaming client and waits until the PC confirms the
+    /// connection or the client reports video. Shared by a normal connect and
+    /// by the quality change that reopens the same stream with a lower bitrate.
+    /// Aborts the launched client when the wait fails.
+    /// </summary>
+    private async Task<IClientProcess> LaunchClientAndWaitForStreamAsync(
+        string vmIp,
+        StreamSettings settings,
+        int pin,
+        bool announceConnecting,
+        bool socketReconnectAttempt,
+        CancellationToken token)
+    {
+        if (announceConnecting && !TrySetSnapshot(
+                _ => !token.IsCancellationRequested,
+                s => s with { State = SessionState.Connecting, Error = null, KeepAliveEnabled = false }))
+        {
+            token.ThrowIfCancellationRequested();
+        }
+
+        _holdProfileActive = false;
+
+        _clientQuitRequested = false;
+        _clientVideoStarted = false;
+        ResetHoldClientProgress();
+        _streamLossSignalled = 0;
+        _clientPairing = false;
+        _clientPairingFailed = false;
+        _clientPairingError = null;
+        _streamStatus = null;
+        var launched = await _launcher.LaunchAsync(vmIp, _options.AppName, settings, pin, hidden: false, token);
+        try
+        {
             IClientProcess current;
             lock (_gate)
             {
@@ -1535,6 +1619,13 @@ public sealed partial class SessionController : ISessionController
                 Diagnostic?.Invoke(this, "waiting for vm connection status");
                 for (var pollAttempt = 0; pollAttempt < _options.ConnectionPollMaxAttempts; pollAttempt++)
                 {
+                    if (!announceConnecting && launched.HasExited && !_clientVideoStarted)
+                    {
+                        // A normal connect lets the monitor park the PC; a quality
+                        // change keeps Streaming and retries with the same rate.
+                        throw new InvalidOperationException("The stream window closed before the picture started.");
+                    }
+
                     if (_clientPairingFailed && !_clientVideoStarted)
                     {
                         throw new InvalidOperationException(
@@ -1607,7 +1698,6 @@ public sealed partial class SessionController : ISessionController
 
             if (!connected)
             {
-                SetError("VM did not become connected.");
                 throw new InvalidOperationException("VM did not become connected.");
             }
 
@@ -1622,57 +1712,26 @@ public sealed partial class SessionController : ISessionController
                 {
                     throw;
                 }
-                catch (Exception ex) when (_clientVideoStarted || reconnectSocketAttemptStarted)
+                catch (Exception ex) when (_clientVideoStarted || socketReconnectAttempt)
                 {
                     Diagnostic?.Invoke(this, "control video emit failed after video started: " + ex.Message);
                 }
             }
 
+            if (!announceConnecting && !socketReconnectAttempt && launched.HasExited)
+            {
+                // The service may still say "connected" about a window that is gone already.
+                throw new InvalidOperationException("The stream window closed right after it opened.");
+            }
+
             _autoReconnectAttempts = 0;
             _lastSessionLossAt = null;
-            if (!TrySetSnapshot(
-                    s => !token.IsCancellationRequested && s.State == SessionState.Connecting,
-                    s => s with { State = SessionState.Streaming, Error = null }))
-            {
-                token.ThrowIfCancellationRequested();
-                // The user hid the stream before it was confirmed. It stays hidden.
-            }
-
-            connectSucceeded = true;
+            return launched;
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch
         {
-            // The client exited while pairing. The monitor parks the VM in
-            // KeepAlive; leave the state for that transition.
-        }
-        catch (Exception ex) when (attempt.IsCancellationRequested && !ct.IsCancellationRequested)
-        {
-            // The attempt was already abandoned, so its failure is not news.
-            Diagnostic?.Invoke(this, "abandoned connect failed: " + ex.Message);
-        }
-        catch (OperationCanceledException ex)
-        {
-            SetError(ex.Message);
+            AbortConnectAttemptClient(launched);
             throw;
-        }
-        catch (Exception ex)
-        {
-            // A launcher failure (missing client, spawn error) must not leave
-            // the UI stuck in Connecting forever.
-            SetError(ex.Message);
-            throw;
-        }
-        finally
-        {
-            if (!connectSucceeded && launched is not null)
-            {
-                AbortConnectAttemptClient(launched);
-            }
-
-            if (reconnectSocketAttemptStarted)
-            {
-                EndReconnectSocketAttempt();
-            }
         }
     }
 
@@ -2207,8 +2266,8 @@ public sealed partial class SessionController : ISessionController
         }
 
         return Snapshot.State is SessionState.Streaming or SessionState.KeepAlive &&
-               client is { HasExited: false } &&
-               _clientVideoStarted;
+               (Volatile.Read(ref _qualitySwapInFlight) != 0 ||
+                (client is { HasExited: false } && _clientVideoStarted));
     }
 
     /// <summary>
@@ -2516,6 +2575,8 @@ public sealed partial class SessionController : ISessionController
     public void Shutdown()
     {
         CancelHoldTimerForShutdown();
+        CancelQuietly(_startAttempt);
+        CancelCapacityWait();
         CancelSocketRetry();
         _offerWatch?.Cancel();
         try { _connectAttempt?.Cancel(); } catch { }
@@ -2641,6 +2702,101 @@ public sealed partial class SessionController : ISessionController
         return client?.ShowNoteAsync(text) ?? Task.CompletedTask;
     }
 
+    public async Task<bool> SetMouseFreeAsync(bool free, CancellationToken ct = default)
+    {
+        IClientProcess? client;
+        lock (_gate)
+        {
+            client = _snapshot.State == SessionState.Streaming &&
+                     _client is { HasExited: false, IsVisible: true } visible
+                ? visible
+                : null;
+        }
+
+        return client is not null && await client.SetMouseFreeAsync(free);
+    }
+
+    public async Task<bool> SetStreamMiniAsync(bool on, CancellationToken ct = default)
+    {
+        if (Snapshot.State != SessionState.Streaming)
+        {
+            return false;
+        }
+
+        IClientProcess? client;
+        lock (_gate)
+        {
+            client = _client;
+        }
+
+        return client is { HasExited: false } && await client.SetMiniStreamAsync(on).ConfigureAwait(false);
+    }
+
+    public async Task<bool> SaveReplayAsync(CancellationToken ct = default)
+    {
+        if (Snapshot.State != SessionState.Streaming)
+        {
+            return false;
+        }
+
+        IClientProcess? client;
+        lock (_gate)
+        {
+            client = _client;
+        }
+
+        return client is { HasExited: false } && await client.SaveReplayAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The startup step a client log line reports, in the order the client takes
+    /// them: 1 to 7, or 0 for any other line.
+    /// </summary>
+    public static int HoldClientStartStep(string? line)
+    {
+        if (string.IsNullOrEmpty(line))
+        {
+            return 0;
+        }
+
+        if (line.Contains("Launch response:", StringComparison.OrdinalIgnoreCase))
+        {
+            return 1;
+        }
+
+        if (line.Contains("Initializing platform", StringComparison.OrdinalIgnoreCase))
+        {
+            return 2;
+        }
+
+        if (line.Contains("Initializing audio stream", StringComparison.OrdinalIgnoreCase))
+        {
+            return 3;
+        }
+
+        if (line.Contains("Starting RTSP handshake", StringComparison.OrdinalIgnoreCase))
+        {
+            return 4;
+        }
+
+        if (line.Contains("Initializing control stream", StringComparison.OrdinalIgnoreCase))
+        {
+            return 5;
+        }
+
+        if (line.Contains("Initializing video stream", StringComparison.OrdinalIgnoreCase))
+        {
+            return 6;
+        }
+
+        if (line.Contains("Initializing input stream", StringComparison.OrdinalIgnoreCase))
+        {
+            return 7;
+        }
+
+        return 0;
+    }
+
     public void FeedClientLogLine(IClientProcess source, string line)
     {
         IClientProcess? current;
@@ -2683,9 +2839,27 @@ public sealed partial class SessionController : ISessionController
             return;
         }
 
+        if (line.Contains("Antcloud lower quality requested", StringComparison.OrdinalIgnoreCase))
+        {
+            LowerQualityRequested?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
         if (line.Contains("Antcloud launcher requested", StringComparison.OrdinalIgnoreCase))
         {
             LauncherRequested?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
+        if (line.Contains("Antcloud mini stream on", StringComparison.OrdinalIgnoreCase))
+        {
+            SetSnapshot(s => s with { MiniStream = true });
+            return;
+        }
+
+        if (line.Contains("Antcloud mini stream off", StringComparison.OrdinalIgnoreCase))
+        {
+            SetSnapshot(s => s with { MiniStream = false });
             return;
         }
 
@@ -2745,6 +2919,23 @@ public sealed partial class SessionController : ISessionController
             _ = RecoverFromHoldPairingFailureAsync();
         }
 
+        var holdStartStep = HoldClientStartStep(line);
+        if (holdStartStep > 0)
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_client, source))
+                {
+                    var stepBit = 1 << (holdStartStep - 1);
+                    if ((_holdClientStepMask & stepBit) == 0)
+                    {
+                        _holdClientStepMask |= stepBit;
+                        _holdClientProgress++;
+                    }
+                }
+            }
+        }
+
         // Do not use a decoded frame as the stream marker. The client decodes a
         // probe frame before pairing, which used to flip the UI to Streaming
         // while it was still sitting on the pairing request.
@@ -2775,10 +2966,25 @@ public sealed partial class SessionController : ISessionController
 
         _streamStatus = StreamStatusParser.Merge(_streamStatus, update);
         StreamStatusChanged?.Invoke(this, _streamStatus);
+        if (update.NetworkDropPercent is not null)
+        {
+            ObserveAutoQuality(_streamStatus);
+        }
     }
 
     private Task RequestKeepAliveHideAsync()
     {
+        if (Volatile.Read(ref _qualitySwapInFlight) != 0)
+        {
+            // The window is about to be replaced: hidden as soon as that is settled.
+            Interlocked.Exchange(ref _qualityHideAsked, 1);
+            if (Volatile.Read(ref _qualitySwapInFlight) != 0 ||
+                Interlocked.Exchange(ref _qualityHideAsked, 0) == 0)
+            {
+                return Task.CompletedTask;
+            }
+        }
+
         _clientQuitRequested = false;
         return SwitchToKeepAliveAsync(_settings, ask: LeaveAction == StreamLeaveAction.Ask, CancellationToken.None);
     }
@@ -2898,6 +3104,18 @@ public sealed partial class SessionController : ISessionController
 
             if (state == SessionState.Streaming)
             {
+                if (Volatile.Read(ref _qualitySwapInFlight) != 0)
+                {
+                    // The quality change handles a new window that fails to open. It
+                    // looks at this mark when it ends, so the exit is never lost.
+                    Interlocked.Exchange(ref _qualityClientExited, 1);
+                    if (Volatile.Read(ref _qualitySwapInFlight) != 0 ||
+                        Interlocked.Exchange(ref _qualityClientExited, 0) == 0)
+                    {
+                        return;
+                    }
+                }
+
                 Diagnostic?.Invoke(this, "client exited while streaming");
                 await ParkInKeepAliveAfterClientExitAsync();
             }
@@ -3103,6 +3321,12 @@ public sealed partial class SessionController : ISessionController
     /// </summary>
     private void SignalStreamLost()
     {
+        if (Volatile.Read(ref _qualitySwapInFlight) != 0)
+        {
+            // The quality change is replacing this window itself and knows why.
+            return;
+        }
+
         // The control stream's own message can come first, and this client is
         // retired right after it. A better reason, if there was one, stays.
         if (Snapshot.StreamFailure is null)
@@ -3298,6 +3522,7 @@ public sealed partial class SessionController : ISessionController
                     SetSnapshot(s => s with { VmIp = vmIp });
                     var pin = _options.PinFactory();
                     _clientVideoStarted = false;
+                    ResetHoldClientProgress();
                     _clientPairing = false;
                     _clientPairingFailed = false;
                     _clientPairingError = null;
@@ -3371,7 +3596,8 @@ public sealed partial class SessionController : ISessionController
                     Diagnostic?.Invoke(this, "hold client attached in the background");
                     launchSignal.TrySetResult();
 
-                    if (await WaitForHoldVideoAsync(launched))
+                    var (videoStarted, waited) = await WaitForHoldVideoAsync(launched);
+                    if (videoStarted)
                     {
                         return;
                     }
@@ -3393,7 +3619,7 @@ public sealed partial class SessionController : ISessionController
                     }
 
                     Diagnostic?.Invoke(this,
-                        $"hold client produced no video within {_options.HoldVideoStartTimeout.TotalSeconds:0}s; replacing it");
+                        $"hold client produced no video within {waited.TotalSeconds:0}s; replacing it");
                     if (!await StopClientForHoldReplacementAsync(launched))
                     {
                         Diagnostic?.Invoke(this, "hold replacement deferred; another client is already live");
@@ -3428,46 +3654,73 @@ public sealed partial class SessionController : ISessionController
         }
     }
 
-    private async Task<bool> WaitForHoldVideoAsync(IClientProcess client)
+    private void ResetHoldClientProgress()
     {
+        lock (_gate)
+        {
+            _holdClientStepMask = 0;
+            _holdClientProgress = 0;
+        }
+    }
+
+    private async Task<(bool Started, TimeSpan Waited)> WaitForHoldVideoAsync(IClientProcess client)
+    {
+        const double PollMilliseconds = 250.0;
+        var pollInterval = TimeSpan.FromMilliseconds(PollMilliseconds);
         var timeout = _options.HoldVideoStartTimeout;
+        var limit = _options.HoldVideoStartLimit;
         var polls = timeout <= TimeSpan.Zero
             ? 0
-            : (int)Math.Ceiling(timeout.TotalMilliseconds / 250.0);
-        for (var attempt = 0; attempt <= polls; attempt++)
+            : (int)Math.Ceiling(timeout.TotalMilliseconds / PollMilliseconds);
+        var limitPolls = limit <= TimeSpan.Zero
+            ? 0
+            : (int)Math.Ceiling(limit.TotalMilliseconds / PollMilliseconds);
+        var deadline = Math.Min(polls, limitPolls);
+        var seenProgress = 0;
+        var attempt = 0;
+        for (; ; attempt++)
         {
             if (client.HasExited)
             {
-                return false;
+                return (false, TimeSpan.FromMilliseconds(attempt * PollMilliseconds));
             }
 
+            int progress;
             lock (_gate)
             {
                 if (!ReferenceEquals(_client, client))
                 {
-                    return false;
+                    return (false, TimeSpan.FromMilliseconds(attempt * PollMilliseconds));
                 }
+
+                progress = _holdClientProgress;
             }
 
             if (_clientVideoStarted)
             {
-                return true;
+                return (true, TimeSpan.FromMilliseconds(attempt * PollMilliseconds));
+            }
+
+            if (progress > seenProgress)
+            {
+                seenProgress = progress;
+                deadline = Math.Max(deadline, Math.Min(attempt + polls, limitPolls));
             }
 
             if (Snapshot.State != SessionState.KeepAlive || _stopping || _holdShutdown)
             {
-                return false;
+                return (false, TimeSpan.FromMilliseconds(attempt * PollMilliseconds));
             }
 
-            if (attempt == polls)
+            if (attempt >= deadline)
             {
                 break;
             }
 
-            await _clock.DelayAsync(TimeSpan.FromMilliseconds(250), CancellationToken.None);
+            await _clock.DelayAsync(pollInterval, CancellationToken.None);
         }
 
-        return false;
+        return (false, TimeSpan.FromMilliseconds(attempt * PollMilliseconds));
     }
 
     private async Task<bool> StopClientForHoldReplacementAsync(IClientProcess client)
@@ -3790,7 +4043,7 @@ public sealed partial class SessionController : ISessionController
         // Mark the wait before disconnecting so OnSocketDisconnected treats the
         // disconnect as intentional rather than a fatal socket error.
         var cts = new CancellationTokenSource();
-        if (!TrySetWaitingInLine(s => !_stopping && IsBootEligible(s), () => _capacityCts = cts))
+        if (!TrySetWaitingInLine(s => !_holdShutdown && !_stopping && IsBootEligible(s), () => _capacityCts = cts))
         {
             return;
         }
@@ -4017,6 +4270,14 @@ public sealed partial class SessionController : ISessionController
                             break;
                         }
 
+                        // Lost again before the PC came, and during a wait nobody else
+                        // notices that. The next request follows.
+                        if (!_socket.IsConnected && TrySetWaitingInLine(
+                                s => IsCurrentCapacityWait(cts) && s.State == SessionState.Booting))
+                        {
+                            break;
+                        }
+
                         return;
                     }
 
@@ -4201,25 +4462,36 @@ public sealed partial class SessionController : ISessionController
 
         // Only a deliberate end of session forgets the VM. A vendor fault or a
         // lost socket leaves the record intact so a restart can try to adopt it.
-        if (IsUserInitiatedStop(reason))
-        {
-            _heldSessions.Clear();
-        }
-
+        // The same when the server never heard of the stop: the PC then runs on until
+        // the server misses the stream, so the next start must ask about it.
         if (_client is { HasExited: false })
         {
             await FinishBeforeClientStopAsync();
         }
 
+        var told = !wasActive && Snapshot.State != SessionState.Ready;
         if (_socket.IsConnected)
         {
             try
             {
                 await _socket.EmitAsync("closestream", null, ct).WaitAsync(_options.StopMessageLimit, ct);
+                told = true;
             }
             catch
             {
                 // The socket may already be gone; stopping must still complete.
+            }
+        }
+
+        if (IsUserInitiatedStop(reason))
+        {
+            if (told)
+            {
+                _heldSessions.Clear();
+            }
+            else
+            {
+                Diagnostic?.Invoke(this, "stop did not reach the server; the PC may run on for a short while");
             }
         }
 
@@ -4274,6 +4546,7 @@ public sealed partial class SessionController : ISessionController
 
     private void OnSocketEvent(object? sender, SocketEvent socketEvent)
     {
+        if (_holdShutdown) return;
         Diagnostic?.Invoke(this, Describe(socketEvent));
         if (_leaseWaitInProgress)
         {
@@ -4595,7 +4868,10 @@ public sealed partial class SessionController : ISessionController
             if (TryGetVmIpForReadyEpoch(readyEpoch, out var liveVm) &&
                 liveVm is { Length: > 0 })
             {
-                _heldSessions.Save(new HeldSessionRecord(liveVm, _clock.UtcNow));
+                _heldSessions.Save(new HeldSessionRecord(
+                    liveVm,
+                    _clock.UtcNow,
+                    OnSince: Snapshot.OnSince ?? _clock.UtcNow));
             }
         }
         catch (Exception ex)
@@ -4726,11 +5002,18 @@ public sealed partial class SessionController : ISessionController
                         first = s.State != SessionState.Booting;
                         return IsBootEligible(s);
                     },
-                    s => s with { State = SessionState.Booting, QueuePosition = null, Error = null }) &&
-                first)
+                    s => s with { State = SessionState.Booting, QueuePosition = null, Error = null }))
             {
-                // A VM is on its way now, also when the app is closed before it is ready.
-                _heldSessions.Save(new HeldSessionRecord(string.Empty, _clock.UtcNow, Starting: true));
+                var existing = _heldSessions.Load();
+                if (first || existing is null || existing is { Starting: true })
+                {
+                    // A VM is on its way now, also when the app is closed before it is ready.
+                    _heldSessions.Save(new HeldSessionRecord(
+                        existing?.VmIp ?? string.Empty,
+                        existing?.StartedAt ?? _clock.UtcNow,
+                        Starting: true,
+                        OnSince: Snapshot.OnSince ?? _clock.UtcNow));
+                }
             }
 
             return;
@@ -4813,18 +5096,40 @@ public sealed partial class SessionController : ISessionController
     private void SetSnapshot(Func<SessionSnapshot, SessionSnapshot> mutate)
     {
         SessionSnapshot snapshot;
+        SessionSnapshot previous;
         CancellationTokenSource? holdTimerToCancel;
         lock (_gate)
         {
-            var previous = _snapshot;
-            var next = mutate(_snapshot);
+            previous = _snapshot;
+            var next = StampOnSince(mutate(_snapshot));
             _snapshot = Settle(previous, next) with { UpdatedAt = _clock.UtcNow };
             snapshot = _snapshot;
             holdTimerToCancel = OnSnapshotUpdatedLocked(previous, snapshot);
         }
 
         CancelQuietly(holdTimerToCancel);
+        OnQualitySnapshotChanged(previous, snapshot);
         SnapshotChanged?.Invoke(this, snapshot);
+    }
+
+    /// <summary>Remembers when the PC started, and forgets it once the PC is off.</summary>
+    private SessionSnapshot StampOnSince(SessionSnapshot next)
+    {
+        var live = next.State is SessionState.Booting or SessionState.Ready or SessionState.Connecting or
+            SessionState.Streaming or SessionState.KeepAlive;
+        if (!live)
+        {
+            return next.OnSince is null ? next : next with { OnSince = null };
+        }
+
+        var waiting = next.State == SessionState.Booting && (next.QueuePosition == -1 || next.QueuePosition > 0);
+        var reconnectOnly = next.State == SessionState.Ready && next.ReconnectOffered;
+        if (next.OnSince is null && !waiting && !reconnectOnly)
+        {
+            return next with { OnSince = _clock.UtcNow };
+        }
+
+        return next;
     }
 
     /// <summary>Drops the parts of a snapshot that do not belong to its state.</summary>
@@ -4843,6 +5148,17 @@ public sealed partial class SessionController : ISessionController
         if (next.State != SessionState.KeepAlive || !_holdProfileActive)
         {
             next = next with { HoldIsSmall = false };
+        }
+
+        next = next with
+        {
+            HoldHasNoStream = next.State == SessionState.KeepAlive && !_holdProfileActive &&
+                _client is not { HasExited: false }
+        };
+
+        if (next.State != SessionState.Streaming)
+        {
+            next = next with { MiniStream = false };
         }
 
         // The reason describes the stream that just ended. It stays while the
@@ -4867,6 +5183,7 @@ public sealed partial class SessionController : ISessionController
         Action? onAcceptedBeforePublish = null)
     {
         SessionSnapshot snapshot;
+        SessionSnapshot previous;
         CancellationTokenSource? holdTimerToCancel;
         lock (_gate)
         {
@@ -4876,14 +5193,15 @@ public sealed partial class SessionController : ISessionController
             }
 
             onAcceptedBeforePublish?.Invoke();
-            var previous = _snapshot;
-            var next = mutate(_snapshot);
+            previous = _snapshot;
+            var next = StampOnSince(mutate(_snapshot));
             _snapshot = Settle(previous, next) with { UpdatedAt = _clock.UtcNow };
             snapshot = _snapshot;
             holdTimerToCancel = OnSnapshotUpdatedLocked(previous, snapshot);
         }
 
         CancelQuietly(holdTimerToCancel);
+        OnQualitySnapshotChanged(previous, snapshot);
         SnapshotChanged?.Invoke(this, snapshot);
         return true;
     }

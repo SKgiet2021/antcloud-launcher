@@ -6,26 +6,33 @@ You need
   - your own Antcloud account with a plan (antcloud.co)
 
 Install
-  1. Double-click "Antcloud". Before the game opens, macOS blocks it and says
-     it could not check the app.
-     That is because it comes from a friend and not from the App Store.
-     Press Done, not "Move to Bin".
-  2. Open System Settings > Privacy & Security, scroll down to
-     "Antcloud was blocked", press Open Anyway and confirm.
-     Now the game opens. You only do this once.
-  3. Push the cartridge into the console with the mouse, or press Space. The
-     game on the television is the installation. Then press Start.
+  1. Double-click "Antcloud". macOS says "Antcloud" Not Opened, because
+     Apple has not checked this app. Press Done, not Move to Trash (or Bin).
+  2. Open System Settings > Privacy & Security and scroll down to Security.
+     Next to "Antcloud" was blocked to protect your Mac, press Open Anyway,
+     confirm, and enter your Mac password. Only do this if you trust where
+     you got the app from.
+     No such button? It goes away after about an hour. Double-click
+     "Antcloud" again.
+  3. A game opens. Drag the cartridge into the console, or press the space
+     bar. The game on the television is the installation. When it
+     shows PRESS START, click or press Space.
      Antcloud is now in your Applications folder.
 
 First start
-  1. Sign in with your Antcloud account. If macOS asks about the Keychain,
-     type your Mac password and choose Always Allow. That is where your
-     sign-in is kept.
-  2. Press Start PC. It takes about a minute and a half. When all of
+  1. Sign in with your Antcloud account.
+  2. Press Start PC. It usually takes a minute or two. When all of
      Antcloud's servers are full you wait in line, and the app starts your PC
      by itself when it is your turn.
   3. Press Connect. The stream opens on its own desktop. Swipe left or right
      with three fingers to go between your Mac and the PC.
+
+What macOS may ask, and why
+  - Notifications: to tell you that your PC is ready or your hours run low.
+  - Local network: to reach your cloud PC. Allow it.
+  - Microphone: when you turn it on, or record with it.
+  - Keychain: after you installed a new version. Your sign-in is kept there.
+    Enter your Mac password and choose Always Allow.
 
 Good to know
   - Close Antcloud on your other computers first. Only one at a time can use
@@ -38,9 +45,11 @@ Good to know
   - Shared copied text and the games list are extras. They need a helper on
     the cloud PC and are off until that is set up.
 
+Questions, help, how to remove the app, and its source code:
+https://github.com/SKgiet2021/antcloud-launcher
+
 This is an independent app, not made or supported by the Antcloud company.
 Antcloud's terms, privacy policy and refund policy apply to your account.
 You find them in the app under Help > Terms and Legal.
 
 The stream window is based on Moonlight, free software under the GPL 3.
-Ask the person who gave you this app if you want its source code.

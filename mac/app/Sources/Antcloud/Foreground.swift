@@ -14,6 +14,16 @@ enum Foreground {
         open(Bundle.main.bundleURL)
     }
 
+    /// Shows a question on the desktop the person is looking at. Vega's bar counts as a window of ours over a
+    /// full-screen stream, so macOS does not go to the desktop of the main window, where the question would open unseen.
+    static func bringHere(_ alert: NSAlert) {
+        alert.window.collectionBehavior = [.canJoinAllApplications, .canJoinAllSpaces, .fullScreenAuxiliary]
+        // While Vega's bar has the keyboard over the full-screen stream, macOS keeps an ordinary window of ours out of
+        // that desktop: the question would wait unseen. Only a panel of this kind shows there, as the bar itself does.
+        alert.window.styleMask.insert(.nonactivatingPanel)
+        (alert.window as? NSPanel)?.hidesOnDeactivate = false
+    }
+
     static func open(_ app: URL?) {
         // Started from a plain build folder there is no app to open.
         guard let app, app.pathExtension == "app" else { return }

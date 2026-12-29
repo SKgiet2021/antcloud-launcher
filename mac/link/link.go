@@ -41,9 +41,18 @@ const (
 
 	udpIdle        = 2 * time.Minute
 	udpMaxSessions = 64
+	udpRefusedFor  = 30 * time.Second
+	udpMaxChecks   = 8
 	localUDPBuffer = 4 << 20
 	dialTimeout    = 8 * time.Second
 	checkEvery     = 10 * time.Second
+	whoIsMax       = 8
+	tcpMaxConns    = 64
+
+	// The pairing question waits for a person, so writing its answer may take
+	// minutes; reading a request body of 4 KB should not.
+	httpReadTimeout  = 10 * time.Second
+	httpWriteTimeout = 5 * time.Minute
 )
 
 // The second display (Apollo) and the clipboard agent. Apart from these and the
@@ -65,13 +74,15 @@ const (
 
 // Status is what the tray shows and what status.json holds.
 type Status struct {
-	State  string    `json:"state"`
-	Detail string    `json:"detail,omitempty"`
-	URL    string    `json:"signInUrl,omitempty"`
-	Peer   string    `json:"peer,omitempty"`
-	Direct bool      `json:"direct"`
-	PingMs int       `json:"pingMs,omitempty"`
-	At     time.Time `json:"at"`
+	State  string `json:"state"`
+	Detail string `json:"detail,omitempty"`
+	URL    string `json:"signInUrl,omitempty"`
+	Peer   string `json:"peer,omitempty"`
+	// The account this side is signed in to. Both sides need the same one.
+	Account string    `json:"account,omitempty"`
+	Direct  bool      `json:"direct"`
+	PingMs  int       `json:"pingMs,omitempty"`
+	At      time.Time `json:"at"`
 }
 
 // Link runs one side of the connection.
@@ -81,7 +92,10 @@ type Link struct {
 	LocalAddr  string // host: where the programs listen; client: where ports are opened
 	ControlURL string // empty means Tailscale's own server
 	TCP, UDP   []int
-	Games      *Library // host only: answered from inside the link, on no local port
+	Games      *Library   // host only: answered from inside the link, on no local port
+	Files      *Files     // host only: receives files from the Mac
+	Downloads  *Downloads // host only: says whether Steam or Epic is downloading
+	GamesPort  int        // games list port for tests; 0 means gamesPort
 	Logf       func(string, ...any)
 
 	// Ready, when set, tells whether the main stream is running. Until it is,
@@ -96,6 +110,8 @@ type Link struct {
 
 	mu     sync.Mutex
 	status Status
+	saved  bool                 // status.json holds this status
+	pinned tailcfg.StableNodeID // client: the cloud PC in use
 }
 
 // StartNow skips the wait for the stream until the program closes.
@@ -143,11 +159,11 @@ func (l *Link) Status() Status {
 func (l *Link) setStatus(s Status) {
 	s.At = time.Now()
 	l.mu.Lock()
-	old := l.status
+	old, saved := l.status, l.saved
 	l.status = s
 	l.mu.Unlock()
 	old.At = s.At // the time always changes; compare everything else
-	if old == s {
+	if old == s && saved {
 		return
 	}
 	if old.State != s.State || old.Detail != s.Detail || old.Direct != s.Direct {
@@ -155,9 +171,12 @@ func (l *Link) setStatus(s Status) {
 	}
 	if b, err := json.MarshalIndent(s, "", "  "); err == nil {
 		path := filepath.Join(l.Dir, statusFileName)
-		if os.WriteFile(path+".tmp", b, 0o600) == nil {
-			_ = os.Rename(path+".tmp", path)
-		}
+		// A file that could not be written is tried again with the next status:
+		// an old sign-in link must not stay in it.
+		ok := os.WriteFile(path+".tmp", b, 0o600) == nil && os.Rename(path+".tmp", path) == nil
+		l.mu.Lock()
+		l.saved = ok
+		l.mu.Unlock()
 	}
 }
 
@@ -304,11 +323,14 @@ func (l *Link) watch(ctx context.Context, lc *local.Client) error {
 			default:
 				misses = 0
 				s := l.describe(ctx, lc, st)
+				if st.Self != nil {
+					s.Account = st.User[st.Self.UserID].LoginName
+				}
 				l.setStatus(s)
 				if s.State != stateConnected {
 					next = time.Now().Add(time.Second)
 					if l.Mode == modeClient {
-						if p := hostPeer(st); p == nil || !p.Online || len(p.TailscaleIPs) == 0 {
+						if p := l.host(st); p == nil || !p.Online || len(p.TailscaleIPs) == 0 {
 							// The cloud PC looks off: try every 5 seconds. Only the pace
 							// depends on this, because "online" can also be unknown.
 							next = time.Now().Add(5 * time.Second)
@@ -327,7 +349,7 @@ func (l *Link) watch(ctx context.Context, lc *local.Client) error {
 func (l *Link) describe(ctx context.Context, lc *local.Client, st *ipnstate.Status) Status {
 	waiting := Status{State: stateWaiting, Detail: "the other PC does not answer"}
 	if l.Mode == modeClient {
-		p := hostPeer(st)
+		p := l.host(st)
 		if p == nil || len(p.TailscaleIPs) == 0 {
 			return waiting
 		}
@@ -366,6 +388,23 @@ func hostPeer(st *ipnstate.Status) *ipnstate.PeerStatus {
 	return best
 }
 
+// host is the cloud PC this side talks to. While that one is online it stays
+// the same: a second PC on the account must not get files or keys halfway.
+func (l *Link) host(st *ipnstate.Status) *ipnstate.PeerStatus {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, p := range st.Peer {
+		if l.pinned != "" && p.ID == l.pinned && p.Online && isNode(p, hostNodeName) && p.UserID == st.Self.UserID {
+			return p
+		}
+	}
+	p := hostPeer(st)
+	if p != nil && p.Online {
+		l.pinned = p.ID
+	}
+	return p
+}
+
 // isNode matches the name even when the server added a number ("name-1").
 func isNode(p *ipnstate.PeerStatus, want string) bool {
 	return p.HostName == want || strings.HasPrefix(p.HostName, want+"-")
@@ -385,15 +424,18 @@ func (l *Link) openHost(ctx context.Context, srv *tsnet.Server, lc *local.Client
 			return d.DialContext(ctx, "tcp", target)
 		}, l.Logf)
 	}
-	if l.Games != nil {
-		ln, err := srv.Listen("tcp", ":"+strconv.Itoa(gamesPort))
+	if l.Games != nil || l.Files != nil || l.Downloads != nil {
+		port := l.GamesPort
+		if port == 0 {
+			port = gamesPort
+		}
+		ln, err := srv.Listen("tcp", ":"+strconv.Itoa(port))
 		if err != nil {
 			return fmt.Errorf("games: %w", err)
 		}
-		web := &http.Server{Handler: l.Games.Handler(allow), ReadHeaderTimeout: 5 * time.Second,
-			IdleTimeout: 30 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
+		web := gamesHTTPServer(hostHandler(l, allow, port))
 		keep(web)
-		go web.Serve(ln)
+		go web.Serve(limitListener(ln, tcpMaxConns))
 	}
 	ip4, _ := srv.TailscaleIPs()
 	if !ip4.IsValid() {
@@ -418,10 +460,12 @@ func (l *Link) openHost(ctx context.Context, srv *tsnet.Server, lc *local.Client
 }
 
 func (l *Link) openClient(ctx context.Context, srv *tsnet.Server, lc *local.Client, keep func(io.Closer)) error {
-	anyone := func(net.Addr) bool { return true } // only this PC can reach 127.0.0.1
+	// Local programs and other users on this PC can reach 127.0.0.1; they are
+	// trusted for the clipboard and the game list, as the Mac app always has.
+	anyone := func(net.Addr) bool { return true }
 	dial := func(network string, port int) func(context.Context) (net.Conn, error) {
 		return func(ctx context.Context) (net.Conn, error) {
-			host, err := findHost(ctx, lc)
+			host, err := l.findHost(ctx, lc)
 			if err != nil {
 				return nil, err
 			}
@@ -450,12 +494,12 @@ func (l *Link) openClient(ctx context.Context, srv *tsnet.Server, lc *local.Clie
 }
 
 // findHost returns the cloud PC's private address.
-func findHost(ctx context.Context, lc *local.Client) (netip.Addr, error) {
+func (l *Link) findHost(ctx context.Context, lc *local.Client) (netip.Addr, error) {
 	st, err := lc.Status(ctx)
 	if err != nil {
 		return netip.Addr{}, err
 	}
-	if p := hostPeer(st); p != nil {
+	if p := l.host(st); p != nil {
 		for _, ip := range p.TailscaleIPs {
 			if ip.Is4() {
 				return ip, nil
@@ -467,14 +511,21 @@ func findHost(ctx context.Context, lc *local.Client) (netip.Addr, error) {
 
 // sameUser accepts only devices signed in to the same account as this one.
 func sameUser(ctx context.Context, lc *local.Client) func(net.Addr) bool {
+	checks := make(chan struct{}, whoIsMax)
 	return func(addr net.Addr) bool {
-		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		select {
+		case checks <- struct{}{}:
+		case <-ctx.Done():
+			return false
+		}
+		defer func() { <-checks }()
+		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		who, err := lc.WhoIs(ctx, addr.String())
+		who, err := lc.WhoIs(cctx, addr.String())
 		if err != nil || who.UserProfile == nil || who.Node == nil || len(who.Node.Tags) > 0 {
 			return false
 		}
-		st, err := lc.StatusWithoutPeers(ctx)
+		st, err := lc.StatusWithoutPeers(cctx)
 		return err == nil && st.Self != nil && who.UserProfile.ID == st.Self.UserID
 	}
 }
@@ -482,9 +533,16 @@ func sameUser(ctx context.Context, lc *local.Client) func(net.Addr) bool {
 type dialFunc func(context.Context) (net.Conn, error)
 
 func serveTCP(ctx context.Context, ln net.Listener, allow func(net.Addr) bool, dial dialFunc, logf func(string, ...any)) {
+	slots := make(chan struct{}, tcpMaxConns)
 	for {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
 		c, err := ln.Accept()
 		if err != nil {
+			<-slots
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
@@ -492,16 +550,19 @@ func serveTCP(ctx context.Context, ln net.Listener, allow func(net.Addr) bool, d
 			continue
 		}
 		go func() {
-			defer c.Close()
+			defer func() {
+				c.Close()
+				<-slots
+			}()
 			if !allow(c.RemoteAddr()) {
-				logf("refused tcp from %v", c.RemoteAddr())
+				logf("refused tcp from another account or program")
 				return
 			}
 			dctx, cancel := context.WithTimeout(ctx, dialTimeout)
 			out, err := dial(dctx)
 			cancel()
 			if err != nil {
-				logf("tcp %v: %v", ln.Addr(), err)
+				logf("tcp %s: %s", portOf(ln.Addr()), safeErr(err))
 				return
 			}
 			defer out.Close()
@@ -510,6 +571,37 @@ func serveTCP(ctx context.Context, ln net.Listener, allow func(net.Addr) bool, d
 			pipe(c, out)
 		}()
 	}
+}
+
+type cappedListener struct {
+	net.Listener
+	slots chan struct{}
+}
+
+func limitListener(ln net.Listener, n int) net.Listener {
+	return &cappedListener{Listener: ln, slots: make(chan struct{}, n)}
+}
+
+func (l *cappedListener) Accept() (net.Conn, error) {
+	l.slots <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.slots
+		return nil, err
+	}
+	return &limitConn{Conn: c, slots: l.slots}, nil
+}
+
+type limitConn struct {
+	net.Conn
+	slots chan struct{}
+	once  sync.Once
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { <-c.slots })
+	return err
 }
 
 // pipe copies both ways and passes on a one-sided close.
@@ -536,11 +628,14 @@ type udpSession struct {
 }
 
 // serveUDP gives every sender its own onward connection, so replies find
-// their way back to the right one.
+// their way back to the right one. A new sender is checked in the background:
+// its packets are dropped until the check is done, so the loop never waits.
 func serveUDP(ctx context.Context, pc net.PacketConn, allow func(net.Addr) bool, dial dialFunc, logf func(string, ...any)) {
+	ctx, cancel := context.WithCancel(ctx)
 	var mu sync.Mutex
 	sessions := map[string]*udpSession{}
 	refused := map[string]time.Time{}
+	pending := map[string]bool{}
 	drop := func(key string, s *udpSession) {
 		s.conn.Close()
 		mu.Lock()
@@ -550,62 +645,116 @@ func serveUDP(ctx context.Context, pc net.PacketConn, allow func(net.Addr) bool,
 		mu.Unlock()
 	}
 	defer func() {
+		cancel()
 		mu.Lock()
 		defer mu.Unlock()
 		for _, s := range sessions {
 			s.conn.Close()
 		}
 	}()
+	rememberRefused := func(key string) { // mu held
+		if len(refused) > 1000 {
+			clear(refused)
+		}
+		refused[key] = time.Now()
+	}
 
-	open := func(key string, from net.Addr) *udpSession {
-		if t, ok := refused[key]; ok && time.Since(t) < time.Second {
-			return nil
-		}
+	start := func(key string, from net.Addr) {
 		mu.Lock()
-		full := len(sessions) >= udpMaxSessions
-		mu.Unlock()
-		if full || !allow(from) {
-			if len(refused) > 1000 {
-				clear(refused)
+		if pending[key] {
+			mu.Unlock()
+			return
+		}
+		if t, ok := refused[key]; ok {
+			if time.Since(t) < udpRefusedFor {
+				mu.Unlock()
+				return
 			}
-			refused[key] = time.Now()
-			logf("refused udp from %v", from)
-			return nil
+			delete(refused, key)
 		}
-		dctx, cancel := context.WithTimeout(ctx, dialTimeout)
-		conn, err := dial(dctx)
-		cancel()
-		if err != nil {
-			refused[key] = time.Now()
-			logf("udp %v: %v", pc.LocalAddr(), err)
-			return nil
+		if len(sessions) >= udpMaxSessions {
+			rememberRefused(key)
+			mu.Unlock()
+			logf("refused udp from another account or program")
+			return
 		}
-		s := &udpSession{conn: conn, last: time.Now()}
-		mu.Lock()
-		sessions[key] = s
+		if len(pending) >= udpMaxChecks {
+			mu.Unlock()
+			return
+		}
+		pending[key] = true
 		mu.Unlock()
 		go func() {
-			defer drop(key, s)
-			buf := make([]byte, 65535)
-			for {
-				_ = conn.SetReadDeadline(time.Now().Add(udpIdle))
-				n, err := conn.Read(buf)
-				if err != nil {
-					mu.Lock()
-					idle := time.Since(s.last)
-					mu.Unlock()
-					var ne net.Error
-					if errors.As(err, &ne) && ne.Timeout() && idle < udpIdle {
-						continue // still used in the other direction
-					}
-					return
-				}
-				if _, err := pc.WriteTo(buf[:n], from); errors.Is(err, net.ErrClosed) {
-					return
-				}
+			ok := allow(from)
+			mu.Lock()
+			if !ok {
+				delete(pending, key)
+				rememberRefused(key)
+				mu.Unlock()
+				logf("refused udp from another account or program")
+				return
 			}
+			if len(sessions) >= udpMaxSessions || ctx.Err() != nil {
+				delete(pending, key)
+				if ctx.Err() == nil {
+					rememberRefused(key)
+					mu.Unlock()
+					logf("refused udp from another account or program")
+					return
+				}
+				mu.Unlock()
+				return
+			}
+			mu.Unlock()
+			dctx, dcancel := context.WithTimeout(ctx, dialTimeout)
+			conn, err := dial(dctx)
+			dcancel()
+			if err != nil {
+				mu.Lock()
+				delete(pending, key)
+				rememberRefused(key)
+				mu.Unlock()
+				if ctx.Err() == nil {
+					logf("udp %s: %s", portOf(pc.LocalAddr()), safeErr(err))
+				}
+				return
+			}
+			s := &udpSession{conn: conn, last: time.Now()}
+			mu.Lock()
+			if len(sessions) >= udpMaxSessions || ctx.Err() != nil {
+				delete(pending, key)
+				if ctx.Err() == nil {
+					rememberRefused(key)
+				}
+				mu.Unlock()
+				conn.Close()
+				return
+			}
+			delete(pending, key)
+			sessions[key] = s
+			mu.Unlock()
+			go func() {
+				defer drop(key, s)
+				buf := make([]byte, 65535)
+				for {
+					_ = conn.SetReadDeadline(time.Now().Add(udpIdle))
+					n, err := conn.Read(buf)
+					if err != nil {
+						mu.Lock()
+						idle := time.Since(s.last)
+						mu.Unlock()
+						var ne net.Error
+						if errors.As(err, &ne) && ne.Timeout() && idle < udpIdle {
+							continue // still used in the other direction
+						}
+						return
+					}
+					if _, err := pc.WriteTo(buf[:n], from); errors.Is(err, net.ErrClosed) {
+						return
+					}
+				}
+			}()
 		}()
-		return s
 	}
 
 	buf := make([]byte, 65535)
@@ -625,16 +774,26 @@ func serveUDP(ctx context.Context, pc net.PacketConn, allow func(net.Addr) bool,
 		if s != nil {
 			s.last = time.Now()
 		}
+		waiting := pending[key]
+		refusedAt, wasRefused := refused[key]
 		mu.Unlock()
 		if s == nil {
-			if s = open(key, from); s == nil {
-				continue
+			if waiting || (wasRefused && time.Since(refusedAt) < udpRefusedFor) {
+				continue // dropped until its check is done, or for 30 s
 			}
+			start(key, from)
+			continue
 		}
 		if _, err := s.conn.Write(buf[:n]); errors.Is(err, net.ErrClosed) {
 			drop(key, s)
 		}
 	}
+}
+
+func gamesHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: httpReadTimeout, WriteTimeout: httpWriteTimeout,
+		IdleTimeout: 30 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
 }
 
 func sleep(ctx context.Context, d time.Duration) {

@@ -29,7 +29,7 @@ vi.mock("@/lib/nova/useNova", async (importOriginal) => {
   };
 });
 
-import { friendlyAuthError, LoginScreen } from "@/components/nova/screens/LoginScreen";
+import { friendlyAuthError, LoginScreen, otpWaitSeconds } from "@/components/nova/screens/LoginScreen";
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -107,6 +107,52 @@ describe("sign-in errors and forgot password", () => {
 });
 
 describe("one-time code retries", () => {
+  it("counts the remaining wait from the end time, never below zero", () => {
+    expect(otpWaitSeconds(130_000, 100_000)).toBe(30);
+    expect(otpWaitSeconds(130_000, 129_001)).toBe(1);
+    expect(otpWaitSeconds(130_000, 130_000)).toBe(0);
+    expect(otpWaitSeconds(130_000, 999_000)).toBe(0);
+  });
+
+  it("is over at once when the Mac slept through the wait", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T10:00:00Z"));
+    let hidden = false;
+    const hiddenSpy = vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    try {
+      await renderLogin();
+      await click(buttonByText("Use a one-time code")!);
+      await click(submitButton());
+      expect(mocks.sendOtp).toHaveBeenCalledTimes(1);
+      expect(buttonByText("Send a new code")!.disabled).toBe(true);
+
+      hidden = true;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      // The lid closed right after sending and opens eight hours later; no timer ran meanwhile.
+      vi.setSystemTime(Date.now() + 8 * 60 * 60_000);
+      expect(buttonByText("Send a new code")!.disabled).toBe(true);
+
+      hidden = false;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(buttonByText("Send a new code")!.disabled).toBe(false);
+      await click(buttonByText("Send a new code")!);
+      expect(mocks.sendOtp).toHaveBeenCalledTimes(2);
+    } finally {
+      if (root) {
+        act(() => root?.unmount());
+        root = null;
+      }
+      container?.remove();
+      container = null;
+      hiddenSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("sends a new code after the wait and resets when the phone number changes", async () => {
     vi.useFakeTimers();
     await renderLogin();

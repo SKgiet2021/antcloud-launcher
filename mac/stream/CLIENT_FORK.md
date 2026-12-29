@@ -88,6 +88,25 @@ Recovered from the installed 6.1.0 binary and its QML resources (see
   bundles it at `<app>\client\Antcloud.exe` and prefers it over the vendor
   client; Program Files is only a fallback.
 
+## Vega's line (Mac only)
+
+The Antcloud app lets its helper Vega use the PC through this window, without
+screen or accessibility permission on the Mac. On the same local socket, with
+an `id` in every command and a `vega.reply` with that `id` as the answer:
+`vega.begin`, `vega.look` (a JPEG of the newest picture), `vega.move`,
+`vega.button`, `vega.scroll`, `vega.hscroll` (horizontal scrolling,
+right positive), `vega.turn` (relative moves, integer `dx` and `dy` in
+the short range), `vega.key`, `vega.text`, `vega.end`.
+`vega.button` takes `left`, `right`, `middle`, `back` and `forward`.
+
+- Only the process that started the client and that process's parent may connect.
+- One run at a time. It ends after two quiet minutes, when the socket closes or
+  when the stream ends, and then lets go of every key and button it holds.
+- Pictures keep being decoded during a run, also while the window is hidden.
+- `vega.hand` tells once that the person used the keyboard or mouse in the
+  window. The small window only watches and never sends it.
+- The log has the names of the commands, never typed text.
+
 ## Not yet verified
 
 Night-mode countdowns against a real Night Plan (only `--night-test` is

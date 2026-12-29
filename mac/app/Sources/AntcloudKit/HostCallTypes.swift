@@ -85,4 +85,11 @@ public final class HostCallRouter {
             return HostResponse(id: call.id, result: .null, error: error)
         }
     }
+
+    /// Carries out the call and answers the engine that asked, and only that one:
+    /// an engine started in the meantime counts its calls from 1 again.
+    public func answer(_ call: HostCall, from engine: EngineProcess) async {
+        let response = await respond(to: call)
+        try? engine.send(.hostResponse(response))
+    }
 }

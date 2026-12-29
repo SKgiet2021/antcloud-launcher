@@ -5,10 +5,97 @@
 #include "streaming/streamutils.h"
 #ifdef Q_OS_DARWIN
 #include "backend/macrawmouse.h"
+#include <cmath>
+#endif
+
+#ifdef Q_OS_DARWIN
+bool SdlInputHandler::vegaMove(double x, double y, int streamWidth, int streamHeight)
+{
+    if (!std::isfinite(x) || !std::isfinite(y) || x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 ||
+            streamWidth <= 0 || streamHeight <= 0) {
+        return false;
+    }
+
+    // The position event is relative to the stream's own size, not the window's.
+    const short px = (short)qBound(0, (int)llround(x * streamWidth), streamWidth);
+    const short py = (short)qBound(0, (int)llround(y * streamHeight), streamHeight);
+    LiSendMousePositionEvent(px, py, (short)streamWidth, (short)streamHeight);
+    return true;
+}
+
+bool SdlInputHandler::vegaButton(const QString& name, bool down)
+{
+    int button;
+    if (name == QLatin1String("left")) {
+        button = BUTTON_LEFT;
+    }
+    else if (name == QLatin1String("right")) {
+        button = BUTTON_RIGHT;
+    }
+    else if (name == QLatin1String("middle")) {
+        button = BUTTON_MIDDLE;
+    }
+    else if (name == QLatin1String("back")) {
+        button = BUTTON_X1;
+    }
+    else if (name == QLatin1String("forward")) {
+        button = BUTTON_X2;
+    }
+    else {
+        return false;
+    }
+
+    // No swapped buttons here: Vega names the PC's own button.
+    LiSendMouseButtonEvent(down ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, button);
+    if (down) {
+        if (!m_VegaButtonsDown.contains(button)) {
+            m_VegaButtonsDown.append(button);
+        }
+    }
+    else {
+        m_VegaButtonsDown.removeAll(button);
+    }
+    return true;
+}
+
+bool SdlInputHandler::vegaScroll(int amount)
+{
+    if (amount < -32768 || amount > 32767) {
+        return false;
+    }
+    // Positive is up on the PC, as the protocol says; no reversed wheel here.
+    LiSendHighResScrollEvent((short)amount);
+    return true;
+}
+
+bool SdlInputHandler::vegaHScroll(int amount)
+{
+    if (amount < -32768 || amount > 32767) {
+        return false;
+    }
+    // Positive is right, as the protocol says; no reversed wheel here.
+    LiSendHighResHScrollEvent((short)amount);
+    return true;
+}
+
+bool SdlInputHandler::vegaTurn(int dx, int dy)
+{
+    // Relative mouse moves are 16-bit on the wire.
+    if (dx < -32768 || dx > 32767 || dy < -32768 || dy > 32767 || (dx == 0 && dy == 0)) {
+        return false;
+    }
+    // Like Vega's other input, this never goes through the person's settings.
+    LiSendMouseMoveEvent((short)dx, (short)dy);
+    return true;
+}
 #endif
 
 void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
 {
+    if (m_Watching) {
+        return;
+    }
+
     int button;
 
     if (event->which == SDL_TOUCH_MOUSEID) {
@@ -86,6 +173,10 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
 
 void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
 {
+    if (m_Watching) {
+        return;
+    }
+
     if (!isCaptureActive()) {
         // Not capturing
         return;
@@ -110,6 +201,7 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
             y = event->y;
             xrel += event->xrel;
             yrel += event->yrel;
+            m_BatchedMotion += std::hypot((double)event->xrel, (double)event->yrel);
         }
     }
 
@@ -180,6 +272,10 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
 
 void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
 {
+    if (m_Watching) {
+        return;
+    }
+
     if (!isCaptureActive()) {
         // Not capturing
         return;

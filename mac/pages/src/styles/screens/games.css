@@ -96,6 +96,43 @@
   grid-template-columns: repeat(3, 1fr);
   gap: 12px;
 }
+.shelf-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.game-setup {
+  align-self: center;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink-3);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.game-setup:hover {
+  color: var(--mint);
+}
+/* Home stays still: the space is always kept, only the word comes in. */
+.shelf-item .game-setup {
+  opacity: 0;
+  pointer-events: none;
+}
+.shelf-item:hover .game-setup,
+.shelf-item:focus-within .game-setup {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (hover: none) {
+  .shelf-item .game-setup {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
 .shelf-hint {
   margin-top: 12px;
   overflow: hidden;
@@ -185,11 +222,97 @@
   font-size: 13px;
   color: var(--ink-3);
 }
+.games-item .game-setup {
+  align-self: flex-start;
+  margin: 4px 0 0 -8px;
+}
+
+/* Per-game settings dialog, reached from a tile on Home or in Games. */
+.game-settings-scrim {
+  z-index: 90;
+}
+.game-settings-dialog {
+  width: min(640px, calc(100vw - 40px));
+  max-height: calc(100vh - 72px);
+  overflow: auto;
+  padding: 26px 28px;
+}
+.game-settings-title {
+  margin: 0;
+  font-family: var(--ff-display);
+  font-weight: 500;
+  font-size: 24px;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.game-settings-intro {
+  margin: 8px 0 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+.game-settings-group {
+  margin-top: 14px;
+  border-top: 1px solid var(--rule-faint);
+}
+.game-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: 0;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--rule-faint);
+}
+.game-settings-row:last-child {
+  border-bottom: 0;
+}
+.game-settings-quality {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  width: min(264px, 100%);
+  max-width: 100%;
+}
+.game-settings-quality .set-bitrate {
+  width: 100%;
+}
+.game-settings-hint {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--plate);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+.game-settings-hint p {
+  margin: 0;
+}
+.game-settings-hint p + p {
+  margin-top: 4px;
+}
+.game-settings-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 18px;
+}
 .games-empty {
   max-width: 52ch;
   font-size: 16px;
   line-height: 1.5;
   color: var(--ink-2);
+}
+.games-empty a {
+  color: var(--mint);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--mint-deep);
+}
+.games-empty a:hover {
+  text-decoration-color: currentColor;
 }
 
 @media (max-width: 900px) {
@@ -199,6 +322,19 @@
   }
   .game-tile-name {
     font-size: 14px;
+  }
+}
+@media (max-width: 720px) {
+  .game-settings-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .game-settings-row .set-ctl {
+    justify-content: flex-start;
+    width: 100%;
+  }
+  .game-settings-quality {
+    align-items: flex-start;
   }
 }
 @media (prefers-reduced-motion: reduce) {

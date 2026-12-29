@@ -122,7 +122,7 @@ public sealed class MicService : IDisposable
                     device =>
                     {
                         lastFault = null;
-                        _log?.Invoke("sending from " + device);
+                        _log?.Invoke("sending"); // without the device: its name is often its owner's
                         Report(run, new UiMicStatus(true, "live", Device: device));
                     },
                     block =>

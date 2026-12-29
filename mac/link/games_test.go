@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -149,7 +150,7 @@ func testLibrary(opened *[]string) *Library {
 func TestOnlyTheAppOfTheSameUserGetsAnAnswer(t *testing.T) {
 	var opened []string
 	allowed := true
-	h := testLibrary(&opened).Handler(func(net.Addr) bool { return allowed })
+	h := testLibrary(&opened).Handler(func(net.Addr) bool { return allowed }, gamesPort)
 	ask := func(method, path, host, header string) int {
 		r := httptest.NewRequest(method, "http://"+host+path, nil)
 		if header != "" {
@@ -187,25 +188,86 @@ func TestOnlyTheAppOfTheSameUserGetsAnAnswer(t *testing.T) {
 	}
 }
 
+func TestGameErrorsInTheLogHoldNoPath(t *testing.T) {
+	const secretPath = `C:\Users\alice\AppData\Local\Antcloud\cover.jpg`
+	var logs []string
+	l := &Library{
+		Find: func() []Game {
+			return []Game{{ID: "steam:1", Name: "One", open: secretPath, picture: func() ([]byte, string, error) {
+				return nil, "", &os.PathError{Op: "open", Path: secretPath, Err: os.ErrPermission}
+			}}}
+		},
+		Open: func(string) error {
+			return &os.PathError{Op: "open", Path: secretPath, Err: os.ErrNotExist}
+		},
+		Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+	}
+	h := l.Handler(func(net.Addr) bool { return true })
+	ask := func(method, path string) int {
+		r := httptest.NewRequest(method, "http://127.0.0.1:47812"+path, nil)
+		r.Header.Set(gamesHeader, "1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := ask("GET", "/games/art?id=steam:1"); code != 404 {
+		t.Fatalf("art: %d, want 404", code)
+	}
+	if code := ask("POST", "/games/open?id=steam:1"); code != 500 {
+		t.Fatalf("open: %d, want 500", code)
+	}
+	all := strings.Join(logs, "\n")
+	for _, bad := range []string{"Users", "alice", "AppData", "cover.jpg", `\`} {
+		if strings.Contains(all, bad) {
+			t.Errorf("log holds %q: %q", bad, all)
+		}
+	}
+	if !strings.Contains(all, "picture steam:1: not allowed") || !strings.Contains(all, "open steam:1: not found") {
+		t.Errorf("log does not hold the id and a short reason: %q", all)
+	}
+}
+
+func TestGamesHostMustUseTheConfiguredPort(t *testing.T) {
+	var opened []string
+	port := gamesPort + 1234
+	h := testLibrary(&opened).Handler(func(net.Addr) bool { return true }, port)
+	for _, c := range []struct {
+		host string
+		want int
+	}{
+		{addr(pcAddr, port), 200},
+		{addr(pcAddr, gamesPort), 403},
+	} {
+		r := httptest.NewRequest("GET", "http://"+c.host+"/games", nil)
+		r.Header.Set(gamesHeader, "1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != c.want {
+			t.Errorf("host %s: %d, want %d", c.host, w.Code, c.want)
+		}
+	}
+}
+
 // The whole way: the app's request goes through the link to the cloud PC.
 func TestGamesThroughTheLink(t *testing.T) {
 	url := startServer(t, true)
+	port := testPort(gamesPort)
 	var opened []string
 	run := func(mode string, tcp []int, games *Library) *Link {
 		addr := cloudAddr
 		if mode == modeClient {
 			addr = pcAddr
 		}
-		l := &Link{Mode: mode, Dir: t.TempDir(), LocalAddr: addr, ControlURL: url, TCP: tcp, Games: games, Logf: t.Logf}
+		l := &Link{Mode: mode, Dir: t.TempDir(), LocalAddr: addr, ControlURL: url, TCP: tcp, Games: games, GamesPort: port, Logf: t.Logf}
 		runLink(t, l)
 		return l
 	}
 	run(modeHost, nil, testLibrary(&opened))
-	pc := run(modeClient, []int{gamesPort}, nil)
+	pc := run(modeClient, []int{port}, nil)
 	waitState(t, pc, stateConnected, 30*time.Second)
 
 	ask := func(method, path string) (int, string, error) {
-		r, _ := http.NewRequest(method, "http://127.0.0.1:47812"+path, nil)
+		r, _ := http.NewRequest(method, "http://"+addr(pcAddr, port)+path, nil)
 		r.Header.Set(gamesHeader, "1")
 		c := http.Client{Timeout: 5 * time.Second}
 		res, err := c.Do(r)

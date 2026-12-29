@@ -2,7 +2,11 @@
 #pragma once
 
 #include <atomic>
+#ifdef Q_OS_DARWIN
+#include <functional>
+#endif
 
+#include <QJsonObject>
 #include <QSemaphore>
 #include <QStringList>
 #include <QWindow>
@@ -134,6 +138,9 @@ public:
     // Safe to call from any thread.
     static void postNote(const QString& text);
 
+    // Locks or frees the mouse in the running stream.
+    static void setMouseFree(bool free);
+
 #ifdef Q_OS_DARWIN
     // The launcher's "visible" command hides or shows the stream window
     // without ending the session. The requested state is remembered if the
@@ -152,6 +159,25 @@ public:
 
     // Types text on the PC, as if it came from the keyboard.
     static void postText(const QString& text);
+
+    // Vega's own run through the stream. Decoding keeps going while it runs,
+    // also when the window is hidden.
+    static bool isVegaReady();
+    static bool streamSize(int& width, int& height);
+    static void setVegaDecoding(bool on, bool recheck = true);
+    // Carries out one vega input command on the SDL thread, in order.
+    // done is called on that thread after it was sent.
+    static bool postVegaInput(const QJsonObject& command,
+                              std::function<void(bool, const QString&)> done);
+    // Lets go of every button and key Vega holds, on the SDL thread.
+    static bool postVegaRelease(std::function<void()> done);
+    // Runs work on the stream's event thread (where the input handler lives).
+    static bool runOnStreamThread(std::function<void()> work);
+
+    // The small floating stream window (Mini stream).
+    static bool isMiniStream();
+    static void requestMiniStream(bool on);
+    void miniTransitionComplete(bool done);
 #endif
 
     bool isConnectionWarningDismissed() const
@@ -217,6 +243,10 @@ private:
 #ifdef Q_OS_DARWIN
     void applyStreamVisibility(bool visible);
     void showLaunchWarnings();
+    void toggleMiniStream();
+    void setMiniStream(bool on);
+    void enterMiniStream();
+    void leaveMiniStream();
 #endif
 
     enum class DecoderAvailability {
@@ -322,6 +352,11 @@ private:
     QStringList m_LaunchWarnings;
     bool m_WindowHidden;
     Uint32 m_HiddenFullScreenFlag;
+    bool m_MiniStream;
+    bool m_PreMiniFullScreen;
+    bool m_PreMiniCapture;
+    bool m_MiniBusy;
+    enum MiniNext { MiniNextNone, MiniNextOn, MiniNextOff } m_MiniNext;
 #endif
 
     bool m_AsyncConnectionSuccess;

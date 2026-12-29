@@ -4,6 +4,7 @@
 #include <QString>
 
 #include <cstdint>
+#include <functional>
 
 typedef struct __CVBuffer* CVPixelBufferRef;
 struct AVFrame;
@@ -44,8 +45,21 @@ public:
     static void stop();
     static void screenshot(const QString& id, const QString& path, bool jpeg);
 
+    // Takes the newest picture as a JPEG for Vega, on the recorder's queue.
+    // Waits up to 3 seconds for a picture to arrive. The completion always
+    // runs on a background queue, never on the caller's thread.
+    typedef std::function<void(const QString& jpegBase64, int width, int height,
+                               int64_t ageMs, const QString& error)> LookCallback;
+    static void look(int maxWidth, double quality, LookCallback completion);
+
+    // Drops the newest picture, because it is from before the pictures stopped.
+    static void forgetPicture();
+
     // True from start() until the video has been handed to the file writer.
     static bool isActive();
+
+    // True while a recording is starting, running, paused or still finishing.
+    static bool isBusy();
 
     // Stops a running recording and waits until its file is complete.
     static void finish(int timeoutMs);

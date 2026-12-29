@@ -45,6 +45,7 @@ public class StreamRecordingServiceTests
             "record.pause" => [Paused],
             "record.stop" => [Finalizing, Idle],
             "screenshot" => [Shot(command.GetProperty("id").GetString()!, command.GetProperty("path").GetString()!)],
+            "ping" => ["""{"type":"pong"}"""],
             _ => []
         };
 
@@ -162,6 +163,36 @@ public class StreamRecordingServiceTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.StartAsync(null));
         Assert.False(service.Screenshot().Ok);
         Assert.Equal("Idle", service.Status.State);
+    }
+
+    [Fact]
+    public async Task Replay_configuration_sends_the_setting_and_folder_to_the_stream_window()
+    {
+        using var folder = new Folder();
+        await using var window = new FakeWindow();
+        using var service = Service(window.Name, folder);
+
+        await service.ConfigureReplayAsync(true, 30).WaitAsync(TimeSpan.FromSeconds(5));
+
+        await Until(() => window.Heard.Contains("replay.configure"), "the replay configuration");
+        var command = window.Command("replay.configure");
+        Assert.True(command.GetProperty("enabled").GetBoolean());
+        Assert.Equal(30, command.GetProperty("seconds").GetInt32());
+        Assert.Equal(folder.Path, command.GetProperty("folder").GetString());
+    }
+
+    [Fact]
+    public async Task Replay_configuration_gives_up_when_the_stream_window_is_gone()
+    {
+        using var folder = new Folder();
+        using var service = new StreamRecordingService(() => Environment.ProcessId, folder.Path, _ => "/tmp/ant-missing-" + Guid.NewGuid().ToString("N")[..8] + ".s")
+        {
+            ConnectTimeout = TimeSpan.FromMilliseconds(40),
+            ReplayConfigureBudget = TimeSpan.FromMilliseconds(120),
+            ReplayRetryDelay = TimeSpan.FromMilliseconds(10)
+        };
+
+        await service.ConfigureReplayAsync(false, 60).WaitAsync(TimeSpan.FromSeconds(2));
     }
 
     [Fact]

@@ -281,6 +281,61 @@ public class QtClientLauncherPlatformTests
     }
 
     [Fact]
+    public async Task SetMiniStream_sends_the_mini_command_as_json()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var process = StartSleep();
+        try
+        {
+            var client = new SystemClientProcess(process);
+            using var pipe = new ClientCommandPipe(QtClientHandshake.PipeName(process.Id));
+
+            Assert.True(await client.SetMiniStreamAsync(true));
+
+            var line = Assert.Single(pipe.Snapshot());
+            using var document = JsonDocument.Parse(line);
+            var root = document.RootElement;
+            Assert.Equal("mini", root.GetProperty("cmd").GetString());
+            Assert.True(root.GetProperty("on").GetBoolean());
+        }
+        finally
+        {
+            Stop(process);
+        }
+    }
+
+    [Fact]
+    public async Task SaveReplay_sends_the_replay_save_command_as_json()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var process = StartSleep();
+        try
+        {
+            var client = new SystemClientProcess(process);
+            using var pipe = new ClientCommandPipe(QtClientHandshake.PipeName(process.Id));
+
+            Assert.True(await client.SaveReplayAsync());
+
+            var line = Assert.Single(pipe.Snapshot());
+            using var document = JsonDocument.Parse(line);
+            var root = document.RootElement;
+            Assert.Equal("replay.save", root.GetProperty("cmd").GetString());
+        }
+        finally
+        {
+            Stop(process);
+        }
+    }
+
+    [Fact]
     public async Task Keep_alive_reaches_a_window_that_starts_listening_late_and_the_last_value_wins()
     {
         if (OperatingSystem.IsWindows())

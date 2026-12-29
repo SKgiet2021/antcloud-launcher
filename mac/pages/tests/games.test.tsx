@@ -2,10 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import type { Game, GamesStatus } from "@/bridge/types";
+import type { Game, GameSettings, GamesStatus } from "@/bridge/types";
 import { FakeBridge } from "./fakeBridge";
 
-const mocks = vi.hoisted(() => ({ state: { value: "Idle" as string }, night: { closed: false }, error: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  state: { value: "Idle" as string },
+  night: { closed: false },
+  caps: { known: false, maxFps: 144 },
+  error: vi.fn(),
+}));
 
 vi.mock("@/lib/nova/useNova", async (load) => {
   const real = await load<typeof import("@/lib/nova/useNova")>();
@@ -19,6 +24,8 @@ vi.mock("@/lib/nova/useNova", async (load) => {
         snapshot: { ...n.snapshot, state: mocks.state.value },
         flags: { ...n.flags, nightPlan: mocks.night.closed },
         night: { ...n.night, isOpen: !mocks.night.closed },
+        capsKnown: mocks.caps.known,
+        caps: { ...n.caps, maxFps: mocks.caps.maxFps },
       };
     },
   };
@@ -28,9 +35,11 @@ const { GameShelf, PendingGame } = await import("@/components/nova/GameShelf");
 const { GamesScreen } = await import("@/components/nova/screens/GamesScreen");
 
 const game = (id: number, over: Partial<Game> = {}): Game => ({
-  id: `steam:${id}`, name: `Game ${id}`, source: "steam", art: null, shape: null, lastPlayed: 100 - id, shown: true, ...over,
+  id: `steam:${id}`, name: `Game ${id}`, source: "steam", art: null, shape: null, lastPlayed: 100 - id, shown: true,
+  settings: { resolution: null, fps: null, bitrateKbps: null, mouse: null }, ...over,
 });
-const list = (games: Game[], over: Partial<GamesStatus> = {}): GamesStatus => ({ helper: "ready", games, pending: null, ...over });
+const list = (games: Game[], over: Partial<GamesStatus> = {}): GamesStatus =>
+  ({ helper: "ready", games, pending: null, active: null, ...over });
 
 let root: Root | null = null;
 let container: HTMLDivElement;
@@ -45,6 +54,8 @@ function Path() {
 beforeEach(() => {
   mocks.state.value = "Idle";
   mocks.night.closed = false;
+  mocks.caps.known = false;
+  mocks.caps.maxFps = 144;
   mocks.error.mockClear();
   bridge = new FakeBridge();
   (window as unknown as { nova?: unknown }).nova = bridge;
@@ -154,5 +165,206 @@ describe("all games", () => {
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     await click(toggle);
     expect(bridge.lastPayload("games.show")).toEqual({ id: "steam:2", shown: true });
+  });
+});
+
+const wait = () => act(async () => new Promise((r) => setTimeout(r, 10)));
+const dialog = () => document.body.querySelector<HTMLElement>('[role="dialog"]');
+const radio = (groupName: string, label: string) =>
+  [...document.body.querySelectorAll<HTMLButtonElement>(`[role="radiogroup"][aria-label="${groupName}"] [role="radio"]`)]
+    .find((button) => button.textContent === label);
+const radioLabels = (groupName: string) =>
+  [...document.body.querySelectorAll<HTMLButtonElement>(`[role="radiogroup"][aria-label="${groupName}"] [role="radio"]`)]
+    .map((button) => button.textContent);
+const checked = (groupName: string) =>
+  [...document.body.querySelectorAll<HTMLButtonElement>(`[role="radiogroup"][aria-label="${groupName}"] [role="radio"]`)]
+    .find((button) => button.getAttribute("aria-checked") === "true")?.textContent;
+
+const setupButton = (container: ParentNode, id: number) =>
+  container.querySelector<HTMLButtonElement>(`button.game-setup[data-game-id="steam:${id}"]`)!;
+
+const gameWith = (settings: Partial<GameSettings>, over: Partial<Game> = {}) =>
+  game(1, {
+    settings: { resolution: null, fps: null, bitrateKbps: null, mouse: null, ...settings },
+    ...over,
+  });
+
+async function openSetup(status: GamesStatus, page = <GameShelf />, id = 1) {
+  await open(status, page);
+  const button = setupButton(container, id);
+  button.focus();
+  await click(button);
+  expect(dialog()).not.toBeNull();
+}
+
+describe("per-game settings", () => {
+  it("offers Set up under a Home tile, opens a named dialog and lists every choice", async () => {
+    await openSetup(list([gameWith({}, { name: "Counter-Strike 2" })], { active: null }));
+
+    const button = setupButton(container, 1);
+    expect(button.textContent).toBe("Set up");
+    expect(container.querySelector(".shelf-item .game-setup")).toBe(button);
+    expect(dialog()!.getAttribute("aria-labelledby")).toBe("game-settings-title");
+    expect(document.getElementById("game-settings-title")!.textContent).toBe("Set up Counter-Strike 2");
+    expect(dialog()!.textContent).toContain("These apply when you play this game. Your usual settings stay as they are.");
+    expect(radioLabels("Resolution")).toEqual(["Usual", "360p", "720p", "1080p", "1440p", "4K"]);
+    expect(radioLabels("Frame rate")).toEqual(["Usual", "30", "60", "90", "120", "144", "240"]);
+    expect(radioLabels("Quality")).toEqual(["Usual", "My own"]);
+    expect(radioLabels("Mouse")).toEqual(["Usual", "Locked", "Free"]);
+    expect(checked("Resolution")).toBe("Usual");
+    expect(checked("Frame rate")).toBe("Usual");
+    expect(checked("Quality")).toBe("Usual");
+    expect(checked("Mouse")).toBe("Usual");
+    expect(document.body.querySelector('input[type="range"]')).toBeNull();
+  });
+
+  it("puts Set up on Games for every game, including ones not on Home", async () => {
+    await openSetup(list([game(1), game(2, { name: "Hidden game", shown: false })]), <GamesScreen />, 2);
+    expect(setupButton(container, 2).closest(".games-item")).not.toBeNull();
+    expect(document.getElementById("game-settings-title")!.textContent).toBe("Set up Hidden game");
+  });
+
+  it("saves each choice by helper id with the exact four fields", async () => {
+    await openSetup(list([game(1, { name: "Game 1", shown: true })]));
+    bridge.responses.set("games.setSettings", { games: list([game(1)]), mouseNow: null });
+
+    await click(radio("Resolution", "720p"));
+    await wait();
+    expect(bridge.lastPayload("games.setSettings")).toEqual({
+      id: "steam:1",
+      settings: { resolution: "P720", fps: null, bitrateKbps: null, mouse: null },
+    });
+
+    await click(radio("Frame rate", "90"));
+    await wait();
+    expect(bridge.lastPayload("games.setSettings")).toEqual({
+      id: "steam:1",
+      settings: { resolution: "P720", fps: 90, bitrateKbps: null, mouse: null },
+    });
+
+    await click(radio("Quality", "My own"));
+    await wait();
+    expect(bridge.lastPayload("games.setSettings")).toEqual({
+      id: "steam:1",
+      settings: { resolution: "P720", fps: 90, bitrateKbps: 20000, mouse: null },
+    });
+    const slider = document.body.querySelector<HTMLInputElement>('input[type="range"]')!;
+    expect(slider.value).toBe("20000");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider, "30500");
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(bridge.lastPayload("games.setSettings")).toEqual({
+      id: "steam:1",
+      settings: { resolution: "P720", fps: 90, bitrateKbps: 30500, mouse: null },
+    });
+
+    await click(radio("Mouse", "Locked"));
+    await wait();
+    expect(bridge.lastPayload("games.setSettings")).toEqual({
+      id: "steam:1",
+      settings: { resolution: "P720", fps: 90, bitrateKbps: 30500, mouse: "locked" },
+    });
+    expect(bridge.invoked("settings.set")).toHaveLength(0);
+  });
+
+  it("keeps two games with the same name apart by id", async () => {
+    await open(list([
+      game(1, { name: "Same name", settings: { resolution: "P720", fps: null, bitrateKbps: null, mouse: null } }),
+      game(2, { name: "Same name", settings: { resolution: null, fps: null, bitrateKbps: null, mouse: "free" } }),
+    ]), <GamesScreen />);
+    expect(setupButton(container, 1).getAttribute("aria-label")).toBe("Set up Same name");
+    expect(setupButton(container, 2).getAttribute("aria-label")).toBe("Set up Same name");
+    expect(setupButton(container, 1)).not.toBe(setupButton(container, 2));
+    await click(setupButton(container, 2));
+    expect(checked("Resolution")).toBe("Usual");
+    expect(checked("Mouse")).toBe("Free");
+    bridge.responses.set("games.setSettings", { games: list([game(1), game(2)]), mouseNow: null });
+    await click(radio("Resolution", "4K"));
+    await wait();
+    expect(bridge.lastPayload("games.setSettings")).toEqual({
+      id: "steam:2",
+      settings: { resolution: "P2160", fps: null, bitrateKbps: null, mouse: "free" },
+    });
+  });
+
+  it("on a save failure keeps the old choice and tells the owner why", async () => {
+    await openSetup(list([game(1)]));
+    bridge.failures.set("games.setSettings", new Error(
+      "Your changes could not be saved. Check that your disk has space, then try again.",
+    ));
+
+    await click(radio("Resolution", "720p"));
+    await wait();
+
+    expect(mocks.error).toHaveBeenCalledWith(
+      "Could not save your changes",
+      "Your changes could not be saved. Check that your disk has space, then try again.",
+    );
+    expect(checked("Resolution")).toBe("Usual");
+  });
+
+  it("keeps a saved mouse choice and says when the running stream did not take it now", async () => {
+    mocks.state.value = "Streaming";
+    await openSetup(list([game(1)], { active: { id: "steam:1", name: "Game 1" } }));
+    bridge.responses.set("games.setSettings", {
+      games: list([gameWith({ mouse: "free" })], { active: { id: "steam:1", name: "Game 1" } }),
+      mouseNow: false,
+    });
+
+    await click(radio("Mouse", "Free"));
+    await wait();
+
+    expect(mocks.error).toHaveBeenCalledWith("Saved for next time", "The stream did not take the mouse change now.");
+    expect(checked("Mouse")).toBe("Free");
+  });
+
+  it("says honestly what applies now and what waits for the next connection", async () => {
+    mocks.state.value = "Streaming";
+    await openSetup(list([game(1)], { active: { id: "steam:1", name: "Game 1" } }));
+    expect(dialog()!.textContent).toContain(
+      "Picture changes apply the next time you connect for this game. This stream keeps its picture.",
+    );
+    expect(dialog()!.textContent).toContain("Mouse changes apply now.");
+
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(dialog()).toBeNull();
+    expect(document.activeElement).toBe(setupButton(container, 1));
+
+    mocks.state.value = "Idle";
+    const button = setupButton(container, 1);
+    button.focus();
+    await click(button);
+    expect(dialog()!.textContent).toContain("Changes apply the next time you connect to play this game.");
+    expect(dialog()!.textContent).not.toContain("Mouse changes apply now");
+  });
+
+  it("keeps keyboard focus inside and returns it when Done is pressed", async () => {
+    await openSetup(list([game(1)]));
+    const active = document.activeElement as HTMLElement;
+    expect(dialog()!.contains(active)).toBe(true);
+    const inside = [...dialog()!.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+    )];
+    const done = inside[inside.length - 1];
+    done.focus();
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true })));
+    expect(dialog()!.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(inside[0]);
+    await click([...dialog()!.querySelectorAll("button")].find((b) => b.textContent === "Done"));
+    expect(dialog()).toBeNull();
+    expect(document.activeElement).toBe(setupButton(container, 1));
+  });
+
+  it("offers a frame rate above the cloud PC's limit as a disabled choice", async () => {
+    mocks.caps.known = true;
+    mocks.caps.maxFps = 144;
+    await openSetup(list([game(1)]));
+    const tooHigh = radio("Frame rate", "240")!;
+    expect(tooHigh.getAttribute("aria-disabled")).toBe("true");
+    expect(radio("Frame rate", "144")!.getAttribute("aria-disabled")).toBeNull();
+    await click(tooHigh);
+    expect(bridge.invoked("games.setSettings")).toHaveLength(0);
   });
 });

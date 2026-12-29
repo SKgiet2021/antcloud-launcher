@@ -14,7 +14,8 @@ public static class StreamSettingsChange
         var normalized = current with
         {
             AutoFallback = next.AutoFallback,
-            RecommendProfile = next.RecommendProfile
+            RecommendProfile = next.RecommendProfile,
+            AutoQuality = next.AutoQuality
         };
         return normalized != next;
     }

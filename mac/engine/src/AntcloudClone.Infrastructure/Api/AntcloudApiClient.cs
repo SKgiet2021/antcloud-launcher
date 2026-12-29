@@ -30,8 +30,7 @@ public sealed class AntcloudApiClient : IAntcloudApi
         var body = await response.Content.ReadAsStringAsync(ct);
         EnsureSuccess(response, body, "refresh");
 
-        using var document = JsonDocument.Parse(body);
-        var root = document.RootElement;
+        var root = ParseRoot(body, response, "refresh");
         var access = GetString(root, "accessToken") ?? GetString(root, "token");
         if (string.IsNullOrWhiteSpace(access))
         {
@@ -49,14 +48,13 @@ public sealed class AntcloudApiClient : IAntcloudApi
         var body = await response.Content.ReadAsStringAsync(ct);
         EnsureSuccess(response, body, "myself");
 
-        using var document = JsonDocument.Parse(body);
-        var root = document.RootElement;
+        var root = ParseRoot(body, response, "myself");
         if (root.TryGetProperty("user", out var userElement) && userElement.ValueKind == JsonValueKind.Object)
         {
             return MapUser(userElement);
         }
 
-        if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("currentPlan", out _))
+        if (root.TryGetProperty("currentPlan", out _))
         {
             return MapUser(root);
         }
@@ -74,7 +72,7 @@ public sealed class AntcloudApiClient : IAntcloudApi
         using var response = await _http.SendAsync(request, ct);
         var body = await response.Content.ReadAsStringAsync(ct);
         EnsureSuccess(response, body, "login");
-        return ParseLogin(body, response.StatusCode);
+        return ParseLogin(body, response, "login");
     }
 
     public async Task<OtpSendResult> SendOtpAsync(string phone, CancellationToken ct = default)
@@ -88,10 +86,10 @@ public sealed class AntcloudApiClient : IAntcloudApi
         var body = await response.Content.ReadAsStringAsync(ct);
         if (!response.IsSuccessStatusCode)
         {
-            return new OtpSendResult(false, Redactor.Redact(body));
+            return new OtpSendResult(false, $"(HTTP {(int)response.StatusCode}): {Redactor.Redact(body)}");
         }
 
-        return new OtpSendResult(true, GetString(ParseRoot(body), "message"));
+        return new OtpSendResult(true, GetString(ParseRoot(body, response, "phoneNumber/otp"), "message"));
     }
 
     public async Task ForgotPasswordAsync(string email, CancellationToken ct = default)
@@ -116,7 +114,7 @@ public sealed class AntcloudApiClient : IAntcloudApi
         using var response = await _http.SendAsync(request, ct);
         var body = await response.Content.ReadAsStringAsync(ct);
         EnsureSuccess(response, body, "phone/login");
-        return ParseLogin(body, response.StatusCode);
+        return ParseLogin(body, response, "phone/login");
     }
 
     public async Task<string> GetVmIpAsync(string accessToken, CancellationToken ct = default)
@@ -134,7 +132,7 @@ public sealed class AntcloudApiClient : IAntcloudApi
                 using var response = await _http.SendAsync(request, ct);
                 var body = await response.Content.ReadAsStringAsync(ct);
                 EnsureSuccess(response, body, path);
-                var vmIp = GetString(ParseRoot(body), "vmip");
+                var vmIp = GetString(ParseRoot(body, response, path), "vmip");
                 if (!string.IsNullOrWhiteSpace(vmIp))
                 {
                     return vmIp;
@@ -162,16 +160,11 @@ public sealed class AntcloudApiClient : IAntcloudApi
         JsonElement root;
         try
         {
-            root = ParseRoot(body);
+            root = ParseRoot(body, response, "checkVmConnectionStatus");
         }
-        catch (JsonException)
+        catch (AntcloudApiException) when (response.StatusCode == HttpStatusCode.BadRequest)
         {
-            if (response.StatusCode == HttpStatusCode.BadRequest)
-            {
-                return false;
-            }
-
-            throw new AntcloudApiException("checkVmConnectionStatus returned invalid JSON.", (int)response.StatusCode, body);
+            return false;
         }
 
         if (root.TryGetProperty("connected", out var connected))
@@ -214,7 +207,7 @@ public sealed class AntcloudApiClient : IAntcloudApi
         using var response = await _http.SendAsync(request, ct);
         var body = await response.Content.ReadAsStringAsync(ct);
         EnsureSuccess(response, body, "realtime");
-        var time = GetString(ParseRoot(body), "time");
+        var time = GetString(ParseRoot(body, response, "realtime"), "time");
         if (string.IsNullOrWhiteSpace(time) ||
             !DateTimeOffset.TryParse(time, out var parsed))
         {
@@ -230,7 +223,7 @@ public sealed class AntcloudApiClient : IAntcloudApi
         using var response = await _http.SendAsync(request, ct);
         var body = await response.Content.ReadAsStringAsync(ct);
         EnsureSuccess(response, body, "windows/version");
-        var root = ParseRoot(body);
+        var root = ParseRoot(body, response, "windows/version");
         var version = GetString(root, "version") ?? string.Empty;
         bool? windowsTest = root.TryGetProperty("windowsTest", out var wt)
             ? wt.ValueKind == JsonValueKind.True
@@ -255,7 +248,7 @@ public sealed class AntcloudApiClient : IAntcloudApi
         using var response = await _http.SendAsync(request, ct);
         var body = await response.Content.ReadAsStringAsync(ct);
         EnsureSuccess(response, body, "globals/maintenance");
-        var root = ParseRoot(body);
+        var root = ParseRoot(body, response, "globals/maintenance");
         return new MaintenanceStatus(
             root.TryGetProperty("active", out var active) && active.ValueKind == JsonValueKind.True,
             root.TryGetProperty("partialActive", out var partial) && partial.ValueKind == JsonValueKind.True,
@@ -264,18 +257,18 @@ public sealed class AntcloudApiClient : IAntcloudApi
             root.TryGetProperty("showOnApp", out var show) && show.ValueKind == JsonValueKind.True);
     }
 
-    private LoginResult ParseLogin(string body, HttpStatusCode statusCode)
+    private static LoginResult ParseLogin(string body, HttpResponseMessage response, string operation)
     {
-        var root = ParseRoot(body);
+        var root = ParseRoot(body, response, operation);
         if (!root.TryGetProperty("user", out var userElement) || userElement.ValueKind != JsonValueKind.Object)
         {
-            throw new AntcloudApiException("Login returned no user.", (int)statusCode, body);
+            throw new AntcloudApiException("Login returned no user.", (int)response.StatusCode, body);
         }
 
         var access = GetString(root, "token") ?? GetString(root, "accessToken");
         if (string.IsNullOrWhiteSpace(access))
         {
-            throw new AntcloudApiException("Login returned no access token.", (int)statusCode, body);
+            throw new AntcloudApiException("Login returned no access token.", (int)response.StatusCode, body);
         }
 
         // 0.016 returns the refresh token on the user object, not the root.
@@ -325,10 +318,29 @@ public sealed class AntcloudApiClient : IAntcloudApi
         }
     }
 
-    private static JsonElement ParseRoot(string body)
+    /// <summary>
+    /// The service answers with a JSON object. A web page or nothing at all comes from
+    /// something in front of it. That is trouble at the server, whatever status it has:
+    /// it says nothing about the password, the saved sign-in or the PC.
+    /// </summary>
+    private static JsonElement ParseRoot(string body, HttpResponseMessage response, string operation)
     {
-        using var document = JsonDocument.Parse(body);
-        return document.RootElement.Clone();
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            if (document.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                return document.RootElement.Clone();
+            }
+        }
+        catch (JsonException)
+        {
+            // Not JSON at all.
+        }
+
+        throw new AntcloudApiException(
+            $"{operation}: status {(int)response.StatusCode}, but not an answer of the service.",
+            (int)HttpStatusCode.BadGateway);
     }
 
     private static string? GetString(JsonElement element, string name)

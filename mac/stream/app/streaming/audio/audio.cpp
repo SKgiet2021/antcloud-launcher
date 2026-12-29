@@ -2,6 +2,7 @@
 #include "renderers/renderer.h"
 #ifdef Q_OS_DARWIN
 #include "streaming/macrecorder.h"
+#include "streaming/macreplay.h"
 #endif
 
 #ifdef HAVE_SOUNDIO
@@ -202,11 +203,11 @@ void Session::arDecodeAndPlaySample(char* sampleData, int sampleLength)
 
     s_ActiveSession->m_AudioSampleCount++;
 
-    // If audio is muted, don't decode or play the audio. A recording still
-    // gets the sound: muting is about what comes out of the speakers.
+    // If audio is muted, don't decode or play the audio. A recording or
+    // instant replay still gets the sound: muting is about the speakers.
     const bool muted = s_ActiveSession->m_AudioMuted;
 #ifdef Q_OS_DARWIN
-    if (muted && !MacRecorder::isActive()) {
+    if (muted && !MacRecorder::isActive() && !MacReplay::needsAudio()) {
 #else
     if (muted) {
 #endif
@@ -246,6 +247,8 @@ void Session::arDecodeAndPlaySample(char* sampleData, int sampleLength)
 #ifdef Q_OS_DARWIN
             MacRecorder::submitAudio(buffer, samplesDecoded, s_ActiveSession->m_ActiveAudioConfig.channelCount,
                                      s_ActiveSession->m_AudioRenderer->getAudioBufferFormat() == IAudioRenderer::AudioFormat::Float32NE);
+            MacReplay::submitAudio(buffer, samplesDecoded, s_ActiveSession->m_ActiveAudioConfig.channelCount,
+                                   s_ActiveSession->m_AudioRenderer->getAudioBufferFormat() == IAudioRenderer::AudioFormat::Float32NE);
 #endif
         }
         else {

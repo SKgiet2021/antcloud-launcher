@@ -2,7 +2,7 @@
 
 The stream window is a fork of Moonlight-qt 6.1.0 and is licensed under
 GPL-3.0. The full license is inside the app, in Contents/Resources/Licenses.
-The person who gave you this app can give you the source code.
+The source code is at https://github.com/SKgiet2021/antcloud-launcher.
 
 The stream window contains:
 
@@ -23,6 +23,13 @@ The app's engine uses .NET 10 (MIT) and SocketIOClient (MIT).
 
 The private link to the cloud PC, `antcloud-link`, is built with Tailscale's
 tsnet (BSD-3-Clause) and other permissively licensed Go modules.
+
+The list of known AI models that Vega carries, with what each model can take
+and give (text, pictures, sound, video and PDF files), is written from the
+open list at https://models.dev (https://github.com/sst/models.dev). Models.dev
+is under the MIT licence, Copyright (c) 2025 models.dev. The built copy is
+`ModelCatalogue.swift` in `app/Sources/VegaKit`, made by
+`mac/app/scripts/model-catalogue.py`.
 
 This build is not affiliated with or endorsed by the vendor. Antcloud and
 Moonlight names and marks belong to their respective owners.

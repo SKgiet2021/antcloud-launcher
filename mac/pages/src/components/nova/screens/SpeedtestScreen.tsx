@@ -5,6 +5,7 @@ import "../../../styles/screens/pages.css";
 import "../../../styles/screens/speedtest.css";
 import { useNova, nova } from "@/lib/nova/useNova";
 import { fmtFull } from "@/lib/nova/format";
+import { whileShown } from "@/lib/nova/onScreen";
 import { ScreenShell, Btn } from "../ui";
 import type {
   SpeedTestProgress,
@@ -367,10 +368,9 @@ export function SpeedtestScreen() {
 
   useEffect(() => {
     if (!running) return;
-    const id = setInterval(() => {
+    return whileShown(() => {
       if (startedAt.current) setElapsed((Date.now() - startedAt.current) / 1000);
     }, 250);
-    return () => clearInterval(id);
   }, [running]);
 
   const run = useCallback(async () => {

@@ -13,6 +13,9 @@ void macFixFullScreenExit(void* nsWindow);
 // it while this app is the active one. Call from the main thread.
 void macYieldToLauncher();
 
+// Ctrl+Option+Space reached the stream instead of the launcher.
+void macPassVegaShortcut();
+
 // True if macOS wants this app to quit for a logout, a restart or a shutdown.
 // Call only while the request to quit is being handled.
 bool macAcceptSystemQuit();

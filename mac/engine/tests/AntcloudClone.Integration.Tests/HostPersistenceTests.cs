@@ -36,6 +36,35 @@ public sealed class SettingsStoreRegressionTests : IDisposable
 
     private string PathFor(string name = "settings.json") => Path.Combine(_directory, name);
 
+    [Fact]
+    public void Review_damaged_numbers_do_not_prevent_launch_or_lose_other_settings()
+    {
+        File.WriteAllText(PathFor(), """
+            {"resolution":"Custom","customWidth":0,"customHeight":-1,"minimumLatencyMs":100,
+             "fps":0,"bitrateKbps":-1,"hdr":true,"recordMic":false}
+            """);
+        var store = new HostSettingsStore(PathFor());
+        var core = store.ToCore();
+        Assert.True(core.Hdr);
+        Assert.False(store.Current.RecordMic);
+        Assert.NotEmpty(LaunchArgumentBuilder.Build("192.0.2.1", "Desktop", core, 1234));
+    }
+
+    [Fact]
+    public void Review_a_saved_PC_address_is_private_even_after_an_upgrade()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var path = PathFor("held.json");
+        var store = new HeldSessionFileStore(path);
+        var record = new HeldSessionRecord("192.0.2.1", DateTimeOffset.UtcNow);
+        store.Save(record);
+        var ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        Assert.Equal(ownerOnly, File.GetUnixFileMode(path));
+        File.SetUnixFileMode(path, ownerOnly | UnixFileMode.OtherRead);
+        Assert.Equal(record, store.Load());
+        Assert.Equal(ownerOnly, File.GetUnixFileMode(path));
+    }
+
     private static JsonElement Json(string json)
     {
         using var document = JsonDocument.Parse(json);

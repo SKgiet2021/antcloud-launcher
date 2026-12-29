@@ -48,6 +48,8 @@ export interface SessionSnapshot {
   /** Last probe result, e.g. "all hosts busy". */
   queueLastResult?: string | null;
   timeLeftMinutes: number | null;
+  /** When the PC began booting, ISO string, or null while off. Newer engines only. */
+  onSince?: string | null;
   error: string | null;
   keepAliveEnabled: boolean;
   /** Host reports an existing VM session that may be resumed. */
@@ -60,8 +62,14 @@ export interface SessionSnapshot {
   startWaits?: boolean;
   /** The hidden stream that holds the PC is a tiny one, so it uses hardly any data. */
   holdIsSmall?: boolean;
+  /** No stream is open at all, not even a hidden one: only the app keeps the PC on. */
+  holdHasNoStream?: boolean;
+  /** The stream window is the small floating watching window. */
+  miniStream?: boolean;
   /** The problem came while the PC was on, and nothing says that it went off. */
   mayStillBeOn?: boolean;
+  /** Idle after a shutdown that was waited for, so the PC is certainly off. */
+  shutDown?: boolean;
   /** Why the last stream ended or never opened, in one word from the stream window. */
   streamFailure?: string | null;
   updatedAt: string;
@@ -84,6 +92,20 @@ export interface StreamStatus {
   networkDropPercent?: number | null;
   jitterDropPercent?: number | null;
   decodeTimeMs?: number | null;
+}
+
+/** Auto quality as the host reports it during a stream. */
+export interface StreamQualityState {
+  /** The connection stayed weak for 20 seconds; the user has not answered. */
+  offer: boolean;
+  /** This stream runs at a lowered bitrate until the next connect. */
+  lowered: boolean;
+  /** The lowered bitrate, or null when not lowered. */
+  bitrateKbps: number | null;
+  /** The bitrate from the user's settings, used from the next connect on. */
+  ceilingKbps: number;
+  /** Recording is on, so the offer has no lowering button. */
+  recording: boolean;
 }
 
 export type StreamPreset =
@@ -139,6 +161,8 @@ export interface StreamSettings {
   autoPair: boolean;
   autoFallback: boolean;
   recommendProfile: boolean;
+  /** Lower the picture by itself for a while when the connection stays weak. Off: only asks. */
+  autoQuality: boolean;
   openAtLogin: boolean;
   preflight: boolean;
   resumePreset: boolean;
@@ -150,6 +174,9 @@ export interface StreamSettings {
   recordSystemAudio: boolean;
   recordMic: boolean;
   screenshotFormat: "PNG" | "JPEG";
+  /** Save the last 30, 60 or 120 seconds from memory with a shortcut in the stream. */
+  instantReplay: boolean;
+  instantReplaySeconds: number;
   /** What Ctrl+F9 does to the VM. */
   leaveAction: "Ask" | "Keep" | "Stop";
   /** Two-way text clipboard sync with the VM. */
@@ -193,6 +220,31 @@ export interface RecordingRequest {
   screenshotFormat?: "PNG" | "JPEG";
 }
 
+export type ScheduleMode = "once" | "weekly";
+
+/** What the owner picks in Settings > Ready at a time. */
+export interface ScheduleConfig {
+  enabled: boolean;
+  mode: ScheduleMode;
+  /** Local wall-clock time, HH:mm. */
+  time: string;
+  /** Local date YYYY-MM-DD when mode is "once". */
+  date: string | null;
+  /** 0 = Sunday through 6 = Saturday when mode is "weekly". */
+  days: number[];
+  leadMinutes: number;
+  unusedMinutes: number;
+}
+
+/** The saved schedule plus the next start the engine worked out. */
+export interface ScheduleState extends ScheduleConfig {
+  /** ISO-8601 with local offset, null when off, ended or no day is picked. */
+  nextStartAt: string | null;
+  nextReadyAt: string | null;
+  /** The PC that is on now was started by the timer and nobody has used it yet. */
+  startedByTimer: boolean;
+}
+
 export interface SessionController {
   snapshot: SessionSnapshot;
   plan: PlanSnapshot | null;
@@ -209,6 +261,10 @@ export interface SessionController {
   setKeepAlive(enabled: boolean): void;
   /** Ctrl+F9: hide the stream while keeping the PC on. False outside Streaming. */
   hideStream(): Promise<boolean>;
+  /** Make the stream window small to watch, or bring it back. */
+  setMiniStream(on: boolean): Promise<void>;
+  /** Save an instant replay from the stream window. */
+  saveReplay(): Promise<void>;
   /** Re-read the host diagnostics; they are only pushed on request. */
   refreshDiagnostics?(): Promise<void>;
   /** Answer the host's leave prompt: keep the PC on or stop it. */
@@ -223,6 +279,8 @@ export interface SessionController {
   createClipboardPasteCommand(text?: string): ClipboardCommand;
   /** True only after the host confirmed the save; false after a rollback. */
   setSettings(patch: Partial<StreamSettings>): Promise<boolean>;
+  setSchedule(config: ScheduleConfig): Promise<ScheduleState>;
+  skipNextStart(readyAt: string, undo?: boolean): Promise<ScheduleState>;
 }
 
 /* ————————————————————————————————— Antcloud runtime ————————————————————————————— */
@@ -361,19 +419,23 @@ export const READY_WINDOW_S = 38;
 export const CLIPBOARD_HOTKEY = "Ctrl+F6";
 export const MIC_HOTKEY = "Ctrl+F2";
 export const MOUSE_MODE_HOTKEY = "Ctrl+Alt+Shift+L";
+export const LOWER_QUALITY_HOTKEY = "Ctrl+Alt+Shift+T";
 
 /** Shortcuts of the stream window, plus the launcher's own that matter while one is open. */
-export const HOTKEYS: readonly { keys: string; label: string; macLabel?: string; windowsOnly?: true }[] = [
+export const HOTKEYS: readonly { keys: string; label: string; macLabel?: string; windowsOnly?: true; macOnly?: true }[] = [
   { keys: "Ctrl+F9", label: "Leave the stream" },
   { keys: CLIPBOARD_HOTKEY, label: "Paste what you copied on this PC" },
   { keys: MIC_HOTKEY, label: "Microphone on or off" },
   { keys: "Ctrl+F5", label: "Show or hide the numbers" },
   { keys: MOUSE_MODE_HOTKEY, label: "Lock the mouse for a game, or free it" },
+  { keys: LOWER_QUALITY_HOTKEY, label: "Lower the picture quality when the connection is weak" },
   { keys: "Ctrl+F8", label: "Release or capture the mouse" },
   { keys: "Ctrl+F3", label: "Choose which PC gets keys like Alt+Tab", macLabel: "Choose where keys like ⌘Tab go" },
   { keys: "Ctrl+F10", label: "Full screen on or off" },
+  { keys: "Ctrl+Alt+Shift+P", label: "Small stream on or off", macOnly: true },
   { keys: "Ctrl+F7", label: "Minimize the stream" },
   { keys: "Ctrl+F4", label: "Close the connection warning" },
+  { keys: "Ctrl+Alt+Shift+R", label: "Save an instant replay" },
   { keys: "Ctrl+Alt+N", label: "Bring this window in front of the stream" },
   { keys: "Ctrl+Shift+X", label: "Stop your PC. Press it twice, in this window only", macLabel: "Stop your PC, in this window only. It asks first" },
   { keys: "Ctrl+Alt+Shift+Q", label: "Close the stream window", windowsOnly: true },

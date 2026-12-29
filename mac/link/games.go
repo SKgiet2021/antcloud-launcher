@@ -49,6 +49,7 @@ type Library struct {
 	Find func() []Game
 	Open func(string) error
 	Logf func(string, ...any)
+	PC   *PC // optional PC actions on the same port
 
 	mu    sync.Mutex
 	games map[string]Game
@@ -90,8 +91,16 @@ func (l *Library) byID(id string) (Game, bool) {
 
 // Handler serves the list. A web page open on the user's PC can also reach that
 // PC's 127.0.0.1, so a header no page can send and the exact address are required.
-func (l *Library) Handler(allow func(net.Addr) bool) http.Handler {
+// An optional port overrides the fixed one, for tests.
+func (l *Library) Handler(allow func(net.Addr) bool, ports ...int) http.Handler {
+	port := gamesPort
+	if len(ports) > 0 {
+		port = ports[0]
+	}
 	mux := http.NewServeMux()
+	if l.PC != nil {
+		l.PC.routes(mux)
+	}
 	mux.HandleFunc("GET /games", func(w http.ResponseWriter, r *http.Request) {
 		games := l.scan()
 		if games == nil {
@@ -108,7 +117,7 @@ func (l *Library) Handler(allow func(net.Addr) bool) http.Handler {
 		}
 		data, kind, err := g.picture()
 		if err != nil {
-			l.Logf("picture %s: %v", g.ID, err)
+			l.Logf("picture %s: %s", g.ID, gameReason(err))
 			http.NotFound(w, r)
 			return
 		}
@@ -122,7 +131,7 @@ func (l *Library) Handler(allow func(net.Addr) bool) http.Handler {
 			return
 		}
 		if err := l.Open(g.open); err != nil {
-			l.Logf("open %s: %v", g.ID, err)
+			l.Logf("open %s: %s", g.ID, gameReason(err))
 			http.Error(w, "Windows could not open it", http.StatusInternalServerError)
 			return
 		}
@@ -130,7 +139,7 @@ func (l *Library) Handler(allow func(net.Addr) bool) http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(gamesHeader) != "1" || r.Host != "127.0.0.1:"+strconv.Itoa(gamesPort) ||
+		if r.Header.Get(gamesHeader) != "1" || r.Host != "127.0.0.1:"+strconv.Itoa(port) ||
 			!allow(textAddr(r.RemoteAddr)) {
 			http.Error(w, "not allowed", http.StatusForbidden)
 			return
@@ -143,6 +152,19 @@ type textAddr string
 
 func (textAddr) Network() string  { return "tcp" }
 func (a textAddr) String() string { return string(a) }
+
+// gameReason is a short cause for the log, never an error that carries a path.
+func gameReason(err error) string {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "not found"
+	case errors.Is(err, os.ErrPermission):
+		return "not allowed"
+	case errors.Is(err, image.ErrFormat):
+		return "not a picture"
+	}
+	return "failed"
+}
 
 // steamGames reads the lists Steam keeps in plain files.
 func steamGames(steam string) []Game {

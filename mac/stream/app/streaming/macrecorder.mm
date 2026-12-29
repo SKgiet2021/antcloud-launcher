@@ -9,6 +9,7 @@ extern "C" {
 #undef AVMediaType
 
 #include "macrecorder.h"
+#include "macwriteerror.h"
 
 #import <AudioToolbox/AudioToolbox.h>
 #import <AVFoundation/AVFoundation.h>
@@ -45,25 +46,13 @@ const int64_t kMaxWaitingBytes = 512LL * 1024 * 1024;
 
 std::atomic<MacRecorder::Reporter> s_Reporter{nullptr};
 std::atomic<bool> s_Active{false};
+std::atomic<bool> s_Busy{false};
 std::atomic<int64_t> s_WaitingBytes{0};
 std::atomic<int> s_Refused{0};
 
 double nowSeconds()
 {
     return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
-}
-
-NSString* plainError(NSError* error)
-{
-    for (NSError* e = error; e != nil; e = e.userInfo[NSUnderlyingErrorKey]) {
-        if ([e.domain isEqualToString:AVFoundationErrorDomain] && e.code == AVErrorDiskFull) {
-            return @"This Mac has run out of disk space.";
-        }
-        if ([e.domain isEqualToString:NSPOSIXErrorDomain] && e.code == ENOSPC) {
-            return @"This Mac has run out of disk space.";
-        }
-    }
-    return error.localizedDescription ?: @"The video could not be written.";
 }
 
 // The encoder and the screenshot read their colours from the picture itself.
@@ -183,6 +172,8 @@ struct AudioTrackCursor
     // The newest picture is one of these two.
     CVPixelBufferRef _latest;
     AVFrame* _latestFrame;
+    // When the newest picture arrived, on the host clock's timebase in seconds.
+    double _latestAt;
     MacRecorder::ColorSpace _latestColorSpace;
     bool _latestHdr;
     bool _latestFullRange;
@@ -314,14 +305,23 @@ struct AudioTrackCursor
 // The caller releases it. Null if no picture has arrived yet.
 - (CVPixelBufferRef)copyLatestPicture
 {
+    return [self copyLatestPictureAt:nullptr];
+}
+
+- (CVPixelBufferRef)copyLatestPictureAt:(double*)arrival
+{
     os_unfair_lock_lock(&_latestLock);
     CVPixelBufferRef picture = _latest != nullptr ? CVPixelBufferRetain(_latest) : nullptr;
     AVFrame* frame = _latestFrame != nullptr ? av_frame_clone(_latestFrame) : nullptr;
+    const double latestAt = _latestAt;
     const MacRecorder::ColorSpace colorSpace = _latestColorSpace;
     const bool hdr = _latestHdr;
     const bool fullRange = _latestFullRange;
     os_unfair_lock_unlock(&_latestLock);
 
+    if (arrival != nullptr) {
+        *arrival = latestAt;
+    }
     if (frame != nullptr) {
         picture = copySoftwarePicture(frame, fullRange);
         av_frame_free(&frame);
@@ -386,6 +386,7 @@ struct AudioTrackCursor
 
     dispatch_group_enter(_done);
     s_Active.store(true, std::memory_order_release);
+    s_Busy.store(true, std::memory_order_release);
 
     // Without this macOS may slow the process down while its window is hidden.
     _activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
@@ -917,6 +918,7 @@ static void micBufferReady(void* context, AudioQueueRef queue, AudioQueueBufferR
     const bool wasOpen = _writer != nil && _activity != nil;
 
     s_Active.store(false, std::memory_order_release);
+    s_Busy.store(false, std::memory_order_release);
     [self stopMic];
     if (_timer != nil) {
         dispatch_source_cancel(_timer);
@@ -1008,6 +1010,112 @@ static void micBufferReady(void* context, AudioQueueRef queue, AudioQueueBufferR
     }
 }
 
+#pragma mark Vega look
+
+// Renders a picture to JPEG the same way screenshots do, so HDR streams come
+// out with their real colours in SDR.
++ (NSData*)jpegDataForPicture:(CVPixelBufferRef)picture
+                     maxWidth:(int)maxWidth
+                      quality:(double)quality
+                        width:(int*)outWidth
+                       height:(int*)outHeight
+                        error:(QString*)outError
+{
+    @autoreleasepool {
+        CIImage* image = [CIImage imageWithCVPixelBuffer:picture
+                                                 options:@{ kCIImageToneMapHDRtoSDR: @YES }];
+        if (image == nil) {
+            *outError = QStringLiteral("The picture could not be read.");
+            return nil;
+        }
+        // Shrink before rendering: a 4K frame at 1920 wide needs little memory.
+        if (maxWidth > 0 && image.extent.size.width > maxWidth) {
+            const CGFloat scale = (CGFloat)maxWidth / image.extent.size.width;
+            image = [image imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+        }
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CIContext* context = [CIContext context];
+        CGImageRef rendered = [context createCGImage:image fromRect:image.extent format:kCIFormatRGBA8 colorSpace:srgb];
+        CGColorSpaceRelease(srgb);
+        if (rendered == nullptr) {
+            *outError = QStringLiteral("The picture could not be read.");
+            return nil;
+        }
+
+        NSMutableData* data = [NSMutableData data];
+        CGImageDestinationRef destination = CGImageDestinationCreateWithData(
+            (__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, nullptr);
+        if (destination == nullptr) {
+            CGImageRelease(rendered);
+            *outError = QStringLiteral("The picture could not be encoded.");
+            return nil;
+        }
+        CGImageDestinationAddImage(destination, rendered, (__bridge CFDictionaryRef)@{
+            (__bridge NSString*)kCGImageDestinationLossyCompressionQuality: @(std::clamp(quality, 0.0, 1.0)),
+        });
+        const bool saved = CGImageDestinationFinalize(destination);
+        CFRelease(destination);
+        if (outWidth != nullptr) {
+            *outWidth = (int)CGImageGetWidth(rendered);
+        }
+        if (outHeight != nullptr) {
+            *outHeight = (int)CGImageGetHeight(rendered);
+        }
+        CGImageRelease(rendered);
+        if (!saved) {
+            *outError = QStringLiteral("The picture could not be encoded.");
+            return nil;
+        }
+        return data;
+    }
+}
+
+- (void)attemptLookWithMaxWidth:(int)maxWidth
+                        quality:(double)quality
+                       deadline:(double)deadline
+                     completion:(MacRecorder::LookCallback)completion
+{
+    double arrivedAt = 0;
+    CVPixelBufferRef picture = [self copyLatestPictureAt:&arrivedAt];
+    if (picture != nullptr) {
+        QString base64;
+        int width = 0, height = 0;
+        QString error;
+        NSData* jpeg = [AntcloudRecorder jpegDataForPicture:picture
+                                                   maxWidth:maxWidth
+                                                    quality:quality
+                                                      width:&width
+                                                     height:&height
+                                                      error:&error];
+        CVPixelBufferRelease(picture);
+        int64_t ageMs = 0;
+        if (jpeg != nil) {
+            const QByteArray bytes((const char*)jpeg.bytes, (int)jpeg.length);
+            base64 = QString::fromLatin1(bytes.toBase64());
+            ageMs = (int64_t)llround(std::max(0.0, nowSeconds() - arrivedAt) * 1000.0);
+        }
+        completion(base64, width, height, ageMs, error);
+        return;
+    }
+
+    const double now = nowSeconds();
+    if (now >= deadline) {
+        completion(QString(), 0, 0, 0, QStringLiteral("No picture has arrived from your PC yet."));
+        return;
+    }
+    // Poll on the queue instead of sleeping on it, so recording keeps going.
+    const double wait = std::min(0.05, deadline - now);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), _queue, ^{
+        [self attemptLookWithMaxWidth:maxWidth quality:quality deadline:deadline completion:completion];
+    });
+}
+
+- (void)lookWithMaxWidth:(int)maxWidth quality:(double)quality completion:(MacRecorder::LookCallback)completion
+{
+    const double deadline = nowSeconds() + 3.0;
+    [self attemptLookWithMaxWidth:maxWidth quality:quality deadline:deadline completion:completion];
+}
+
 @end
 
 #pragma mark Public functions
@@ -1049,9 +1157,24 @@ void MacRecorder::screenshot(const QString& id, const QString& path, bool jpeg)
     [[AntcloudRecorder shared] screenshotWithId:id.toNSString() path:path.toNSString() jpeg:jpeg];
 }
 
+void MacRecorder::look(int maxWidth, double quality, LookCallback completion)
+{
+    AntcloudRecorder* recorder = [AntcloudRecorder shared];
+    const int width = maxWidth > 0 ? std::clamp(maxWidth, 16, 8192) : 1920;
+    const double q = std::isfinite(quality) ? std::clamp(quality, 0.0, 1.0) : 0.9;
+    dispatch_async(recorder->_queue, ^{
+        [recorder lookWithMaxWidth:width quality:q completion:completion];
+    });
+}
+
 bool MacRecorder::isActive()
 {
     return s_Active.load(std::memory_order_acquire);
+}
+
+bool MacRecorder::isBusy()
+{
+    return s_Busy.load(std::memory_order_acquire);
 }
 
 void MacRecorder::finish(int timeoutMs)
@@ -1074,11 +1197,13 @@ void MacRecorder::submitVideo(CVPixelBufferRef picture, int64_t hostTimeMs, Colo
     tagColors(picture, colorSpace, hdr);
 
     CVPixelBufferRetain(picture);
+    const double receivedAt = nowSeconds();
     os_unfair_lock_lock(&recorder->_latestLock);
     CVPixelBufferRef old = recorder->_latest;
     AVFrame* oldFrame = recorder->_latestFrame;
     recorder->_latest = picture;
     recorder->_latestFrame = nullptr;
+    recorder->_latestAt = receivedAt;
     recorder->_latestColorSpace = colorSpace;
     recorder->_latestHdr = hdr;
     os_unfair_lock_unlock(&recorder->_latestLock);
@@ -1122,11 +1247,13 @@ void MacRecorder::submitSoftwareVideo(const AVFrame* frame, int64_t hostTimeMs, 
         return;
     }
     AntcloudRecorder* recorder = [AntcloudRecorder shared];
+    const double receivedAt = nowSeconds();
     os_unfair_lock_lock(&recorder->_latestLock);
     CVPixelBufferRef old = recorder->_latest;
     AVFrame* oldFrame = recorder->_latestFrame;
     recorder->_latest = nullptr;
     recorder->_latestFrame = latest;
+    recorder->_latestAt = receivedAt;
     recorder->_latestColorSpace = colorSpace;
     recorder->_latestHdr = hdr;
     recorder->_latestFullRange = fullRange;
@@ -1174,7 +1301,7 @@ void MacRecorder::submitAudio(const void* samples, int frames, int channels, boo
     });
 }
 
-void MacRecorder::releasePicture()
+void MacRecorder::forgetPicture()
 {
     AntcloudRecorder* recorder = [AntcloudRecorder shared];
     os_unfair_lock_lock(&recorder->_latestLock);
@@ -1182,8 +1309,14 @@ void MacRecorder::releasePicture()
     AVFrame* oldFrame = recorder->_latestFrame;
     recorder->_latest = nullptr;
     recorder->_latestFrame = nullptr;
+    recorder->_latestAt = 0;
     os_unfair_lock_unlock(&recorder->_latestLock);
     CVPixelBufferRelease(old);
     av_frame_free(&oldFrame);
+}
+
+void MacRecorder::releasePicture()
+{
+    forgetPicture();
     releaseCopyPool();
 }

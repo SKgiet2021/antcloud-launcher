@@ -6,7 +6,11 @@ namespace AntcloudClone.Core.Services;
 /// What the launcher remembers about the VM it was last attached to. A VM that is
 /// still <paramref name="Starting"/> has no address yet.
 /// </summary>
-public sealed record HeldSessionRecord(string VmIp, DateTimeOffset StartedAt, bool Starting = false);
+public sealed record HeldSessionRecord(
+    string VmIp,
+    DateTimeOffset StartedAt,
+    bool Starting = false,
+    DateTimeOffset? OnSince = null);
 
 /// <summary>
 /// Survives an app restart so a relaunched launcher can adopt the VM the vendor
@@ -23,6 +27,7 @@ public interface IHeldSessionStore
 /// <summary>File-backed store under ~/Library/Application Support/Antcloud/held-session.json.</summary>
 public sealed class HeldSessionFileStore : IHeldSessionStore
 {
+    private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     private readonly string _path;
     private readonly object _gate = new();
 
@@ -42,6 +47,7 @@ public sealed class HeldSessionFileStore : IHeldSessionStore
                     return null;
                 }
 
+                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(_path, OwnerOnly);
                 var json = File.ReadAllText(_path);
                 var record = JsonSerializer.Deserialize<HeldSessionRecord>(json);
                 return record is null || (string.IsNullOrWhiteSpace(record.VmIp) && !record.Starting) ? null : record;
@@ -66,7 +72,21 @@ public sealed class HeldSessionFileStore : IHeldSessionStore
                     Directory.CreateDirectory(dir);
                 }
 
-                File.WriteAllText(_path, JsonSerializer.Serialize(record));
+                var temporary = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                var options = new FileStreamOptions { Access = FileAccess.Write, Mode = FileMode.CreateNew };
+                if (!OperatingSystem.IsWindows()) options.UnixCreateMode = OwnerOnly;
+                try
+                {
+                    using (var file = new FileStream(temporary, options))
+                    {
+                        JsonSerializer.Serialize(file, record);
+                    }
+                    File.Move(temporary, _path, overwrite: true);
+                }
+                finally
+                {
+                    File.Delete(temporary);
+                }
             }
             catch
             {

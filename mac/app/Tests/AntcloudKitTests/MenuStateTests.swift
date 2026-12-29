@@ -56,6 +56,27 @@ struct MenuStateTests {
         #expect(kept.title(for: .showStream) == "Return to Stream")
     }
 
+    @Test func theSmallStreamOnlyWorksWithALiveStreamAndCarriesItsTick() {
+        let live = state(["signedIn": .bool(true), "streaming": .bool(true), "mini": .bool(true)])
+        #expect(live.allows(.smallStream))
+        #expect(live.title(for: .smallStream) == "Small Stream")
+        #expect(live.mini)
+        #expect(!MenuCommand.smallStream.needsWindow)
+        #expect(!state(["signedIn": .bool(true), "kept": .bool(true)]).allows(.smallStream))
+        #expect(!state(["signedIn": .bool(true)]).allows(.smallStream))
+    }
+
+    @Test func theSaveReplayItemFollowsTheLiveStreamLikeTheScreenshot() {
+        let live = state(["signedIn": .bool(true), "streaming": .bool(true)])
+        #expect(live.allows(.saveReplay))
+        #expect(live.allows(.saveReplay) == live.allows(.screenshot))
+        #expect(live.title(for: .saveReplay) == "Save Instant Replay")
+        #expect(MenuCommand.saveReplay.rawValue == "save-replay")
+        #expect(!MenuCommand.saveReplay.needsWindow)
+        #expect(!state(["signedIn": .bool(true), "kept": .bool(true)]).allows(.saveReplay))
+        #expect(!state(["signedIn": .bool(true)]).allows(.saveReplay))
+    }
+
     @Test func oddPayloadsAreHarmless() {
         #expect(MenuState(payload: .null) == MenuState())
         #expect(state(["recording": .string("Exploding"), "machineOn": .string("yes")]) == MenuState())

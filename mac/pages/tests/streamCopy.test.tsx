@@ -188,6 +188,15 @@ describe("kept-on PC data copy", () => {
     expect(view.textContent).not.toContain("as much data as a visible stream");
   });
 
+  it("does not speak of a hidden stream when nobody has opened one", async () => {
+    h.state = makeState({ snapshot: { ...makeState().snapshot, holdHasNoStream: true } });
+    const view = await render(<KeepAliveScreen />);
+    expect(view.textContent).toContain("Your PC is on");
+    expect(view.textContent).toContain("It uses plan time, but hardly any data.");
+    expect(view.textContent).toContain("since it was ready");
+    expect(view.textContent).not.toMatch(/hidden|away/);
+  });
+
   it("keeps the full data warning when holdIsSmall is missing or false", async () => {
     const view = await render(<KeepAliveScreen />);
     expect(view.textContent).toContain("It uses plan time and as much data as a visible stream.");

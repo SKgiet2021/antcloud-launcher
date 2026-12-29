@@ -108,6 +108,14 @@ void macYieldToLauncher()
     [[NSApplication sharedApplication] yieldActivationToApplicationWithBundleIdentifier:@"com.antcloud-clone.app"];
 }
 
+void macPassVegaShortcut()
+{
+    [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"com.antcloud-clone.vega-shortcut"
+                                                                   object:nil
+                                                                 userInfo:nil
+                                                       deliverImmediately:YES];
+}
+
 bool macAcceptSystemQuit()
 {
     NSAppleEventManager* events = [NSAppleEventManager sharedAppleEventManager];

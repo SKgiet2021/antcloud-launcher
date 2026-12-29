@@ -1,6 +1,7 @@
 #!/bin/bash
 # Makes build/Antcloud-for-Mac.dmg from the built app, to give to someone else.
-# Needs dmgbuild; the first run puts it into build/dmg-tools.
+# Needs dmgbuild; the first run puts it into build/dmg-tools. That takes Python 3.10
+# or later, and macOS brings an older one: brew install python
 set -euo pipefail
 cd "$(dirname "$0")"
 app="build/app.noindex/Antcloud.app"
@@ -11,7 +12,11 @@ work="build/dmg.noindex"
 [[ -d "$app" ]] || { echo "Build the app first: ./build.sh" >&2; exit 1; }
 codesign --verify --deep --strict "$app"
 # Before 1.6.7 the picture stays away in the Finder of macOS 26.2 and later.
-"$tools/bin/pip" show dmgbuild 2>/dev/null | grep -qx "Version: 1.6.7" || { python3 -m venv "$tools"; "$tools/bin/pip" -q install 'dmgbuild==1.6.7'; }
+if ! "$tools/bin/pip" show dmgbuild 2>/dev/null | grep -qx "Version: 1.6.7"; then
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { echo "Python 3.10 or later is needed. Run: brew install python" >&2; exit 1; }
+    python3 -m venv "$tools"
+    "$tools/bin/pip" -q install 'dmgbuild==1.6.7'
+fi
 
 rm -rf "$work" && mkdir -p "$work"
 xcrun swift app/scripts/dmg-background.swift "$work/background.png" "$work/background@2x.png"

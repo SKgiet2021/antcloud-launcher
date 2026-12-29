@@ -20,7 +20,7 @@ export function StreamShortcuts() {
         </thead>
       )}
       <tbody>
-        {HOTKEYS.filter((hotkey) => !(mac && hotkey.windowsOnly)).map((hotkey) => (
+        {HOTKEYS.filter((hotkey) => !(mac && hotkey.windowsOnly) && (mac || !hotkey.macOnly)).map((hotkey) => (
           <tr key={hotkey.keys}>
             <td>{hotkeyLabel(hotkey, mac)}</td>
             <td>
@@ -54,6 +54,7 @@ const MAC_APP_KEYS: Keys = [
   ["Home, History, Speed test, Logs", "⌘1 ⌘2 ⌘3 ⌘4"],
   ["Settings", "⌘,"],
   ["Ask Vega", "⌘K"],
+  ["Ask Vega to do something", "⌃⌥Space"],
   ["Go back", "⌘["],
   ["Go home", "esc"],
   ["Full screen on or off", "⌃⌘F"],

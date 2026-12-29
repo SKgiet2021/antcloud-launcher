@@ -6,6 +6,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowLeft, Check, Eye, EyeOff, Loader2, TriangleAlert } from "lucide-react";
 import "../../../styles/screens/login.css";
 import { nova, useNova } from "@/lib/nova/useNova";
+import { whileShown } from "@/lib/nova/onScreen";
 import { TitleBarSlot } from "../Frame";
 import { NovaMark } from "../NovaMark";
 import { VegaFigure, type VegaMood } from "../VegaFigure";
@@ -63,6 +64,13 @@ export function friendlyAuthError(error: unknown, fallback: string, action?: Aut
 }
 
 const SAVED_RETRY_MS = 5000;
+const OTP_WAIT_MS = 30_000;
+
+/** Seconds still to wait before a new code may be sent, never below zero. */
+export function otpWaitSeconds(waitUntil: number | null, now: number): number {
+  if (waitUntil == null) return 0;
+  return Math.max(0, Math.ceil((waitUntil - now) / 1000));
+}
 
 /** Why a sign-in that is saved could not be used; null when there is none. */
 function savedSignInProblem(error: unknown): "offline" | "server" | "refused" | null {
@@ -86,7 +94,8 @@ export function LoginScreen() {
   const [phone, setPhone] = useState(n.demo ? "+49 151 2345 6789" : "");
   const [otp, setOtp] = useState("");
   const [otpSent, setOtpSent] = useState(false);
-  const [otpWait, setOtpWait] = useState(0);
+  const [otpWaitUntil, setOtpWaitUntil] = useState<number | null>(null);
+  const [otpNow, setOtpNow] = useState(() => Date.now());
   const [forgotSent, setForgotSent] = useState("");
   const [showPw, setShowPw] = useState(false);
   const [caps, setCaps] = useState(false);
@@ -99,6 +108,7 @@ export function LoginScreen() {
   const timerRef = useRef<number | null>(null);
   const pathnameRef = useRef(location.pathname);
   pathnameRef.current = location.pathname;
+  const otpWait = otpWaitSeconds(otpWaitUntil, otpNow);
 
   useEffect(() => {
     emailRef.current?.focus();
@@ -112,10 +122,17 @@ export function LoginScreen() {
   );
 
   useEffect(() => {
-    if (otpWait <= 0) return;
-    const id = window.setTimeout(() => setOtpWait((s) => Math.max(0, s - 1)), 1000);
-    return () => window.clearTimeout(id);
-  }, [otpWait]);
+    if (otpWaitUntil == null) return;
+    setOtpNow(Date.now());
+    if (Date.now() >= otpWaitUntil) return;
+    let stop = () => {};
+    stop = whileShown(() => {
+      const now = Date.now();
+      setOtpNow(now);
+      if (now >= otpWaitUntil) stop();
+    }, 1000);
+    return stop;
+  }, [otpWaitUntil]);
 
   const fail = (e: unknown, fallback: string, action: AuthAction) => {
     setErr(friendlyAuthError(e, fallback, action));
@@ -209,7 +226,9 @@ export function LoginScreen() {
     try {
       await nova.sendOtp(phone);
       setOtpSent(true);
-      setOtpWait(30);
+      const now = Date.now();
+      setOtpWaitUntil(now + OTP_WAIT_MS);
+      setOtpNow(now);
     } catch (e) {
       fail(e, "Antcloud could not send the code. Try again in a minute.", "send-code");
     } finally {
@@ -249,7 +268,8 @@ export function LoginScreen() {
     setForgotSent("");
     setOtpSent(false);
     setOtp("");
-    setOtpWait(0);
+    setOtpWaitUntil(null);
+    setOtpNow(Date.now());
   };
   const titleBar = useContext(TitleBarSlot);
   const [title, sub] = welcome
@@ -367,7 +387,8 @@ export function LoginScreen() {
                   setPhone(v);
                   setOtpSent(false);
                   setOtp("");
-                  setOtpWait(0);
+                  setOtpWaitUntil(null);
+                  setOtpNow(Date.now());
                 }}
                 autoComplete="tel"
                 autoFocus

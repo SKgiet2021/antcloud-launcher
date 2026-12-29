@@ -1,5 +1,6 @@
 import AntcloudKit
 import AppKit
+import VegaKit
 import WebKit
 
 @MainActor
@@ -51,6 +52,12 @@ final class AppWindowController: NSObject, NSWindowDelegate, WKNavigationDelegat
 
         webView.onBack = { [weak self] in
             self?.dispatchBackEvent()
+        }
+        webView.onFilesDragged = { [weak self] active in
+            self?.dispatchFileDrag(active)
+        }
+        webView.onFilesDropped = { [weak self] paths in
+            self?.dispatchFilesDropped(paths)
         }
         bridge.attach(webView: webView)
         bridge.onPageCall = { [weak self] call in
@@ -106,6 +113,7 @@ final class AppWindowController: NSObject, NSWindowDelegate, WKNavigationDelegat
         webView.allowsBackForwardNavigationGestures = false
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        webView.registerForDraggedTypes([.fileURL])
         // Transparent, not hidden: WebKit does not draw a hidden page, so the
         // first paint we wait for would never come.
         webView.alphaValue = 0
@@ -155,6 +163,9 @@ final class AppWindowController: NSObject, NSWindowDelegate, WKNavigationDelegat
         hidesAfterFullScreen = false
         if window.isMiniaturized {
             window.deminiaturize(nil)
+        }
+        if !window.isVisible && !window.styleMask.contains(.fullScreen) {
+            constrainToVisibleScreen()
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -218,10 +229,58 @@ final class AppWindowController: NSObject, NSWindowDelegate, WKNavigationDelegat
         )
     }
 
+    // MARK: Vega's bar
+
+    /// Asks the page what it already knows. The words go as an argument, never
+    /// as code. Anything but a well-formed answer gives nil.
+    func askPage(_ words: String) async -> QuickAnswer? {
+        let value: Any?
+        do {
+            value = try await webView.callAsyncJavaScript(
+                "return window.antcloudVega?.answer(words) ?? null",
+                arguments: ["words": words],
+                in: nil,
+                contentWorld: .page
+            )
+        } catch {
+            return nil
+        }
+        guard let value, let answer = BarAnswer.read(value) else { return nil }
+        return QuickAnswer(title: answer.title, text: answer.text, buttons: answer.buttons)
+    }
+
+    /// Presses a button of the newest answer the bar shows.
+    func pressPageAnswer(_ index: Int) {
+        webView.callAsyncJavaScript(
+            "window.antcloudVega?.press(index);",
+            arguments: ["index": index],
+            in: nil,
+            in: .page
+        )
+    }
+
     func dispatchBackEvent() {
         webView.evaluateJavaScript(
             "window.dispatchEvent(new CustomEvent('nova-native-back'));",
             completionHandler: nil
+        )
+    }
+
+    private func dispatchFileDrag(_ active: Bool) {
+        webView.callAsyncJavaScript(
+            "window.dispatchEvent(new CustomEvent('nova-files-drag', { detail: { active } }));",
+            arguments: ["active": active],
+            in: nil,
+            in: .page
+        )
+    }
+
+    private func dispatchFilesDropped(_ paths: [String]) {
+        webView.callAsyncJavaScript(
+            "window.dispatchEvent(new CustomEvent('nova-files-dropped', { detail: { paths } }));",
+            arguments: ["paths": paths],
+            in: nil,
+            in: .page
         )
     }
 
@@ -401,6 +460,8 @@ final class AppWindowController: NSObject, NSWindowDelegate, WKNavigationDelegat
         let panel = NSSavePanel()
         panel.nameFieldStringValue = suggestedFilename
         panel.canCreateDirectories = true
+        // Forgotten open, it would keep the Mac from shutting down.
+        panel.preventsApplicationTerminationWhenModal = false
         panel.beginSheetModal(for: window) { result in
             guard result == .OK, let url = panel.url else {
                 completionHandler(nil)
@@ -419,6 +480,7 @@ final class AppWindowController: NSObject, NSWindowDelegate, WKNavigationDelegat
         let alert = NSAlert()
         alert.messageText = "The file was not saved"
         alert.informativeText = error.localizedDescription
+        alert.window.preventsApplicationTerminationWhenModal = false
         alert.beginSheetModal(for: window)
     }
 

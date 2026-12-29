@@ -779,6 +779,9 @@ public:
                     SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                                  "CVMetalTextureCacheCreateTextureFromImage() failed: %d",
                                  err);
+                    while (i > 0) {
+                        CFRelease(cvMetalTextures[--i]);
+                    }
                     return;
                 }
             }

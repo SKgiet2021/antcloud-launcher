@@ -18,7 +18,7 @@ public class StreamSettingsChangeTests
     public void Recommendation_toggles_do_not_require_a_restart()
     {
         var current = StreamSettings.Default;
-        var next = current with { AutoFallback = false, RecommendProfile = false };
+        var next = current with { AutoFallback = false, RecommendProfile = false, AutoQuality = true };
 
         Assert.False(StreamSettingsChange.RequiresRestart(current, next));
     }

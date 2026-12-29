@@ -861,7 +861,7 @@ public class SessionControllerTests
         await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.KeepAlive);
         Assert.True(controller.Snapshot.KeepAliveEnabled);
         Assert.True(socket.IsConnected);
-        Assert.Contains(socket.Emits, e => e.Name == "control" && Equals(e.Payload, "video"));
+        await Wait.UntilAsync(() => socket.Emits.Any(e => e.Name == "control" && Equals(e.Payload, "video")));
         Assert.Contains(socket.Emits, e => e.Name == "setstream");
         Assert.DoesNotContain(socket.Emits, e => e.Name == "closestream");
     }
@@ -908,7 +908,7 @@ public class SessionControllerTests
         var gate = GateHoldVideoWait(clock);
         launcher.Process.Exit();
         await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.KeepAlive);
-        await Wait.UntilAsync(() => launcher.LaunchCalls == 2);
+        await Wait.UntilAsync(() => launcher.LaunchCalls == 2 && launcher.Process.IsHeard);
 
         var hold = launcher.Process;
         hold.EmitLine("00:00:14 - SDL Info (0): Video stream is 1920x1080x60");
@@ -998,7 +998,7 @@ public class SessionControllerTests
         var gate = GateHoldVideoWait(clock);
         launcher.Process.Exit();
         await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.KeepAlive);
-        await Wait.UntilAsync(() => launcher.LaunchCalls == 2);
+        await Wait.UntilAsync(() => launcher.LaunchCalls == 2 && launcher.Process.IsHeard);
         launcher.Process.EmitLine("00:00:14 - SDL Info (0): Video stream is 1920x1080x60");
         gate.TrySetResult();
         clock.DelayHandler = null;
@@ -1339,7 +1339,7 @@ public class SessionControllerTests
         await controller.SwitchToKeepAliveAsync(Settings);
         var gate = GateHoldVideoWait(clock);
         foreground.Exit();
-        await Wait.UntilAsync(() => launcher.LaunchCalls == 2);
+        await Wait.UntilAsync(() => launcher.LaunchCalls == 2 && launcher.Process.IsHeard);
         var hold = launcher.LastSettings!;
         Assert.Equal(12, hold.Fps);
         Assert.Equal(750, hold.BitrateKbps);
@@ -1377,7 +1377,7 @@ public class SessionControllerTests
         launcher.Process.Exit();
 
         await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.KeepAlive);
-        await Wait.UntilAsync(() => launcher.LaunchCalls == 2);
+        await Wait.UntilAsync(() => launcher.LaunchCalls == 2 && launcher.Process.IsHeard);
         var replacement = launcher.Process;
         var hold = launcher.LastSettings!;
         Assert.Equal(ResolutionTier.P1440, hold.Resolution);
@@ -1417,7 +1417,7 @@ public class SessionControllerTests
         old.EmitLine("00:17:45 - SDL Error (0): Stream failure: weak-network");
         old.EmitLine("00:17:45 - SDL Error (0): Connection terminated: -102");
         await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.KeepAlive);
-        await Wait.UntilAsync(() => launcher.LaunchCalls == 2);
+        await Wait.UntilAsync(() => launcher.LaunchCalls == 2 && launcher.Process.IsHeard);
         Assert.Equal("weak-network", controller.Snapshot.StreamFailure);
 
         // The hidden client that holds the PC is not a stream the user watched:
@@ -1523,7 +1523,7 @@ public class SessionControllerTests
         old.EmitLine("00:17:45 - SDL Error (0): Connection terminated: -1");
 
         await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.KeepAlive);
-        await Wait.UntilAsync(() => launcher.LaunchCalls == 2);
+        await Wait.UntilAsync(() => launcher.LaunchCalls == 2 && launcher.Process.IsHeard);
         var replacement = launcher.Process;
         Assert.NotSame(old, replacement);
         Assert.True(old.Killed || old.HasExited);
@@ -1626,6 +1626,298 @@ public class SessionControllerTests
     }
 
     [Fact]
+    public async Task Hold_replacement_logging_a_startup_step_at_12s_and_video_at_20s_is_kept()
+    {
+        var options = new SessionControllerOptions
+        {
+            PinFactory = () => 1234,
+            VmAuthRetryInterval = TimeSpan.FromSeconds(2),
+            ConnectionPollInterval = TimeSpan.FromMilliseconds(500)
+        };
+        var (controller, _, socket, launcher, clock, _) = Create(options: options);
+        var diagnostics = new List<string>();
+        controller.Diagnostic += (_, message) =>
+        {
+            lock (diagnostics)
+            {
+                diagnostics.Add(message);
+            }
+        };
+        await controller.LoginWithRefreshAsync();
+        await controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        socket.Raise(new NewConnectionEvent(2, true));
+        await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.Ready);
+        await controller.ConnectAsync(Settings);
+
+        var polls = 0;
+        clock.DelayHandler = (delay, _) =>
+        {
+            if (delay != TimeSpan.FromMilliseconds(250))
+            {
+                return Task.CompletedTask;
+            }
+
+            var poll = Interlocked.Increment(ref polls);
+            if (poll == 48)
+            {
+                launcher.Process.EmitLine("00:00:09 - Qt Info: Starting RTSP handshake...");
+            }
+            else if (poll == 80)
+            {
+                launcher.Process.EmitLine("00:00:14 - SDL Info (0): Video stream is 1920x1080x60");
+            }
+
+            return Task.CompletedTask;
+        };
+        launcher.Process.Exit();
+
+        await Wait.UntilAsync(() =>
+        {
+            lock (diagnostics)
+            {
+                return diagnostics.Any(message =>
+                    message.Contains("client video started", StringComparison.Ordinal));
+            }
+        });
+        clock.DelayHandler = null;
+
+        Assert.Equal(2, launcher.LaunchCalls);
+        Assert.False(launcher.Processes[1].Killed);
+        lock (diagnostics)
+        {
+            Assert.DoesNotContain(diagnostics, message =>
+                message.Contains("produced no video", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public async Task Hold_replacement_without_progress_is_replaced_after_15s_as_before()
+    {
+        var options = new SessionControllerOptions
+        {
+            PinFactory = () => 1234,
+            VmAuthRetryInterval = TimeSpan.FromSeconds(2),
+            ConnectionPollInterval = TimeSpan.FromMilliseconds(500),
+            HoldClientLaunchMaxPerWindow = 1
+        };
+        var (controller, _, socket, launcher, clock, _) = Create(options: options);
+        var diagnostics = new List<string>();
+        var polls = 0;
+        var pollsAtReplacement = -1;
+        controller.Diagnostic += (_, message) =>
+        {
+            lock (diagnostics)
+            {
+                diagnostics.Add(message);
+                if (message.Contains("produced no video", StringComparison.Ordinal))
+                {
+                    pollsAtReplacement = Volatile.Read(ref polls);
+                }
+            }
+        };
+        await controller.LoginWithRefreshAsync();
+        await controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        socket.Raise(new NewConnectionEvent(2, true));
+        await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.Ready);
+        await controller.ConnectAsync(Settings);
+
+        clock.DelayHandler = (delay, _) =>
+        {
+            if (delay == TimeSpan.FromMilliseconds(250))
+            {
+                Interlocked.Increment(ref polls);
+            }
+
+            return Task.CompletedTask;
+        };
+        launcher.Process.Exit();
+
+        await Wait.UntilAsync(() =>
+        {
+            lock (diagnostics)
+            {
+                return diagnostics.Any(message =>
+                    message.Contains("recovery exhausted", StringComparison.Ordinal));
+            }
+        });
+        clock.DelayHandler = null;
+
+        Assert.Equal(2, launcher.LaunchCalls);
+        Assert.True(launcher.Processes[1].Killed);
+        lock (diagnostics)
+        {
+            Assert.Equal(60, pollsAtReplacement);
+            Assert.Contains(diagnostics, message =>
+                message.Contains("produced no video within 15s", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public async Task Hold_replacement_making_progress_again_and_again_is_replaced_at_45s_at_the_latest()
+    {
+        var options = new SessionControllerOptions
+        {
+            PinFactory = () => 1234,
+            VmAuthRetryInterval = TimeSpan.FromSeconds(2),
+            ConnectionPollInterval = TimeSpan.FromMilliseconds(500),
+            HoldClientLaunchMaxPerWindow = 1
+        };
+        var (controller, _, socket, launcher, clock, _) = Create(options: options);
+        var diagnostics = new List<string>();
+        var polls = 0;
+        var pollsAtReplacement = -1;
+        controller.Diagnostic += (_, message) =>
+        {
+            lock (diagnostics)
+            {
+                diagnostics.Add(message);
+                if (message.Contains("produced no video", StringComparison.Ordinal))
+                {
+                    pollsAtReplacement = Volatile.Read(ref polls);
+                }
+            }
+        };
+        await controller.LoginWithRefreshAsync();
+        await controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        socket.Raise(new NewConnectionEvent(2, true));
+        await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.Ready);
+        await controller.ConnectAsync(Settings);
+
+        clock.DelayHandler = (delay, _) =>
+        {
+            if (delay != TimeSpan.FromMilliseconds(250))
+            {
+                return Task.CompletedTask;
+            }
+
+            var poll = Interlocked.Increment(ref polls);
+            if (poll == 48)
+            {
+                launcher.Process.EmitLine("00:00:09 - Qt Info: Launch response: ok");
+            }
+            else if (poll == 96)
+            {
+                launcher.Process.EmitLine("00:00:10 - Qt Info: Initializing platform...");
+            }
+            else if (poll == 144)
+            {
+                launcher.Process.EmitLine("00:00:11 - Qt Info: Initializing audio stream...");
+            }
+            else if (poll == 160)
+            {
+                launcher.Process.EmitLine("00:00:12 - Qt Info: Starting RTSP handshake...");
+            }
+
+            return Task.CompletedTask;
+        };
+        launcher.Process.Exit();
+
+        await Wait.UntilAsync(() =>
+        {
+            lock (diagnostics)
+            {
+                return diagnostics.Any(message =>
+                    message.Contains("recovery exhausted", StringComparison.Ordinal));
+            }
+        });
+        clock.DelayHandler = null;
+
+        Assert.Equal(2, launcher.LaunchCalls);
+        Assert.True(launcher.Processes[1].Killed);
+        lock (diagnostics)
+        {
+            Assert.Equal(180, pollsAtReplacement);
+            Assert.Contains(diagnostics, message =>
+                message.Contains("produced no video within 45s", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public async Task Hold_replacement_logging_the_same_startup_step_again_does_not_extend_the_15s()
+    {
+        var options = new SessionControllerOptions
+        {
+            PinFactory = () => 1234,
+            VmAuthRetryInterval = TimeSpan.FromSeconds(2),
+            ConnectionPollInterval = TimeSpan.FromMilliseconds(500),
+            HoldClientLaunchMaxPerWindow = 1
+        };
+        var (controller, _, socket, launcher, clock, _) = Create(options: options);
+        var diagnostics = new List<string>();
+        var polls = 0;
+        var pollsAtReplacement = -1;
+        controller.Diagnostic += (_, message) =>
+        {
+            lock (diagnostics)
+            {
+                diagnostics.Add(message);
+                if (message.Contains("produced no video", StringComparison.Ordinal))
+                {
+                    pollsAtReplacement = Volatile.Read(ref polls);
+                }
+            }
+        };
+        await controller.LoginWithRefreshAsync();
+        await controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        socket.Raise(new NewConnectionEvent(2, true));
+        await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.Ready);
+        await controller.ConnectAsync(Settings);
+
+        clock.DelayHandler = (delay, _) =>
+        {
+            if (delay != TimeSpan.FromMilliseconds(250))
+            {
+                return Task.CompletedTask;
+            }
+
+            var poll = Interlocked.Increment(ref polls);
+            if (poll == 48 || poll == 96 || poll == 144)
+            {
+                launcher.Process.EmitLine("00:00:09 - Qt Info: Starting RTSP handshake...");
+            }
+
+            return Task.CompletedTask;
+        };
+        launcher.Process.Exit();
+
+        await Wait.UntilAsync(() =>
+        {
+            lock (diagnostics)
+            {
+                return diagnostics.Any(message =>
+                    message.Contains("recovery exhausted", StringComparison.Ordinal));
+            }
+        });
+        clock.DelayHandler = null;
+
+        Assert.Equal(2, launcher.LaunchCalls);
+        Assert.True(launcher.Processes[1].Killed);
+        lock (diagnostics)
+        {
+            Assert.Equal(108, pollsAtReplacement);
+            Assert.Contains(diagnostics, message =>
+                message.Contains("produced no video within 27s", StringComparison.Ordinal));
+        }
+    }
+
+    [Theory]
+    [InlineData("00:00:01 - Qt Info: Launch response: {\"ok\":true}", 1)]
+    [InlineData("00:00:02 - Qt Info: Initializing platform...", 2)]
+    [InlineData("00:00:03 - Qt Info: Initializing audio stream...", 3)]
+    [InlineData("00:00:04 - Qt Info: Starting RTSP handshake...", 4)]
+    [InlineData("00:00:05 - Qt Info: Initializing control stream...", 5)]
+    [InlineData("00:00:06 - Qt Info: Initializing video stream...", 6)]
+    [InlineData("00:00:07 - Qt Info: Initializing input stream...", 7)]
+    [InlineData("00:00:08 - SDL Info (0): Video stream is 1920x1080x60", 0)]
+    [InlineData("00:00:09 - Qt Info: nothing to report", 0)]
+    [InlineData("", 0)]
+    [InlineData(null, 0)]
+    public void Hold_client_startup_steps_are_recognized(string? line, int step)
+    {
+        Assert.Equal(step, SessionController.HoldClientStartStep(line));
+    }
+
+    [Fact]
     public async Task Connect_during_hold_recovery_retires_the_replacement_without_a_second_client()
     {
         var (controller, _, socket, launcher, clock, _) = await StartedAsync();
@@ -1635,7 +1927,7 @@ public class SessionControllerTests
 
         var gate = GateHoldVideoWait(clock);
         launcher.Process.Exit();
-        await Wait.UntilAsync(() => launcher.LaunchCalls == 2);
+        await Wait.UntilAsync(() => launcher.LaunchCalls == 2 && launcher.Process.IsHeard);
         var replacement = launcher.Process;
 
         var reconnect = controller.ConnectAsync(Settings);
@@ -1691,7 +1983,7 @@ public class SessionControllerTests
         var gate = GateHoldVideoWait(clock);
         launcher.Process.Exit();
         await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.KeepAlive);
-        await Wait.UntilAsync(() => launcher.LaunchCalls == 2);
+        await Wait.UntilAsync(() => launcher.LaunchCalls == 2 && launcher.Process.IsHeard);
         await Wait.UntilAsync(() => api.LastPin == "5678");
 
         Assert.Equal(5678, launcher.LastPin);
@@ -1712,7 +2004,7 @@ public class SessionControllerTests
         var gate = GateHoldVideoWait(clock);
         launcher.Process.Exit();
         await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.KeepAlive);
-        await Wait.UntilAsync(() => launcher.LaunchCalls == 2);
+        await Wait.UntilAsync(() => launcher.LaunchCalls == 2 && launcher.Process.IsHeard);
         launcher.Process.EmitLine("00:00:14 - SDL Info (0): Video stream is 1920x1080x60");
         gate.TrySetResult();
         clock.DelayHandler = null;
@@ -2646,5 +2938,29 @@ public class SessionControllerTests
         Assert.Equal(1, tokens.Clears);
         Assert.Equal(0, socket.ConnectCalls);
         Assert.False(socket.IsConnected);
+    }
+
+    [Fact]
+    public async Task A_connection_lost_right_after_the_first_sign_of_a_pc_keeps_the_place_in_line()
+    {
+        var retry = TimeSpan.FromMilliseconds(10);
+        var t = new SessionSetup(new SessionControllerOptions { PinFactory = () => 1234, CapacityRetryDelays = new[] { retry } });
+        t.Clock.DelayHandler = (delay, ct) => delay == TimeSpan.FromMilliseconds(250) ? Task.Delay(20, ct) : Task.Delay(1, ct);
+        await t.Controller.LoginWithRefreshAsync();
+        await t.Controller.StartAsync(new StartSessionOptions { Settings = SessionSetup.Settings });
+        var dropped = false;
+        t.Socket.ConnectedCallback = () =>
+        {
+            if (!dropped)
+            {
+                dropped = true;
+                t.Socket.Raise(new StatusEvent("waiting 2"));
+                t.Socket.RaiseDisconnected("transport close");
+            }
+        };
+        t.Socket.Raise(new InactiveEvent("serversfull"));
+        await Wait.UntilAsync(() => dropped);
+        await Wait.UntilAsync(() => t.Socket.ConnectCalls >= 3 && t.Socket.IsConnected || t.State == SessionState.Error, 2000,
+            "nobody asks any more; state " + t.State);
     }
 }

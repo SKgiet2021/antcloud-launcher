@@ -3,6 +3,7 @@
 #include "ffmpeg.h"
 #ifdef Q_OS_DARWIN
 #include "streaming/macrecorder.h"
+#include "streaming/macreplay.h"
 #endif
 #include "streaming/session.h"
 
@@ -2099,6 +2100,10 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
     }
 
     m_FrameInfoQueue.enqueue(*du);
+
+#ifdef Q_OS_DARWIN
+    MacReplay::submitVideo(du, m_VideoFormat);
+#endif
 
     m_FramesIn++;
     return DR_OK;

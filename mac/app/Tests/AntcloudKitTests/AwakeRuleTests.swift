@@ -16,6 +16,12 @@ struct AwakeRuleTests {
         #expect(!needsAwake(state))
     }
 
+    /// Start was pressed, and the PC comes by itself once the last session has ended.
+    @Test func theMacStaysAwakeWhileAStartWaits() {
+        #expect(AwakeRule.needsAwake(snapshot: .object(["state": .string("Cooldown"), "startWaits": .bool(true)])))
+        #expect(!AwakeRule.needsAwake(snapshot: .object(["state": .string("Cooldown"), "startWaits": .bool(false)])))
+    }
+
     @Test func anUnreadableSnapshotDoesNotKeepTheMacAwake() {
         #expect(!AwakeRule.needsAwake(snapshot: .null))
     }

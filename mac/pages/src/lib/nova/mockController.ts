@@ -10,6 +10,8 @@ import {
   type PlanSnapshot,
   type RecordingRequest,
   type Scenario,
+  type ScheduleConfig,
+  type ScheduleState,
   type SessionController,
   type SessionRecord,
   type SessionSnapshot,
@@ -21,6 +23,7 @@ import {
 import {
   HOST_CAPS,
   assembleState,
+  defaultSchedule,
   defaultSettings,
   nightWindow,
   videoDims,
@@ -164,6 +167,7 @@ export class MockSessionController implements SessionController {
   private sessionSeq = 0;
 
   private settings: StreamSettings = defaultSettings();
+  private schedule: ScheduleState = defaultSchedule();
   private scenario: Scenario = "mid";
   readonly mode: BridgeMode = "mock";
   private flags: DevFlags = {
@@ -196,6 +200,7 @@ export class MockSessionController implements SessionController {
   private bitrateHistory: number[] = [];
   private leavePrompt = false;
   private holdAtRisk = false;
+  private miniStream = false;
   private vmIp: string | null = null;
   private firedWarnings = new Set<number>();
   /** Public per the SessionController contract. */
@@ -470,6 +475,17 @@ export class MockSessionController implements SessionController {
     return true;
   }
 
+  async setMiniStream(on: boolean): Promise<void> {
+    if (this.phase !== "Streaming") throw new Error("There is no stream to make small.");
+    this.miniStream = on;
+    this.emit();
+  }
+
+  async saveReplay(): Promise<void> {
+    if (this.phase !== "Streaming") throw new Error("There is no stream to save a replay from.");
+    if (!this.settings.instantReplay) throw new Error("Instant replay is off. Turn it on in Settings, Recording.");
+  }
+
   createClipboardPasteCommand(text?: string): ClipboardCommand {
     return { hotkey: CLIPBOARD_HOTKEY, text };
   }
@@ -530,6 +546,16 @@ export class MockSessionController implements SessionController {
     this.settings = { ...this.settings, ...patch };
     this.emit();
     return Promise.resolve(true);
+  }
+
+  setSchedule(config: ScheduleConfig): Promise<ScheduleState> {
+    this.schedule = { ...config, days: [...config.days], nextStartAt: null, nextReadyAt: null, startedByTimer: false };
+    this.emit();
+    return Promise.resolve({ ...this.schedule, days: [...this.schedule.days] });
+  }
+
+  skipNextStart(_readyAt: string, _undo = false): Promise<ScheduleState> {
+    return Promise.resolve({ ...this.schedule, days: [...this.schedule.days] });
   }
 
   async applyPreset(p: StreamPreset): Promise<boolean> {
@@ -846,6 +872,7 @@ export class MockSessionController implements SessionController {
     this.bitrateHistory = [];
     this.leavePrompt = false;
     this.holdAtRisk = false;
+    this.miniStream = false;
     this.emitEvent({ type: "stream-started" });
     this.emit();
   }
@@ -961,10 +988,12 @@ export class MockSessionController implements SessionController {
       latencyHistory: this.latencyHistory,
       bitrateHistory: this.bitrateHistory,
       settings: this.settings,
+      schedule: this.schedule,
       recent: this.recent,
       archive: this.archive,
       leavePrompt: this.leavePrompt,
       holdAtRisk: this.holdAtRisk,
+      miniStream: this.miniStream,
       streamFailure: this.flags.streamFailure ?? null,
       earlier: this.earlier,
       usedBase: this.usedBase,

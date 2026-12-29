@@ -227,7 +227,17 @@ public sealed class HostSettingsStore
 
     private static void Normalize(UiStreamSettings settings)
     {
+        // A number can be valid JSON but impossible for the stream launcher.
+        var defaults = new UiStreamSettings();
+        if (settings.Fps is < 10 or > 480) settings.Fps = defaults.Fps;
+        if (settings.BitrateKbps is < 500 or > 500000) settings.BitrateKbps = defaults.BitrateKbps;
+        if (settings.MinimumLatencyMs is < 0 or > 50) settings.MinimumLatencyMs = defaults.MinimumLatencyMs;
+        if (settings.CustomWidth <= 0) settings.CustomWidth = defaults.CustomWidth;
+        if (settings.CustomHeight <= 0) settings.CustomHeight = defaults.CustomHeight;
         settings.PacketSize = HostStreamSettingsMapper.NormalizePacketSize(settings.PacketSize);
+        settings.InstantReplaySeconds = settings.InstantReplaySeconds is 30 or 60 or 120
+            ? settings.InstantReplaySeconds
+            : 60;
     }
 
     private static bool PresetControlledFieldChanged(UiStreamSettings before, UiStreamSettings after)
@@ -338,6 +348,8 @@ public sealed class HostSettingsStore
         RecordSystemAudio = value.RecordSystemAudio,
         RecordMic = value.RecordMic,
         ScreenshotFormat = value.ScreenshotFormat,
+        InstantReplay = value.InstantReplay,
+        InstantReplaySeconds = value.InstantReplaySeconds,
         LeaveAction = value.LeaveAction,
         ClipboardSync = value.ClipboardSync,
         MicOn = value.MicOn

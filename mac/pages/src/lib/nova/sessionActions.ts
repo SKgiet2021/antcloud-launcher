@@ -10,6 +10,7 @@ function machineFields(): Array<string | null> {
     state.plan?.vmId,
     state.vmIp,
     state.snapshot?.vmIp,
+    state.snapshot?.onSince,
     state.machine?.ip,
   ].map((value) =>
     value == null || value === "" || value === "—" || value === "Unknown"

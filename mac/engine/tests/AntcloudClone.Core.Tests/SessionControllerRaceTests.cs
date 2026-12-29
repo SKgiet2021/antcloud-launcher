@@ -17,6 +17,39 @@ public class SessionControllerRaceTests
 
     private static TaskCompletionSource Gate() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    [Fact]
+    public async Task Review_quitting_while_start_renews_sign_in_cannot_start_the_PC_later()
+    {
+        var t = await SignedInAsync();
+        t.Api.RefreshStarted = Gate();
+        t.Api.RefreshGate = Gate();
+        var options = new StartSessionOptions { Settings = Settings };
+        var start = t.Controller.StartAsync(options);
+        await t.Api.RefreshStarted.Task.WaitAsync(Soon);
+        t.Controller.Shutdown();
+        t.Api.RefreshGate.SetResult();
+        await start.WaitAsync(Soon);
+        await t.Controller.StartAsync(options).WaitAsync(Soon);
+        Assert.Equal(0, t.Socket.ConnectCalls);
+        Assert.Equal(SessionState.Idle, t.State);
+    }
+
+    [Fact]
+    public async Task Review_saved_sign_in_cannot_hide_a_running_stream_or_start_it_twice()
+    {
+        var t = await new SessionSetup().StreamAsync();
+        try
+        {
+            await t.Controller.LoginWithRefreshAsync();
+            Assert.Equal(SessionState.Streaming, t.State);
+            Assert.False(t.Launcher.Process.HasExited);
+        }
+        finally
+        {
+            await t.Controller.StopAsync();
+        }
+    }
+
     /// <summary>Gives everything that is still under way the time to do harm.</summary>
     private static Task LetItSettleAsync() => Task.Delay(150);
 

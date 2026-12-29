@@ -91,6 +91,14 @@ struct ProtocolTests {
         #expect(try JSONDecoder().decode(String.self, from: literal) == json)
     }
 
+    @Test func windowIgnoresEmptyDisplaysDuringScreenRemoval() {
+        let lost = CGRect(x: 4100, y: 200, width: 1200, height: 740)
+        let main = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        #expect(WindowGeometry.constrained(lost, toVisibleFrames: [.zero, main])
+            == WindowGeometry.constrained(lost, toVisibleFrames: [main]))
+        #expect(WindowGeometry.constrained(lost, toVisibleFrames: [.zero]) == lost)
+    }
+
     @Test func windowReturnsToAVisibleScreen() {
         let screen = CGRect(x: 0, y: 0, width: 1512, height: 944)
         let inside = CGRect(x: 100, y: 80, width: 1180, height: 780)

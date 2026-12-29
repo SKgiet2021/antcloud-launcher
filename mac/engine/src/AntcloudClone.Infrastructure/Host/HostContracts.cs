@@ -41,6 +41,8 @@ public sealed class UiStreamSettings
     public bool AutoPair { get; set; } = true;
     public bool AutoFallback { get; set; } = true;
     public bool RecommendProfile { get; set; } = true;
+    /// <summary>Lowers the picture by itself for a while when the connection stays weak. Off: only offers.</summary>
+    public bool AutoQuality { get; set; }
     // UI preferences that live in the same persisted settings file.
     public bool OpenAtLogin { get; set; } = true;
     public bool Preflight { get; set; } = true;
@@ -53,6 +55,9 @@ public sealed class UiStreamSettings
     public bool RecordSystemAudio { get; set; } = true;
     public bool RecordMic { get; set; } = true;
     public string ScreenshotFormat { get; set; } = "PNG";
+    /// <summary>Save the last 30, 60 or 120 seconds of the stream from memory.</summary>
+    public bool InstantReplay { get; set; }
+    public int InstantReplaySeconds { get; set; } = 60;
     /// <summary>What Ctrl+F9 does to the VM: "Ask", "Keep" or "Stop".</summary>
     public string LeaveAction { get; set; } = "Ask";
     /// <summary>Two-way text clipboard sync with the VM agent.</summary>
@@ -137,6 +142,8 @@ public sealed class UiSessionSnapshot
     /// <summary>Last probe result, e.g. "all hosts busy".</summary>
     public string? QueueLastResult { get; set; }
     public int? TimeLeftMinutes { get; set; }
+    /// <summary>When the PC began booting, ISO-8601, or null while it is off.</summary>
+    public string? OnSince { get; set; }
     public string? Error { get; set; }
     public bool KeepAliveEnabled { get; set; }
     public bool ReconnectOffered { get; set; }
@@ -148,6 +155,10 @@ public sealed class UiSessionSnapshot
     public bool StartWaits { get; set; }
     /// <summary>Only the small hidden stream is holding the PC while it is kept on.</summary>
     public bool HoldIsSmall { get; set; }
+    /// <summary>No stream is open at all, not even a hidden one: only the app keeps the PC on.</summary>
+    public bool HoldHasNoStream { get; set; }
+    /// <summary>The stream window is the small floating watching window.</summary>
+    public bool MiniStream { get; set; }
     /// <summary>Why the last stream ended: no-video, weak-network, host, encoder, lost, unreachable or format.</summary>
     public string? StreamFailure { get; set; }
     public string? UpdatedAt { get; set; }
@@ -171,6 +182,20 @@ public sealed class UiStreamStatus
     public double? NetworkDropPercent { get; set; }
     public double? JitterDropPercent { get; set; }
     public double? DecodeTimeMs { get; set; }
+}
+
+public sealed class UiStreamQuality
+{
+    /// <summary>The connection stayed weak for 20 seconds and the user has not answered.</summary>
+    public bool Offer { get; set; }
+    /// <summary>This stream runs at a lowered bitrate until the next connect.</summary>
+    public bool Lowered { get; set; }
+    /// <summary>The lowered bitrate, or null when not lowered.</summary>
+    public int? BitrateKbps { get; set; }
+    /// <summary>The bitrate in the user's settings.</summary>
+    public int CeilingKbps { get; set; }
+    /// <summary>Recording is on, so the offer has no lowering button.</summary>
+    public bool Recording { get; set; }
 }
 
 public sealed class UiSessionRecord
@@ -304,6 +329,26 @@ public sealed class UiClipboardResult
     public string? Message { get; set; }
 }
 
+public sealed class UiScheduleState
+{
+    public bool Enabled { get; set; }
+    public string Mode { get; set; } = "once";
+    /// <summary>Local wall-clock time, HH:mm.</summary>
+    public string Time { get; set; } = "20:00";
+    /// <summary>Local date YYYY-MM-DD when Mode is "once".</summary>
+    public string? Date { get; set; }
+    /// <summary>Days of the week, 0 = Sunday through 6 = Saturday, when Mode is "weekly".</summary>
+    public int[] Days { get; set; } = Array.Empty<int>();
+    public int LeadMinutes { get; set; } = 10;
+    public int UnusedMinutes { get; set; } = 20;
+    /// <summary>ISO-8601 with local offset, null when off, ended or no day is picked.</summary>
+    public string? NextStartAt { get; set; }
+    /// <summary>ISO-8601 with local offset, null when off, ended or no day is picked.</summary>
+    public string? NextReadyAt { get; set; }
+    /// <summary>The PC that is on now was started by the timer and nobody has used it yet.</summary>
+    public bool StartedByTimer { get; set; }
+}
+
 public interface INovaEventSink
 {
     void Emit(string eventName, object? payload);
@@ -328,6 +373,10 @@ public interface INativeShell
     Task<UiClipboardResult> PasteClipboardAsync(string? text, CancellationToken ct = default);
     /// <summary>Shows a system notification. False when the system did not accept it.</summary>
     Task<bool> NotifyAsync(string kind, CancellationToken ct = default) => Task.FromResult(DesktopAlerts.Show(kind));
+
+    /// <summary>Shows a system notification with the given words. Falls back to the fixed words for the kind.</summary>
+    Task<bool> NotifyAsync(string kind, string title, string body, CancellationToken ct = default)
+        => NotifyAsync(kind, ct);
 }
 
 public sealed class NovaBridgeException : Exception

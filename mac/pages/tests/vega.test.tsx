@@ -84,6 +84,15 @@ describe("what Vega says by herself", () => {
     expect(labels(first)).toEqual(["Connect", "Stop PC"]);
   });
 
+  it("names a place in line only when Antcloud gave one", () => {
+    const waiting = (queuePosition: number) => insights(state({ snapshot: { state: "Starting", queuePosition } }), true)[0];
+    expect(said(waiting(3))).toContain("number 3 in line");
+    // -1: every PC is in use, but nobody said how long the line is.
+    expect(waiting(-1).title).toBe("Every PC is in use");
+    expect(said(waiting(-1))).not.toMatch(/-1|number/);
+    expect(labels(waiting(-1))).toEqual(["Cancel start"]);
+  });
+
   it("judges an open stream by its own numbers", () => {
     const open = (stream: object) => insights(state({ snapshot: { state: "Streaming" }, stream: stream as never }), true)[0];
     expect(open({ latencyMs: 40, decodingFps: 60, networkDropPercent: 0 }).title).toBe("Your stream runs well");

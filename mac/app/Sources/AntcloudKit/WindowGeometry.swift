@@ -14,7 +14,7 @@ public enum WindowGeometry {
 
         var best: CGRect?
         var bestArea: CGFloat = -1
-        for visible in visibleFrames {
+        for visible in visibleFrames where !visible.isEmpty {
             let intersection = frame.intersection(visible)
             let area = intersection.isNull ? 0 : intersection.width * intersection.height
             if area > bestArea {

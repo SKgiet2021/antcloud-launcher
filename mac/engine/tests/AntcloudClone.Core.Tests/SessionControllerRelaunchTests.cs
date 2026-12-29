@@ -143,7 +143,7 @@ public class SessionControllerRelaunchTests
 
         var gate = GateHoldVideoWait(harness.Clock);
         harness.Launcher.Process.Exit();
-        await Wait.UntilAsync(() => harness.Launcher.LaunchCalls == 3);
+        await Wait.UntilAsync(() => harness.Launcher.LaunchCalls == 3 && harness.Launcher.Process.IsHeard);
         harness.Launcher.Process.EmitLine("00:00:14 - SDL Info (0): Video stream is 1920x1080x60");
         gate.TrySetResult();
         harness.Clock.DelayHandler = null;

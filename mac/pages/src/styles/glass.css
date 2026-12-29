@@ -31,19 +31,27 @@
   --lg-menu-fill: var(--glass-panel);
 }
 
-/* ——— ambient board light ———
-   Glass needs something behind it: a neutral light-shift at the top edge and
-   lower corner gives the veils depth on every screen without turning into a
-   chromatic glow. */
-.nova-viewport::before,
-.nova-frame::before {
-  content: "";
+/* ——— the sky ———
+   Glass needs something behind it. One picture fills the whole window, from the
+   title bar to the bottom edge, and the pages stand on it (Sky.tsx). */
+.sky,
+.sky canvas {
   position: absolute;
   inset: 0;
+  width: 100%;
+  height: 100%;
   pointer-events: none;
-  background:
-    radial-gradient(1100px 760px at 78% -10%, var(--ground), transparent 68%),
-    radial-gradient(900px 640px at -8% 112%, var(--ground), transparent 64%);
+}
+.sky-stars,
+.sky-planet {
+  transition: opacity var(--dur-in) var(--ease-out);
+}
+/* Pages for reading have a line of words at the bottom: quiet stars, no planet. */
+.nova-viewport:has(.scr-foot, .set-summary, .ctl-foot) .sky-stars {
+  opacity: 0.4;
+}
+.nova-viewport:has(.scr-foot, .set-summary, .ctl-foot) .sky-planet {
+  opacity: 0;
 }
 
 /* ——— hero glass: refraction surfaces (via <Glass/>) ——— */

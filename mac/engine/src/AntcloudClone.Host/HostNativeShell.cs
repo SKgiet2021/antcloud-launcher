@@ -81,6 +81,11 @@ public sealed class HostNativeShell : INativeShell
             return false;
         }
 
+        return await NotifyAsync(kind, title, body, ct).ConfigureAwait(false);
+    }
+
+    public async Task<bool> NotifyAsync(string kind, string title, string body, CancellationToken ct = default)
+    {
         try
         {
             var result = await _callHost("notify", new { title, body, kind }, ct).ConfigureAwait(false);
@@ -103,6 +108,7 @@ public sealed class HostNativeShell : INativeShell
         "failed" => ("Your PC didn't start", "Open Antcloud to try again."),
         "lost" => ("Stream interrupted", "Open Antcloud to see what happened."),
         "done" => ("Recording saved", "It is in the Antcloud folder in Movies."),
+        "turnoff" => ("Downloads finished", "Your PC turns off in 2 minutes. Open Antcloud to keep it on."),
         "test" => ("Notifications work", "This is how Antcloud tells you things while you do something else."),
         _ => null
     };

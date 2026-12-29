@@ -243,6 +243,18 @@ public sealed class GameTests : IDisposable
         await Until(() => games.Current.Helper == "ready");
     }
 
+    // The connection can break in the middle of the list, not only before it.
+    [Fact]
+    public async Task A_list_that_breaks_off_is_read_again()
+    {
+        _link.Broken = new HttpIOException(HttpRequestError.ResponseEnded);
+        var games = Create();
+        games.OnState(SessionState.Streaming);
+        await Until(() => _link.Lists > 0);
+        _link.Broken = null;
+        await Until(() => games.Current.Games.Count == 3);
+    }
+
     [Fact]
     public async Task A_picture_name_from_the_other_pc_cannot_leave_the_folder()
     {
@@ -305,9 +317,159 @@ public sealed class GameTests : IDisposable
         launcher.Process.EmitLine("Received first video packet");
         await Until(() => _link.Opened.SequenceEqual([Cs.Id]));
         await Until(() => launcher.Process.Notes.Contains("Opening Counter-Strike 2"));
+        await Until(() => launcher.Process.MouseFreeCalls.Count == 1);
+        Assert.Equal(new[] { true }, launcher.Process.MouseFreeCalls);
 
         var art = await bridge.InvokeAsync("games.art", JsonSerializer.SerializeToElement(new { id = Cs.Id }));
         Assert.StartsWith("data:image/jpeg;base64,", (string)art!.GetType().GetProperty("data")!.GetValue(art)!);
+    }
+
+    [Fact]
+    public async Task Game_settings_are_saved_by_id_and_survive_a_restart()
+    {
+        _link.Games = [Cs, Dota with { Name = Cs.Name }, Chrome];
+        var games = await CreateWithGames();
+        var first = new GameOverrides
+        {
+            Resolution = ResolutionTier.P720,
+            Fps = 90,
+            BitrateKbps = 25000,
+            Mouse = GameMouseMode.Locked
+        };
+        var second = new GameOverrides { Mouse = GameMouseMode.Free };
+
+        games.SetSettings(Cs.Id, first);
+        games.SetSettings(Dota.Id, second);
+
+        Assert.Equal(first, games.OverridesFor(Cs.Id));
+        Assert.Equal(second, games.OverridesFor(Dota.Id));
+        var shownFirst = games.Current.Games.Single(game => game.Id == Cs.Id).Settings;
+        Assert.Equal(new UiGameSettings("P720", 90, 25000, "locked"), shownFirst);
+        Assert.Equal(new UiGameSettings(null, null, null, "free"),
+            games.Current.Games.Single(game => game.Id == Dota.Id).Settings);
+
+        var reopened = Create();
+        Assert.Equal(first, reopened.OverridesFor(Cs.Id));
+        Assert.Equal(second, reopened.OverridesFor(Dota.Id));
+        Assert.Null(reopened.OverridesFor(Chrome.Id));
+    }
+
+    [Fact]
+    public async Task Same_as_always_removes_only_that_games_settings()
+    {
+        var games = await CreateWithGames();
+        games.SetSettings(Cs.Id, new GameOverrides { Fps = 120 });
+        games.SetSettings(Dota.Id, new GameOverrides { Resolution = ResolutionTier.P1440 });
+
+        games.SetSettings(Cs.Id, new GameOverrides());
+
+        Assert.Null(games.OverridesFor(Cs.Id));
+        Assert.Equal(new GameOverrides { Resolution = ResolutionTier.P1440 }, games.OverridesFor(Dota.Id));
+        Assert.Null(Create().OverridesFor(Cs.Id));
+    }
+
+    [Fact]
+    public async Task Settings_for_an_unknown_or_invalid_game_are_refused()
+    {
+        var games = await CreateWithGames();
+
+        var missing = Assert.Throws<NovaBridgeException>(() =>
+            games.SetSettings("steam:999", new GameOverrides { Fps = 60 }));
+        Assert.Equal("gameMissing", missing.Code);
+        Assert.Equal("This game is not on your cloud PC any more.", missing.Message);
+
+        var invalid = Assert.Throws<NovaBridgeException>(() =>
+            games.SetSettings(Cs.Id, new GameOverrides { Fps = 75 }));
+        Assert.Equal("gameSettingsInvalid", invalid.Code);
+        Assert.Equal("Those settings for this game are not valid.", invalid.Message);
+        Assert.Null(games.OverridesFor(Cs.Id));
+    }
+
+    [Fact]
+    public async Task A_settings_save_that_fails_keeps_the_old_choice_and_says_why()
+    {
+        var games = await CreateWithGames();
+        var old = new GameOverrides { Fps = 60 };
+        games.SetSettings(Cs.Id, old);
+        var file = Path.Combine(_directory, "games.json");
+        File.Delete(file);
+        Directory.CreateDirectory(file);
+
+        var error = Assert.Throws<NovaBridgeException>(() =>
+            games.SetSettings(Cs.Id, new GameOverrides { Mouse = GameMouseMode.Free }));
+
+        Assert.Equal("gameSettingsNotSaved", error.Code);
+        Assert.Equal("Your changes could not be saved. Check that your disk has space, then try again.", error.Message);
+        Assert.Equal(old, games.OverridesFor(Cs.Id));
+    }
+
+    [Fact]
+    public void Pictures_and_frame_rates_from_a_damaged_file_are_ignored_on_load()
+    {
+        Directory.CreateDirectory(_directory);
+        File.WriteAllText(Path.Combine(_directory, "games.json"), """
+            {
+              "games": [{ "id": "steam:730", "name": "Counter-Strike 2", "source": "steam" }],
+              "settings": {
+                "steam:730": { "resolution": 1, "fps": 75, "bitrateKbps": 20000, "mouse": 1 }
+              }
+            }
+            """);
+
+        var games = Create();
+
+        Assert.Equal(new GameOverrides { Resolution = ResolutionTier.P720, BitrateKbps = 20000, Mouse = GameMouseMode.Free },
+            games.OverridesFor("steam:730"));
+    }
+
+    [Fact]
+    public async Task The_active_game_is_set_when_opened_and_cleared_when_the_stream_ends()
+    {
+        var games = await CreateWithGames();
+        string? announced = null;
+        games.GameOpened = id =>
+        {
+            announced = id;
+            return Task.CompletedTask;
+        };
+        games.OnState(SessionState.Streaming);
+
+        games.Play(Cs.Id);
+        await Until(() => games.Current.Active?.Id == Cs.Id && games.Current.Pending is null);
+
+        Assert.Equal(Cs.Id, announced);
+        Assert.Equal(Cs.Name, games.Current.Active?.Name);
+
+        _link.Result = GameOpenResult.Missing;
+        games.Play(Dota.Id);
+        await Until(() => games.Current.Pending is null);
+        Assert.Equal(Cs.Id, games.Current.Active?.Id);
+
+        games.OnState(SessionState.KeepAlive);
+        Assert.Null(games.Current.Active);
+        games.OnState(SessionState.Streaming);
+        games.OnState(SessionState.Idle);
+        Assert.Null(games.Current.Active);
+    }
+
+    [Fact]
+    public async Task A_game_that_did_not_open_never_becomes_active()
+    {
+        var games = await CreateWithGames();
+        var announced = 0;
+        games.GameOpened = _ =>
+        {
+            announced++;
+            return Task.CompletedTask;
+        };
+        games.OnState(SessionState.Streaming);
+        _link.Result = GameOpenResult.Failed;
+
+        games.Play(Cs.Id);
+        await Until(() => games.Current.Pending is null);
+
+        Assert.Null(games.Current.Active);
+        Assert.Equal(0, announced);
     }
 
     private static HttpResponseMessage Answer(HttpStatusCode code, string body)
@@ -332,7 +494,15 @@ public sealed class GameTests : IDisposable
         public GameOpenResult Result { get; set; } = GameOpenResult.Opened;
         public ConcurrentQueue<string> Opened { get; } = new();
 
-        public Task<IReadOnlyList<Game>> ListAsync(CancellationToken ct) => Answer(() => Games);
+        public Exception? Broken { get; set; }
+        public int Lists { get; private set; }
+
+        public Task<IReadOnlyList<Game>> ListAsync(CancellationToken ct)
+        {
+            Lists++;
+            return Broken is { } broken ? Task.FromException<IReadOnlyList<Game>>(broken) : Answer(() => Games);
+        }
+
         public Task<byte[]?> ArtAsync(string id, CancellationToken ct) => Answer<byte[]?>(() => Picture);
 
         public Task<GameOpenResult> OpenAsync(string id, CancellationToken ct) => Answer(() =>

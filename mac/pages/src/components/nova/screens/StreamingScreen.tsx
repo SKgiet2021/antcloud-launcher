@@ -8,6 +8,8 @@ import { ScreenShell, Btn, Sparkline, Dot, KeyCap } from "../ui";
 import { TimeOdometer } from "../Odometer";
 import { MicSwitch } from "../MicSwitch";
 import { Recorder } from "../Recorder";
+import { DownloadGuard } from "../DownloadGuard";
+import { FileTray } from "../FileTray";
 import { StreamShortcuts } from "../Shortcuts";
 import { SecondDisplayPilot } from "../SecondDisplayPilot";
 import { codecLabel, fmtBitrate, fmtClock, fmtDur, resetText } from "@/lib/nova/format";
@@ -33,9 +35,33 @@ export function StreamingScreen() {
   const [statsOn, setStatsOn] = useState(true);
   const [fallbackDismissed, setFallbackDismissed] = useState(false);
   const [fallbackApplied, setFallbackApplied] = useState(false);
+  const [qualityBusy, setQualityBusy] = useState(false);
   const s = n.stream;
+  const q = n.quality;
   const lowFuel = n.remaining < n.reserveMinutes;
   const presetPending = useRef(false);
+
+  const answerQuality = useCallback(
+    async (accept: boolean) => {
+      if (!nova.lowerQuality || qualityBusy) return;
+      setQualityBusy(true);
+      try {
+        const state = await nova.lowerQuality(accept);
+        if (accept) {
+          if (state?.lowered) {
+            toast.ok("Picture quality lowered", "The stream window opens again in a few seconds.");
+          } else {
+            toast.error("The picture was not lowered", "The stream is unchanged.");
+          }
+        }
+      } catch (error) {
+        if (accept) toast.error("The picture was not lowered", failureText(error, "The stream is unchanged."));
+      } finally {
+        setQualityBusy(false);
+      }
+    },
+    [qualityBusy],
+  );
 
   const applyBalanced = useCallback(async (): Promise<boolean> => {
     if (presetPending.current) return false;
@@ -165,6 +191,7 @@ export function StreamingScreen() {
           </div>
 
           <MicSwitch />
+          <DownloadGuard />
           <SecondDisplayPilot enabled />
 
           {loss >= 2 && overkill && n.settings.autoFallback && !fallbackDismissed && (
@@ -190,6 +217,35 @@ export function StreamingScreen() {
               </Btn>
               <Btn variant="ghost" className="btn-sm" onClick={() => setFallbackDismissed(true)}>
                 Keep current
+              </Btn>
+            </div>
+          )}
+
+          {q?.offer && (
+            <div className="banner banner-update stream-offer" role="status">
+              <span className="banner-title">The connection is weak</span>
+              <span className="banner-body">
+                {q.recording
+                  ? "Lowering the picture stops the recording. Stop recording to lower it."
+                  : "Lower the picture quality for this stream? The stream window closes and opens again."}
+              </span>
+              {!q.recording && (
+                <Btn
+                  variant="quiet"
+                  className="btn-sm"
+                  disabled={qualityBusy}
+                  onClick={() => void answerQuality(true)}
+                >
+                  Lower the picture quality
+                </Btn>
+              )}
+              <Btn
+                variant="ghost"
+                className="btn-sm"
+                disabled={qualityBusy}
+                onClick={() => void answerQuality(false)}
+              >
+                Keep it as it is
               </Btn>
             </div>
           )}
@@ -230,7 +286,11 @@ export function StreamingScreen() {
                 />
                 <HistorySpark
                   title="Data rate, last 2 minutes"
-                  note={`set to ${fmtBitrate(n.settings.bitrateKbps)}`}
+                  note={
+                    q?.lowered && q.bitrateKbps != null
+                      ? `using ${fmtBitrate(q.bitrateKbps)} for this stream`
+                      : `set to ${fmtBitrate(n.settings.bitrateKbps)}`
+                  }
                   values={n.bitrateHistory}
                 />
               </div>
@@ -242,6 +302,7 @@ export function StreamingScreen() {
           )}
 
           {!n.demo && <Recorder />}
+          <FileTray />
 
           <div>
             <p className="stream-sec-title">Send text to your PC</p>

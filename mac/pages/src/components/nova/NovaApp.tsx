@@ -15,6 +15,8 @@ import { DevPanel } from "./DevPanel";
 import { StartupUpdateNotice } from "./UpdateNotice";
 import { MotionLayer } from "./MotionLayer";
 import { NativeCommands } from "./NativeCommands";
+import { NativeVega } from "./NativeVega";
+import { FileDrop } from "./FileDrop";
 import { GlobalLayer } from "./GlobalLayer";
 import { nova, toast, useNova, useNovaEvents } from "@/lib/nova/useNova";
 import { setConnectivityOverride } from "@/lib/nova/connectivity";
@@ -176,7 +178,12 @@ function RuntimeToasts() {
         toast.ok("You can start your PC again");
         break;
       case "boot-done":
-        toast.ok("Your PC is ready", "Connect now, or it turns itself off after a short while.");
+        toast.ok(
+          "Your PC is ready",
+          nova.state.schedule?.startedByTimer
+            ? "It waits for you, and turns off later if you don't connect."
+            : "Connect now, or it turns itself off after a short while.",
+        );
         break;
       case "stream-started":
         toast.ok("Connected", "The stream has its own window.");
@@ -270,6 +277,7 @@ export default function NovaApp() {
       <HashRouter>
       <NativeBackBridge />
       <NativeCommands />
+      <NativeVega />
       <QueryFlags />
       <AutoNav />
       <RuntimeToasts />
@@ -310,6 +318,7 @@ export default function NovaApp() {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
         <Chrome />
+        <FileDrop />
       </Frame>
       <StartupUpdateNotice />
       <DevPanel />

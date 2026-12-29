@@ -22,6 +22,7 @@ public struct MenuState: Equatable, Sendable {
     public var kept = false
     public var recording = Recording.idle
     public var microphone = false
+    public var mini = false
 
     public init() {}
 
@@ -34,6 +35,7 @@ public struct MenuState: Equatable, Sendable {
         kept = payload["kept"]?.boolValue ?? false
         recording = payload["recording"]?.stringValue.flatMap(Recording.init(rawValue:)) ?? .idle
         microphone = payload["microphone"]?.boolValue ?? false
+        mini = payload["mini"]?.boolValue ?? false
     }
 
     public func allows(_ command: MenuCommand) -> Bool {
@@ -44,7 +46,8 @@ public struct MenuState: Equatable, Sendable {
         case .showStream: streaming || kept
         case .record: (streaming && recording != .finalizing) || recording == .recording || recording == .paused
         case .pause: recording == .recording || recording == .paused
-        case .screenshot, .sendClipboard: streaming
+        case .screenshot, .saveReplay, .sendClipboard: streaming
+        case .smallStream: streaming && !kept
         case .microphone, .vega: signedIn
         case .shortcuts, .legal: true
         }
@@ -67,6 +70,8 @@ public enum MenuCommand: String, CaseIterable, Sendable {
     case speedTest = "speedtest"
     case showStream = "return"
     case sendClipboard = "send-clipboard"
+    case smallStream = "small-stream"
+    case saveReplay = "save-replay"
 
     public var title: String {
         switch self {
@@ -83,6 +88,8 @@ public enum MenuCommand: String, CaseIterable, Sendable {
         case .screenshot: "Take Screenshot"
         case .microphone: "Microphone"
         case .sendClipboard: "Type Clipboard Text on PC"
+        case .smallStream: "Small Stream"
+        case .saveReplay: "Save Instant Replay"
         case .vega: "Ask Vega"
         case .shortcuts: "Keyboard Shortcuts"
         case .legal: "Terms and Legal"
@@ -93,7 +100,7 @@ public enum MenuCommand: String, CaseIterable, Sendable {
     public var needsWindow: Bool {
         switch self {
         case .home, .history, .speedTest, .settings, .logs, .start, .stop, .vega, .shortcuts, .legal: true
-        case .showStream, .record, .pause, .screenshot, .microphone, .sendClipboard: false
+        case .showStream, .record, .pause, .screenshot, .saveReplay, .microphone, .sendClipboard, .smallStream: false
         }
     }
 }

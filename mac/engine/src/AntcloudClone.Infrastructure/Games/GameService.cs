@@ -5,13 +5,17 @@ using AntcloudClone.Infrastructure.Host;
 
 namespace AntcloudClone.Infrastructure.Games;
 
-public sealed record UiGame(string Id, string Name, string Source, string? Art, string? Shape, long LastPlayed, bool Shown);
+public sealed record UiGameSettings(string? Resolution, int? Fps, int? BitrateKbps, string? Mouse);
+
+public sealed record UiGame(string Id, string Name, string Source, string? Art, string? Shape, long LastPlayed, bool Shown,
+    UiGameSettings Settings);
 
 /// <param name="Name">The game that opens by itself once the stream is there.</param>
 public sealed record UiPendingGame(string Id, string Name);
 
 /// <param name="Helper">"unknown", "ready", or "old" when the cloud PC's helper has no game list yet.</param>
-public sealed record UiGames(string Helper, IReadOnlyList<UiGame> Games, UiPendingGame? Pending);
+/// <param name="Active">The game the running stream is playing through this list.</param>
+public sealed record UiGames(string Helper, IReadOnlyList<UiGame> Games, UiPendingGame? Pending, UiPendingGame? Active);
 
 /// <summary>
 /// The games on the cloud PC and the one-click start: start the PC, connect, and open the
@@ -32,6 +36,7 @@ public sealed class GameService : IDisposable
     private string _helper = "unknown";
     private SessionState _state;
     private Pending? _pending;
+    private UiPendingGame? _active;
     private CancellationTokenSource? _syncing;
 
     public GameService(IGameLink link, GameStore store, IClock clock, TimeSpan? retry = null,
@@ -66,6 +71,39 @@ public sealed class GameService : IDisposable
     /// <summary>Shows a short text on top of the stream. Set by the bridge.</summary>
     public Action<string> Note { get; set; } = _ => { };
 
+    /// <summary>Called after a game opened in a running stream. Set by the bridge.</summary>
+    public Func<string, Task> GameOpened { get; set; } = _ => Task.CompletedTask;
+
+    public string? PendingId
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _pending?.Game.Id;
+            }
+        }
+    }
+
+    public string? ActiveId
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _active?.Id;
+            }
+        }
+    }
+
+    public GameOverrides? OverridesFor(string id)
+    {
+        lock (_gate)
+        {
+            return _contents.Settings.GetValueOrDefault(id);
+        }
+    }
+
     public UiGames Current
     {
         get
@@ -99,6 +137,52 @@ public sealed class GameService : IDisposable
 
             _contents.Shown[id] = shown;
             _store.Save(_contents);
+        }
+
+        RaiseChanged();
+    }
+
+    public void SetSettings(string id, GameOverrides settings)
+    {
+        if (!settings.IsValid)
+        {
+            throw new NovaBridgeException("gameSettingsInvalid", "Those settings for this game are not valid.");
+        }
+
+        lock (_gate)
+        {
+            if (Find(id) is null)
+            {
+                throw new NovaBridgeException("gameMissing", "This game is not on your cloud PC any more.");
+            }
+
+            var had = _contents.Settings.TryGetValue(id, out var previous);
+            if (settings.IsEmpty)
+            {
+                _contents.Settings.Remove(id);
+            }
+            else
+            {
+                _contents.Settings[id] = settings;
+            }
+
+            try
+            {
+                _store.SaveRequired(_contents);
+            }
+            catch
+            {
+                if (had)
+                {
+                    _contents.Settings[id] = previous!;
+                }
+                else
+                {
+                    _contents.Settings.Remove(id);
+                }
+
+                throw;
+            }
         }
 
         RaiseChanged();
@@ -144,6 +228,7 @@ public sealed class GameService : IDisposable
     public void OnState(SessionState state)
     {
         var dropped = false;
+        var activeCleared = false;
         Pending? thrownBack = null;
         lock (_gate)
         {
@@ -153,6 +238,12 @@ public sealed class GameService : IDisposable
             }
 
             _state = state;
+            if (state != SessionState.Streaming && _active is not null)
+            {
+                _active = null;
+                activeCleared = true;
+            }
+
             if (_pending is not null)
             {
                 var over = state is SessionState.Idle or SessionState.Cooldown or SessionState.Error or SessionState.LoggedOut;
@@ -191,7 +282,7 @@ public sealed class GameService : IDisposable
             }
         }
 
-        if (dropped)
+        if (dropped || activeCleared)
         {
             RaiseChanged();
         }
@@ -303,12 +394,18 @@ public sealed class GameService : IDisposable
                 if (result is not null)
                 {
                     _log?.Invoke($"{pending.Game.Id}: {result}");
+                    var activeSet = false;
                     if (result == GameOpenResult.Opened)
                     {
                         lock (_gate)
                         {
                             _contents.Opened[pending.Game.Id] = _clock.UtcNow.ToUnixTimeSeconds();
                             _store.Save(_contents);
+                            if (_state == SessionState.Streaming)
+                            {
+                                _active = new UiPendingGame(pending.Game.Id, pending.Game.Name);
+                                activeSet = true;
+                            }
                         }
                     }
 
@@ -318,6 +415,18 @@ public sealed class GameService : IDisposable
                         GameOpenResult.Missing => $"{name} is not on this PC any more",
                         _ => $"{name} did not open. Start it here yourself."
                     });
+                    if (activeSet)
+                    {
+                        try
+                        {
+                            await GameOpened(pending.Game.Id);
+                        }
+                        catch (Exception ex)
+                        {
+                            _log?.Invoke("could not apply the mouse setting: " + ex.Message);
+                        }
+                    }
+
                     Finish(pending);
                     return;
                 }
@@ -370,7 +479,7 @@ public sealed class GameService : IDisposable
                     await Task.Delay(_refresh, ct);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested &&
-                                           ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
+                                           ex is HttpRequestException or IOException or TaskCanceledException or System.Text.Json.JsonException)
                 {
                     refused = _link.IsConnected ? refused + 1 : 0;
                     if (refused == 3)
@@ -465,11 +574,28 @@ public sealed class GameService : IDisposable
         _contents.Games
             .Select(game => new UiGame(game.Id, game.Name, game.Source,
                 _store.HasArt(game) ? game.Art : null, game.Shape,
-                Math.Max(game.LastPlayed, _contents.Opened.GetValueOrDefault(game.Id)), IsShown(game)))
+                Math.Max(game.LastPlayed, _contents.Opened.GetValueOrDefault(game.Id)), IsShown(game),
+                DescribeSettings(_contents.Settings.GetValueOrDefault(game.Id))))
             .OrderByDescending(game => game.LastPlayed)
             .ThenBy(game => game.Name, StringComparer.CurrentCultureIgnoreCase)
             .ToList(),
-        _pending is null ? null : new UiPendingGame(_pending.Game.Id, _pending.Game.Name));
+        _pending is null ? null : new UiPendingGame(_pending.Game.Id, _pending.Game.Name),
+        _active);
+
+    private static UiGameSettings DescribeSettings(GameOverrides? overrides)
+    {
+        var value = overrides ?? new GameOverrides();
+        return new UiGameSettings(
+            value.Resolution?.ToString(),
+            value.Fps,
+            value.BitrateKbps,
+            value.Mouse switch
+            {
+                GameMouseMode.Free => "free",
+                GameMouseMode.Locked => "locked",
+                _ => null
+            });
+    }
 
     private void RaiseChanged() => Changed?.Invoke(this, Current);
 }

@@ -112,6 +112,28 @@ void SdlInputHandler::sendGamepadState(GamepadState* state)
                                rsY);
 }
 
+void SdlInputHandler::releaseAllGamepads()
+{
+    for (GamepadState& state : m_GamepadState) {
+        if (state.controller == nullptr) {
+            continue;
+        }
+
+        state.buttons = 0;
+        state.lsX = state.lsY = state.rsX = state.rsY = 0;
+        state.lt = state.rt = 0;
+        state.lastStartDownTime = 0;
+    }
+
+    // Only now: with one controller for all, each message carries what every gamepad holds
+    for (GamepadState& state : m_GamepadState) {
+        // In mouse mode the PC does not know it as a gamepad
+        if (state.controller != nullptr && state.mouseEmulationTimer == 0) {
+            sendGamepadState(&state);
+        }
+    }
+}
+
 void SdlInputHandler::sendGamepadBatteryState(GamepadState* state, SDL_JoystickPowerLevel level)
 {
     uint8_t batteryPercentage;
@@ -164,8 +186,8 @@ static void releaseMouseButtons()
 Uint32 SdlInputHandler::mouseEmulationTimerCallback(Uint32 interval, void *param)
 {
 #ifdef Q_OS_DARWIN
-    // A hidden window must not feed mouse motion to the remote PC.
-    if (!Session::isStreamVisible()) {
+    // A hidden window or the small watching window must not feed mouse motion to the remote PC.
+    if (!Session::isStreamVisible() || Session::isMiniStream()) {
         return interval;
     }
 #endif
@@ -342,7 +364,8 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
         state->buttons &= ~k_ButtonMap[event->button];
 
         if (event->button == SDL_CONTROLLER_BUTTON_START) {
-            if (SDL_GetTicks() - state->lastStartDownTime > MOUSE_EMULATION_LONG_PRESS_TIME) {
+            if (state->lastStartDownTime != 0 &&
+                    SDL_GetTicks() - state->lastStartDownTime > MOUSE_EMULATION_LONG_PRESS_TIME) {
                 if (state->mouseEmulationTimer != 0) {
                     SDL_RemoveTimer(state->mouseEmulationTimer);
                     state->mouseEmulationTimer = 0;
@@ -389,6 +412,11 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
     if (state->buttons == (PLAY_FLAG | BACK_FLAG | LB_FLAG | RB_FLAG) && qgetenv("NO_GAMEPAD_QUIT") != "1") {
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Detected quit gamepad button combo");
+
+        // The stream may go on hidden. Letting go of these one by one must not
+        // press the others again, nor count as a long press for the mouse mode.
+        state->buttons = 0;
+        state->lastStartDownTime = 0;
 
         leaveStream();
 

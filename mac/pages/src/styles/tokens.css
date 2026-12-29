@@ -8,14 +8,14 @@
 :root {
   color-scheme: dark;
 
-  /* Neutral dark surfaces, tinted toward the mint hue (183) at very low chroma. */
-  --board: oklch(0.142 0.006 183);
-  --ground: oklch(0.178 0.007 183);
-  --plate: oklch(0.205 0.008 183);
-  --plate-2: oklch(0.238 0.009 183);
-  --plate-3: oklch(0.29 0.01 183);
-  --rule-faint: oklch(0.255 0.009 183);
-  --rule: oklch(0.335 0.011 183);
+  /* Dark surfaces, tinted toward the night blue of the sky behind them. */
+  --board: oklch(0.142 0.02 255);
+  --ground: oklch(0.178 0.02 255);
+  --plate: oklch(0.205 0.02 255);
+  --plate-2: oklch(0.238 0.02 255);
+  --plate-3: oklch(0.29 0.02 255);
+  --rule-faint: oklch(0.255 0.02 255);
+  --rule: oklch(0.335 0.02 255);
   --ink: oklch(0.955 0.005 183);
   --ink-2: oklch(0.83 0.008 183);
   --ink-3: oklch(0.78 0.012 183);
@@ -44,10 +44,29 @@
   /* Liquid Glass chrome layer — translucent takes on the surfaces.
      The glass is the chrome, never the content: floating panels, veils on
      controls. Content plates and tables stay solid. */
-  --glass-veil: oklch(0.235 0.009 183 / 0.5);
-  --glass-panel: oklch(0.2 0.008 183 / 0.62);
-  --glass-hero: oklch(0.178 0.007 183 / 0.55);
+  --glass-veil: oklch(0.255 0.022 255 / 0.5);
+  --glass-panel: oklch(0.21 0.022 255 / 0.62);
+  --glass-hero: oklch(0.19 0.022 255 / 0.55);
   --glass-amber: oklch(0.34 0.055 70 / 0.52);
+
+  /* The sky behind every page, in the colours of the widget. Kept dark enough
+     for the quietest text to read on it. */
+  --sky-night: #060b14;
+  --sky-blue: #0c1026;
+  --sky-deep: #07211f;
+  --sky-violet: #5b3fd0;
+  --sky-teal: #2aa595;
+  --sky-coral: #c9474f;
+  --sky-star: #e6faf5;
+  --sky-ring: #855f25;
+  --planet-1: #7d5985;
+  --planet-2: #593c86;
+  --planet-3: #382468;
+  --planet-4: #171037;
+  --planet-hot-1: #956451;
+  --planet-hot-2: #883b38;
+  --planet-hot-3: #591e2b;
+  --planet-hot-4: #280d1b;
 
   --ff-display: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
   --ff-body: 'Inter', ui-sans-serif, system-ui, sans-serif;
@@ -146,7 +165,6 @@
   height: 900px;
   overflow: hidden;
   isolation: isolate;
-  background: var(--ground);
   color: var(--ink);
   font-family: var(--ff-body);
   font-size: 15px;

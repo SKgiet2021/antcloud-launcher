@@ -24,6 +24,9 @@ public sealed record SessionControllerOptions
     /// <summary>How long a replacement hold client may go without reporting video before it is replaced.</summary>
     public TimeSpan HoldVideoStartTimeout { get; init; } = TimeSpan.FromSeconds(15);
 
+    /// <summary>The longest a replacement hold client may take from its start to report video, however many new startup steps it logs.</summary>
+    public TimeSpan HoldVideoStartLimit { get; init; } = TimeSpan.FromSeconds(45);
+
     /// <summary>
     /// Crash-loop guard for the background hold client. At most
     /// <see cref="HoldClientLaunchMaxPerWindow"/> hold-client launches are
@@ -102,6 +105,18 @@ public sealed record SessionControllerOptions
     {
         TimeSpan.FromSeconds(30)
     };
+
+    /// <summary>When and by how much Auto quality lowers the picture.</summary>
+    public AutoQualityOptions AutoQuality { get; init; } = new();
+
+    /// <summary>How long the note in front of a quality change shows before the stream window closes.</summary>
+    public TimeSpan QualityNoteLead { get; init; } = TimeSpan.FromSeconds(1.5);
+
+    /// <summary>Wait before the one more try at opening the lowered stream.</summary>
+    public TimeSpan QualityRetryDelay { get; init; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>How the in-stream key for lowering the picture is written in notes.</summary>
+    public string QualityKeyLabel { get; init; } = "Control-Option-Shift-T";
 }
 
 public static class StreamSettingsFormatter

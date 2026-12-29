@@ -1,6 +1,7 @@
 using System.Net;
 using AntcloudClone.Core.Contracts;
 using AntcloudClone.Infrastructure.Api;
+using AntcloudClone.Infrastructure.Host;
 using AntcloudClone.TestSupport;
 
 namespace AntcloudClone.Integration.Tests;
@@ -150,5 +151,67 @@ public class AntcloudApiClientTests
         Assert.False(maintenance.Active);
         Assert.True(maintenance.PartialActive);
         Assert.Equal("Partial", maintenance.Message);
+    }
+
+    public static TheoryData<string, string> AnswersOfSomebodyElse()
+    {
+        var data = new TheoryData<string, string>();
+        foreach (var call in new[] { "refresh", "me", "login", "code", "sendCode", "vmIp", "time" })
+        {
+            foreach (var body in new[] { "<!DOCTYPE html><title>Back soon</title>", "", "null", "[]" })
+            {
+                data.Add(call, body);
+            }
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(AnswersOfSomebodyElse))]
+    public async Task A_web_page_or_nothing_instead_of_an_answer_is_trouble_at_the_server(string call, string body)
+    {
+        var (client, handler) = Create();
+        handler.Handler = _ => HttpResponses.Json(body);
+
+        var error = await Assert.ThrowsAsync<AntcloudApiException>(() => call switch
+        {
+            "refresh" => client.RefreshAsync("refresh-1"),
+            "me" => client.GetMeAsync("access-1"),
+            "login" => client.LoginAsync("a@b.com", "secret"),
+            "code" => client.LoginWithOtpAsync("+919999999999", "123456"),
+            "sendCode" => client.SendOtpAsync("+919999999999"),
+            "vmIp" => client.GetVmIpAsync("access-1"),
+            _ => (Task)client.GetRealtimeAsync()
+        });
+
+        // The sign-in page takes "invalid" for a wrong password, and "token" for an expired sign-in.
+        Assert.Contains("(HTTP 502)", error.Message);
+        Assert.DoesNotContain("invalid", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(call == "vmIp" ? "vmissue" : "serverProblem", HostErrorMapper.FromException(error));
+    }
+
+    [Fact]
+    public async Task A_web_page_for_the_first_address_still_asks_for_the_second()
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("<html></html>"));
+        handler.Responses.Enqueue(HttpResponses.Json("{\"vmip\":\"203.0.113.143\"}"));
+
+        Assert.Equal("203.0.113.143", await client.GetVmIpAsync("access-1"));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public async Task A_phone_code_that_was_not_sent_keeps_the_status_of_the_answer(HttpStatusCode status)
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("{\"errors\":[{\"message\":\"Something went wrong.\"}]}", status));
+
+        var result = await client.SendOtpAsync("+919999999999");
+
+        Assert.False(result.Sent);
+        Assert.Contains($"(HTTP {(int)status})", result.Message);
     }
 }

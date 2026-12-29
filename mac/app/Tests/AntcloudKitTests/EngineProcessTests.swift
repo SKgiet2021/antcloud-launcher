@@ -12,7 +12,20 @@ private actor Recorder {
     func add(silent: Bool) { silences.append(silent) }
 }
 
-private func eventually(_ condition: () async -> Bool) async -> Bool {
+/// While it answers, the next engine takes the place of the one that asked.
+@MainActor private final class LateHandler: HostMethodHandler {
+    private(set) var running: EngineProcess
+    private let next: EngineProcess
+    init(_ running: EngineProcess, next: EngineProcess) { self.running = running; self.next = next }
+    func handles(_ method: String) -> Bool { true }
+    func handle(method: String, payload: JSONValue) async -> HostCallResult {
+        await running.shutdown()
+        running = next
+        return .success(.object(["ok": .bool(true)]))
+    }
+}
+
+private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
     for _ in 0..<250 {
         if await condition() { return true }
         try? await Task.sleep(for: .milliseconds(20))
@@ -152,6 +165,24 @@ private func eventually(_ condition: () async -> Bool) async -> Bool {
         // The answers to its own questions are not for the page.
         #expect(await recorder.envelopes == [.response(NovaResponse(id: .int(1)))])
         await engine.shutdown()
+    }
+
+    /// macOS may ask the person first, so an answer can take minutes.
+    @MainActor @Test func aLateAnswerNeverReachesTheNextEngine() async throws {
+        // Only a line read makes it speak; closing stdin must not.
+        let script = #"read line && echo '{"__nova_event":true,"event":"heard"}'; cat >/dev/null"#
+        let first = engine(script), second = engine(script)
+        try await first.start()
+        try await second.start()
+        let call = HostCall(id: .int(1), method: "notify"), recorder = recorder
+        let late = LateHandler(first, next: second)
+        await HostCallRouter(handlers: [late]).answer(call, from: late.running)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(await recorder.envelopes.isEmpty)
+
+        await HostCallRouter(handlers: []).answer(call, from: second)
+        #expect(await eventually { await recorder.envelopes == [.event(NovaEvent(event: "heard"))] })
+        await second.shutdown()
     }
 
     @Test func aMissingEngineIsReported() async {

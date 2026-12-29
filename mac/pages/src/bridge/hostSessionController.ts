@@ -12,11 +12,14 @@ import {
   type RecordingRequest,
   type RecordingStatus,
   type Scenario,
+  type ScheduleConfig,
+  type ScheduleState,
   type SessionController,
   type SessionRecord,
   type SessionSnapshot,
   type SessionState,
   type StreamPreset,
+  type StreamQualityState,
   type StreamSettings,
   type StreamStatus,
 } from "@/lib/nova/types";
@@ -24,6 +27,7 @@ import {
   UNKNOWN_CAPS,
   UNKNOWN_MACHINE,
   assembleState,
+  defaultSchedule,
   defaultSettings,
   type BridgeMode,
   type LogLine,
@@ -32,6 +36,8 @@ import {
 } from "@/lib/nova/assemble";
 import { mapHostError } from "@/lib/nova/errorMap";
 import { errorDef, errorMeansPcIsOff } from "@/lib/nova/errors";
+import { justEnded } from "@/lib/nova/format";
+import { onShown } from "@/lib/nova/onScreen";
 import { toast } from "@/lib/nova/useNova";
 import {
   BridgeEvents,
@@ -90,6 +96,8 @@ export interface NovaController extends SessionController {
   resolveLeave(keep: boolean): Promise<boolean>;
   /** Ctrl+F9: hide the stream while keeping the PC on. False outside Streaming. */
   hideStream(): Promise<boolean>;
+  /** Auto quality offer: true lowers the picture for this stream, false keeps it as it is. */
+  lowerQuality?(accept?: boolean): Promise<StreamQualityState | null>;
   /** Re-read the host diagnostics; they are only pushed on request. */
   refreshDiagnostics?(): Promise<void>;
   takeScreenshot(format?: "PNG" | "JPEG"): Promise<string | null>;
@@ -145,6 +153,15 @@ const WHY_WHILE_ON: Partial<Record<ErrorReason, string>> = {
 /** Phases in which the PC is certainly on. */
 const PC_IS_ON: ReadonlySet<SessionState> = new Set(["Ready", "Connecting", "Streaming", "KeepAlive"]);
 
+/** The graphs of the stream say "last 2 minutes". */
+const HISTORY_MS = 120_000;
+
+/** One number of the stream, and when it came. */
+interface Reading {
+  at: number;
+  value: number;
+}
+
 /** Changed settings or a preset, waiting for their turn. */
 interface SettingsStep {
   change: Partial<StreamSettings> | StreamPreset;
@@ -171,10 +188,14 @@ export class HostSessionController implements NovaController {
     keepAliveEnabled: false,
   };
   private planValue: PlanSnapshot | null = null;
+  /** The minutes left as a session said them last. A start clears them at the host, and
+   *  the plan is only read at sign-in. Null while the plan is the newer of the two. */
+  private timeLeft: number | null = null;
   private env: EnvironmentSnapshot = {};
   private records: SessionRecord[] = [];
   private settingsValue: StreamSettings = defaultSettings();
   private settingsConfirmed: StreamSettings = defaultSettings();
+  private scheduleValue: ScheduleState = defaultSchedule();
   private settingsPending = new Map<
     keyof StreamSettings,
     { id: number; value: StreamSettings[keyof StreamSettings] }
@@ -200,11 +221,12 @@ export class HostSessionController implements NovaController {
 
   /* local presentational state */
   private streamValue: StreamStatus | null = null;
-  private latencyHistory: number[] = [];
+  private qualityValue: StreamQualityState | null = null;
+  private latencyHistory: Reading[] = [];
   private lastStreamRttMs = 0;
   /** Host events that already arrived; an older startup reply must not undo them. */
   private readonly pushed = new Set<string>();
-  private bitrateHistory: number[] = [];
+  private bitrateHistory: Reading[] = [];
   private sessionSec = 0;
   private idleSec = 0;
   private heldSec = 0;
@@ -215,6 +237,8 @@ export class HostSessionController implements NovaController {
   private phaseEnteredAt = Date.now();
   private phase: SessionState = "LoggedOut";
   private wasOnBeforeError = false;
+  /** The PC was stopped, and Antcloud has had its time to turn it off. */
+  private shutDown = false;
   private readySecLeft: number | null = null;
   private cooldownUntil: number | null = null;
   /** A start the host has not answered yet. Asked twice, the host would run the second
@@ -230,16 +254,21 @@ export class HostSessionController implements NovaController {
   private bootstrapping = true;
   private snapshotRevision = 0;
   private planRevision = 0;
+  private historyRevision = 0;
 
   state: NovaState;
+  /** The state that the pages heard of last. */
+  private told: NovaState;
 
   constructor(private readonly bridge: NovaBridge, opts?: { demo?: boolean }) {
     this.demo = opts?.demo ?? false;
     this.phase = (this.snap.state as SessionState) ?? "LoggedOut";
-    this.state = this.build();
+    this.state = this.told = this.build();
     this.bind();
     void this.bootstrap();
     this.tickTimer = setInterval(() => this.tick(), 1000);
+    // Back on screen, the clocks are right at once and not at the next second.
+    this.unsubs.push(onShown(() => this.emit()));
   }
 
   dispose(): void {
@@ -279,6 +308,7 @@ export class HostSessionController implements NovaController {
   private async bootstrap(): Promise<void> {
     const safe = <T,>(p: Promise<T>): Promise<T | null> => p.catch(() => null);
     const baseSnapshotRevision = this.snapshotRevision;
+    const baseHistoryRevision = this.historyRevision;
     const basePlanRevision = this.planRevision;
     // The host asks the vendor's server for this one. On a bad connection that takes a
     // minute, so the splash must not wait for it: it is filled in when it arrives.
@@ -287,16 +317,17 @@ export class HostSessionController implements NovaController {
       this.applyEnvironment(env);
       this.emit();
     });
-    const [history, tail, diag, recording, savedSettings, current] = await Promise.all([
+    const [history, tail, diag, recording, savedSettings, savedSchedule, current] = await Promise.all([
       safe(this.bridge.invoke<SessionRecordWire[]>(BridgeMethods.historyList)),
       safe(this.bridge.invoke<LogLineWire[]>(BridgeMethods.logsTail)),
       safe(this.bridge.invoke<DiagnosticsReport>(BridgeMethods.diagnosticsGet)),
       safe(this.bridge.invoke<RecordingStatus>(BridgeMethods.recordingStatus)),
       safe(this.bridge.invoke<StreamSettings>(BridgeMethods.settingsGet)),
+      safe(this.bridge.invoke<Partial<ScheduleState>>(BridgeMethods.scheduleGet)),
       safe(this.bridge.invoke<SessionCurrentWire>(BridgeMethods.sessionCurrent)),
     ]);
     if (this.disposed) return;
-    if (history && !this.pushed.has(BridgeEvents.historyChanged)) this.records = history.map(toRecord);
+    if (history && this.historyRevision === baseHistoryRevision) this.records = history.map(toRecord);
     if (tail) {
       const lines = tail.map(toLogLine);
       const last = lines.at(-1)?.t.getTime() ?? 0;
@@ -312,6 +343,9 @@ export class HostSessionController implements NovaController {
     if (savedSettings && isStreamSettingsWire(savedSettings)) {
       this.applyHostSettings(savedSettings, true);
     }
+    if (savedSchedule && !this.pushed.has(BridgeEvents.scheduleChanged)) {
+      this.scheduleValue = toScheduleState(savedSchedule);
+    }
     this.emit();
 
     if (current) {
@@ -320,7 +354,8 @@ export class HostSessionController implements NovaController {
       if (currentSnapshot && (currentPlan || this.planRevision !== basePlanRevision)) {
         this.acceptSnapshot(currentSnapshot, baseSnapshotRevision);
       }
-      if (currentPlan) this.acceptPlan(currentPlan, basePlanRevision);
+      // This plan was read at sign-in, before the session that is on now.
+      if (currentPlan && this.acceptPlan(currentPlan, basePlanRevision)) this.timeLeft = this.snap.timeLeftMinutes ?? null;
     }
     if (isRestorableSnapshot(this.snap) && this.planValue) {
       this.bootstrapping = false;
@@ -377,14 +412,15 @@ export class HostSessionController implements NovaController {
           );
           this.streamValue = { ...base, ...patch } as StreamStatus;
           const latency = this.streamValue.pingMs ?? this.streamValue.latencyMs;
-          if (latency != null) this.latencyHistory = [...this.latencyHistory, latency].slice(-120);
+          const at = Date.now();
+          if (latency != null) this.latencyHistory.push({ at, value: latency });
           if (this.streamValue.bitrateKbps != null)
-            this.bitrateHistory = [
-              ...this.bitrateHistory,
-              Math.round(this.streamValue.bitrateKbps / 1000),
-            ].slice(-120);
+            this.bitrateHistory.push({ at, value: Math.round(this.streamValue.bitrateKbps / 1000) });
         }
-        this.emit();
+        this.emitNumbers();
+      }),
+      this.bridge.on(BridgeEvents.qualityChanged, (p) => {
+        if (this.acceptQuality(p)) this.emit();
       }),
       this.bridge.on(BridgeEvents.timeLeftWarning, (p) => {
         const minutes = (p as { minutes?: number })?.minutes;
@@ -415,18 +451,25 @@ export class HostSessionController implements NovaController {
         this.emit();
       }),
       this.bridge.on(BridgeEvents.historyChanged, (p) => {
-        this.pushed.add(BridgeEvents.historyChanged);
+        this.historyRevision++;
         this.records = Array.isArray(p) ? (p as SessionRecordWire[]).map(toRecord) : [];
         this.emit();
       }),
       this.bridge.on(BridgeEvents.logsAppended, (p) => {
         const line = toLogLine(p as LogLineWire);
         this.logsBuf = [...this.logsBuf, line].slice(-500);
-        this.emit();
+        this.emitNumbers();
       }),
       this.bridge.on(BridgeEvents.settingsChanged, (p) => {
         if (p && typeof p === "object" && !Array.isArray(p)) {
           this.applyHostSettings(p as Partial<StreamSettings>);
+        }
+        this.emit();
+      }),
+      this.bridge.on(BridgeEvents.scheduleChanged, (p) => {
+        this.pushed.add(BridgeEvents.scheduleChanged);
+        if (p && typeof p === "object" && !Array.isArray(p)) {
+          this.scheduleValue = toScheduleState(p as Partial<ScheduleState>);
         }
         this.emit();
       }),
@@ -467,7 +510,7 @@ export class HostSessionController implements NovaController {
   private currentRttMs(): number {
     if (this.phase === "Streaming" && this.latencyHistory.length > 0) {
       const recent = this.latencyHistory.slice(-10);
-      this.lastStreamRttMs = Math.round(recent.reduce((sum, ms) => sum + ms, 0) / recent.length);
+      this.lastStreamRttMs = Math.round(recent.reduce((sum, r) => sum + r.value, 0) / recent.length);
     }
     if (this.lastStreamRttMs > 0) return this.lastStreamRttMs;
     const tested = this.lastSpeedResult?.latencyMs;
@@ -502,6 +545,7 @@ export class HostSessionController implements NovaController {
   private onPhaseChange(next: SessionState): void {
     if (next === this.phase) return;
     this.wasOnBeforeError = PC_IS_ON.has(this.phase);
+    if (next !== "Idle") this.shutDown = next === "Cooldown";
     this.phase = next;
     this.phaseEnteredAt = Date.now();
     if (this.idleSince != null) this.heldBeforeSec += (Date.now() - this.idleSince) / 1000;
@@ -516,6 +560,7 @@ export class HostSessionController implements NovaController {
       this.readySecLeft = null;
       if (next !== "Error") this.streamValue = null;
     }
+    if (next !== "Streaming") this.qualityValue = null;
     if (next === "Starting" || next === "Connecting" || next === "Streaming") {
       this.latencyHistory = [];
       this.bitrateHistory = [];
@@ -597,6 +642,8 @@ export class HostSessionController implements NovaController {
 
   async logout(): Promise<void> {
     await this.bridge.invoke<unknown>(BridgeMethods.sessionLogout);
+    this.planRevision++;
+    this.historyRevision++;
     this.planValue = null;
     this.records = [];
     this.logsBuf = [];
@@ -605,6 +652,7 @@ export class HostSessionController implements NovaController {
     this.heldSec = 0;
     this.idleSec = 0;
     this.streamValue = null;
+    this.qualityValue = null;
     this.latencyHistory = [];
     this.bitrateHistory = [];
     this.emit();
@@ -691,6 +739,34 @@ export class HostSessionController implements NovaController {
     }
   }
 
+  async lowerQuality(accept = true): Promise<StreamQualityState | null> {
+    if (this.phase !== "Streaming") return null;
+    const result = await this.bridge.invoke<unknown>(BridgeMethods.sessionLowerQuality, { accept });
+    if (this.acceptQuality(result)) this.emit();
+    return this.qualityValue;
+  }
+
+  private acceptQuality(payload: unknown): boolean {
+    if (!payload || typeof payload !== "object") return false;
+    const q = payload as Partial<StreamQualityState>;
+    if (
+      typeof q.offer !== "boolean" ||
+      typeof q.lowered !== "boolean" ||
+      typeof q.ceilingKbps !== "number" ||
+      typeof q.recording !== "boolean"
+    ) {
+      return false;
+    }
+    this.qualityValue = {
+      offer: q.offer,
+      lowered: q.lowered,
+      bitrateKbps: typeof q.bitrateKbps === "number" ? q.bitrateKbps : null,
+      ceilingKbps: q.ceilingKbps,
+      recording: q.recording,
+    };
+    return true;
+  }
+
   async startRecording(request?: RecordingRequest): Promise<void> {
     const status = await this.bridge.invoke<RecordingStatus>(BridgeMethods.recordingStart, request ?? {});
     this.recordingValue = toRecording(status);
@@ -719,6 +795,14 @@ export class HostSessionController implements NovaController {
     const result = await this.bridge.invoke<ScreenshotResult>(BridgeMethods.recordingScreenshot, { format });
     if (!result?.ok) throw new Error(result?.error ?? "Screenshot failed.");
     return result.path ?? null;
+  }
+
+  async setMiniStream(on: boolean): Promise<void> {
+    await this.bridge.invoke<null>(BridgeMethods.sessionMiniStream, { on });
+  }
+
+  async saveReplay(): Promise<void> {
+    await this.bridge.invoke<null>(BridgeMethods.sessionSaveReplay);
   }
 
   createClipboardPasteCommand(text?: string): ClipboardCommand {
@@ -823,7 +907,10 @@ export class HostSessionController implements NovaController {
     try {
       const status = await this.bridge.invoke<unknown>(BridgeMethods.speedTestStatus);
       if (!isSpeedTestResult(status) || isCancelledSpeedTestResult(status)) return null;
-      if (this.activeSpeedRun === run && this.lastSpeedResult == null) this.lastSpeedResult = status;
+      if (this.activeSpeedRun === run && this.lastSpeedResult == null) {
+        this.lastSpeedResult = status;
+        this.emit();
+      }
       return status;
     } catch {
       return null;
@@ -835,6 +922,7 @@ export class HostSessionController implements NovaController {
       const status = await this.bridge.invoke<unknown>(BridgeMethods.speedTestStatus);
       if (isSpeedTestResult(status) && !isCancelledSpeedTestResult(status)) {
         this.lastSpeedResult = status;
+        this.emit();
         return status;
       }
     } catch {
@@ -1044,6 +1132,25 @@ export class HostSessionController implements NovaController {
     /* host mode: the plan arrives from the host via planChanged. */
   }
 
+  /* ——————————————————————————— scheduled start ——————————————————————————— */
+
+  async setSchedule(config: ScheduleConfig): Promise<ScheduleState> {
+    const result = await this.bridge.invoke<Partial<ScheduleState>>(BridgeMethods.scheduleSet, config);
+    const state = toScheduleState(result);
+    this.scheduleValue = state;
+    this.emit();
+    return state;
+  }
+
+  async skipNextStart(readyAt: string, undo = false): Promise<ScheduleState> {
+    const payload = undo ? { readyAt, undo: true } : { readyAt };
+    const result = await this.bridge.invoke<Partial<ScheduleState>>(BridgeMethods.scheduleSkip, payload);
+    const state = toScheduleState(result);
+    this.scheduleValue = state;
+    this.emit();
+    return state;
+  }
+
   /* ————————————————————————————— internals ————————————————————————————— */
 
   private applyHostSettings(patch: Partial<StreamSettings>, preservePending = false): void {
@@ -1139,6 +1246,8 @@ export class HostSessionController implements NovaController {
     ) {
       return false;
     }
+    const left = next.timeLeftMinutes ?? null;
+    if (left != null && left !== this.snap.timeLeftMinutes) this.timeLeft = left;
     this.snap = next;
     this.snapshotRevision++;
     const hostKeepAlive = next.keepAliveEnabled === true;
@@ -1159,6 +1268,7 @@ export class HostSessionController implements NovaController {
   private acceptPlan(next: PlanWire | null | undefined, baseRevision?: number): boolean {
     if (baseRevision != null && baseRevision !== this.planRevision) return false;
     this.planValue = toPlan(next);
+    this.timeLeft = null;
     this.planRevision++;
     return true;
   }
@@ -1198,9 +1308,11 @@ export class HostSessionController implements NovaController {
   }
 
   private async refreshHistory(): Promise<void> {
+    if (!this.planValue) return;
+    const revision = ++this.historyRevision;
     try {
       const history = await this.bridge.invoke<SessionRecordWire[]>(BridgeMethods.historyList);
-      if (this.disposed || !Array.isArray(history)) return;
+      if (this.disposed || revision !== this.historyRevision || !Array.isArray(history)) return;
       this.records = history.map(toRecord);
       this.emit();
     } catch {
@@ -1214,6 +1326,18 @@ export class HostSessionController implements NovaController {
 
   private emit(): void {
     this.state = this.build();
+    this.tell();
+  }
+
+  /** Only numbers moved: a window that nobody can see hears of them when it is back. */
+  private emitNumbers(): void {
+    if (typeof document === "undefined") return;
+    if (!document.hidden) return this.emit();
+    this.state = this.build();
+  }
+
+  private tell(): void {
+    this.told = this.state;
     this.listeners.forEach((l) => l());
   }
 
@@ -1266,7 +1390,14 @@ export class HostSessionController implements NovaController {
       this.readySecLeft = readySecLeft;
     }
 
-    const plan = this.planValue;
+    const oldest = Date.now() - HISTORY_MS;
+    this.latencyHistory = this.latencyHistory.filter((r) => r.at > oldest);
+    this.bitrateHistory = this.bitrateHistory.filter((r) => r.at > oldest);
+
+    const left = this.timeLeft;
+    const plan = this.planValue && left != null
+      ? { ...this.planValue, usedMinutes: Math.max(0, this.planValue.totalMinutes - left), leftMinutes: left }
+      : this.planValue;
     const liveMin = live ? sessionSec / 60 : 0;
     const recordsSum = this.records.reduce((t, r) => t + r.minutes, 0);
     const usedBase = plan ? Math.max(0, plan.usedMinutes - liveMin) : 0;
@@ -1287,10 +1418,14 @@ export class HostSessionController implements NovaController {
       holdAtRisk: this.snap.holdAtRisk === true,
       streamFailure: this.snap.streamFailure ?? null,
       holdIsSmall: this.snap.holdIsSmall === true,
+      holdHasNoStream: this.snap.holdHasNoStream === true,
+      miniStream: this.snap.miniStream === true,
       error: this.snap.error ? mapHostError(this.snap.error) : null,
       mayStillBeOn: this.wasOnBeforeError && !errorMeansPcIsOff(mapHostError(this.snap.error)),
+      shutDown: this.shutDown,
       keepAlive,
       vmIp: this.snap.vmIp ?? null,
+      onSince: this.snap.onSince,
       queuePosition: this.snap.queuePosition ?? null,
       queueAttempt: this.snap.queueAttempt ?? null,
       queueNextAttemptAt: this.snap.queueNextAttemptAt ?? null,
@@ -1314,9 +1449,11 @@ export class HostSessionController implements NovaController {
       idleSec: this.idleSec,
       heldSec: this.heldSec,
       stream: this.streamValue,
-      latencyHistory: this.latencyHistory,
-      bitrateHistory: this.bitrateHistory,
+      quality: this.qualityValue,
+      latencyHistory: this.latencyHistory.map((r) => r.value),
+      bitrateHistory: this.bitrateHistory.map((r) => r.value),
       settings: this.settingsValue,
+      schedule: this.scheduleValue,
       recent,
       archive,
       earlier: { count: earlierMinutes > 0 ? 1 : 0, minutes: earlierMinutes },
@@ -1338,7 +1475,7 @@ export class HostSessionController implements NovaController {
       client: this.clientValue,
       caps: this.capsValue,
       capsKnown: this.capsKnown,
-      timeLeftOverride: this.snap.timeLeftMinutes ?? null,
+      timeLeftOverride: left,
       updatedAt: this.snap.updatedAt ?? new Date().toISOString(),
       logs: this.logsBuf,
       diagLogs: this.diagBuf,
@@ -1348,16 +1485,61 @@ export class HostSessionController implements NovaController {
   /* ——— local clock: timers move, numbers don't ——— */
   private tick(): void {
     if (this.disposed) return;
-    const phase = this.phase;
-    const dirtyPhase = phase === "Booting" || phase === "Ready" || isLive(phase);
-    if (dirtyPhase || this.listeners.size > 0) this.emit();
+    // The window can be gone while this timer still runs (a closed page or a torn-down test
+    // environment). There is nobody to tell then, so let the clock go.
+    if (typeof document === "undefined") {
+      this.dispose();
+      return;
+    }
+    const next = this.build();
+    this.state = next;
+    // Every page draws itself again on this call. A laptop pays for it all day, so a
+    // second that changes nothing, or that nobody can see, passes without one.
+    const minute = (s: NovaState) => Math.floor(s.now.getTime() / 60_000);
+    const minutesLeft = (s: NovaState) => Math.ceil(s.remaining - 1e-6);
+    const ended = (s: NovaState) => justEnded(s.recent[0], s.now);
+    if (
+      (!document.hidden && showsSeconds(next)) ||
+      next.snapshot.state !== this.told.snapshot.state ||
+      minutesLeft(next) !== minutesLeft(this.told) ||
+      ended(next) !== ended(this.told) ||
+      minute(next) !== minute(this.told)
+    ) {
+      this.tell();
+    }
   }
 }
 
 /* ————————————————————————————— helpers ——————————————————————————————— */
 
+function toScheduleState(value: Partial<ScheduleState> | null | undefined): ScheduleState {
+  const base = defaultSchedule();
+  if (!value || typeof value !== "object") return base;
+  return {
+    enabled: value.enabled === true,
+    mode: value.mode === "weekly" ? "weekly" : "once",
+    time: typeof value.time === "string" ? value.time : base.time,
+    date: typeof value.date === "string" ? value.date : null,
+    days: Array.isArray(value.days)
+      ? value.days.filter((day): day is number => typeof day === "number")
+      : [],
+    leadMinutes:
+      typeof value.leadMinutes === "number" ? value.leadMinutes : base.leadMinutes,
+    unusedMinutes:
+      typeof value.unusedMinutes === "number" ? value.unusedMinutes : base.unusedMinutes,
+    nextStartAt: typeof value.nextStartAt === "string" ? value.nextStartAt : null,
+    nextReadyAt: typeof value.nextReadyAt === "string" ? value.nextReadyAt : null,
+    startedByTimer: value.startedByTimer === true,
+  };
+}
+
 function isLive(phase: SessionState): boolean {
   return phase === "Streaming" || phase === "KeepAlive";
+}
+
+/** A clock or a countdown runs on the pages: time streamed or kept on, time to connect, cooldown. */
+function showsSeconds(s: NovaState): boolean {
+  return isLive(s.snapshot.state) || s.snapshot.state === "Ready" || s.cooldownSecLeft != null;
 }
 
 function isRestorableSnapshot(value: unknown): value is HostSnapshotWire {

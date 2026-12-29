@@ -1,9 +1,12 @@
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using AntcloudClone.Core.Contracts;
+using AntcloudClone.Core.Models;
 using AntcloudClone.Core.Services;
 using AntcloudClone.Infrastructure.Api;
 using AntcloudClone.Infrastructure.Client;
+using AntcloudClone.Infrastructure.Downloads;
+using AntcloudClone.Infrastructure.Files;
 using AntcloudClone.Infrastructure.Games;
 using AntcloudClone.Infrastructure.Host;
 using AntcloudClone.Infrastructure.Mic;
@@ -18,10 +21,27 @@ internal static class Program
 {
     private static readonly TimeSpan ShutdownLimit = TimeSpan.FromSeconds(7);
 
-    public static async Task<int> Main()
+    public static async Task<int> Main(string[] args)
     {
         // stdout is reserved for protocol lines; everything else goes to stderr.
         Console.SetOut(Console.Error);
+
+        if (args is ["--check-sign-in"])
+        {
+            // Lets macOS ask for its permission before an update replaces an app that keeps a PC on.
+            // Says only whether a sign-in is there and may be read, never what it is.
+            try
+            {
+                var there = await new KeychainTokenStore().LoadRefreshTokenAsync().ConfigureAwait(false) is not null;
+                Console.WriteLine(there ? "ready" : "not signed in");
+                return there ? 0 : 1;
+            }
+            catch (InvalidOperationException)
+            {
+                Console.WriteLine("not allowed");
+                return 2;
+            }
+        }
 
         var sanitizedLogs = Task.Run(() =>
         {
@@ -121,6 +141,21 @@ internal static class Program
             engine.CallHostAsync,
             logError: message => logs.Add("warn", "host: " + message),
             typeText: controller.TypeTextAsync);
+        var files = new FileSendService(
+            new HttpFileLink(() => link.Status),
+            message => logs.Add("info", "files: " + message));
+        var downloads = new DownloadGuardService(
+            new HttpDownloadLink(() => link.Status),
+            controller,
+            shell,
+            new SystemClock(),
+            message => logs.Add("info", "downloads: " + message),
+            controller.Snapshot.State);
+        var inbox = new StreamInbox(
+            () => controller.ClientProcessId,
+            paths => files.Send(paths),
+            at => downloads.NoteInput(at),
+            message => logs.Add("info", "stream: " + message));
 
         var recording = new StreamRecordingService(
             () => controller.ClientProcessId,
@@ -134,6 +169,28 @@ internal static class Program
         controller.BeforeClientStop = recording.FinishAsync;
         controller.KeepAliveRequested += (_, _) => shell.ShowLauncher();
         controller.LauncherRequested += (_, _) => shell.ShowLauncher();
+
+        var scheduler = new HostStartScheduler(
+            controller,
+            new HostScheduleStore(),
+            shell,
+            new SystemClock(),
+            engine,
+            (level, message) => logs.Add(level, "schedule: " + message),
+            async ct =>
+            {
+                games.Cancel();
+                await controller.StartAsync(new StartSessionOptions
+                {
+                    Settings = settings.ToCore(),
+                    KeepAlive = false
+                }, ct).ConfigureAwait(false);
+            },
+            ct => controller.StopAsync(ct),
+            keepOn: ct => controller.Snapshot.State == SessionState.Ready
+                ? controller.EnableKeepAliveAsync(settings.ToCore(), ct)
+                : Task.CompletedTask,
+            serverTime: api.GetRealtimeAsync);
 
         bridge = new NovaBridgeService(
             controller,
@@ -149,7 +206,12 @@ internal static class Program
             link: link,
             mic: mic,
             games: games,
-            clipboardAccess: () => pasteboard.ClipboardAccess);
+            clipboardAccess: () => pasteboard.ClipboardAccess,
+            scheduler: scheduler,
+            files: files,
+            downloads: downloads);
+        scheduler.Start();
+        inbox.Start();
 
         var run = engine.RunAsync(cancellation.Token);
         try
@@ -157,7 +219,7 @@ internal static class Program
             await Task.WhenAny(run, engine.InputClosed, shutdown.Task).ConfigureAwait(false);
             cancellation.Cancel();
 
-            var stopping = Task.Run(() => ShutdownInOrder(controller, bridge, recording, mic, games, clipboard, link));
+            var stopping = Task.Run(() => ShutdownInOrder(controller, bridge, recording, mic, games, clipboard, link, inbox));
             var limit = Task.Delay(ShutdownLimit);
             if (await Task.WhenAny(stopping, limit).ConfigureAwait(false) != stopping)
             {
@@ -202,7 +264,8 @@ internal static class Program
         MicService mic,
         GameService games,
         ClipboardSync clipboard,
-        AntcloudLinkHost link)
+        AntcloudLinkHost link,
+        StreamInbox inbox)
     {
         // First, so that a running video is completed while its stream still runs.
         try
@@ -226,6 +289,15 @@ internal static class Program
         try
         {
             games.Dispose();
+        }
+        catch
+        {
+            // Best effort on shutdown.
+        }
+
+        try
+        {
+            inbox.Dispose();
         }
         catch
         {

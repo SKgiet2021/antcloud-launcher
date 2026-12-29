@@ -263,6 +263,68 @@ describe("speed test screen", () => {
     expect(view.querySelector(".st-recommend-line")).toBeNull();
   });
 
+  it("rests the elapsed timer while hidden and is right again when the window is back", async () => {
+    let hidden = false;
+    const hiddenSpy = vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T10:00:00Z"));
+    mocks.nova.runSpeedTest.mockImplementation(
+      () => new Promise<SpeedTestResult | null>(() => {}),
+    );
+    try {
+      container = document.createElement("div");
+      document.body.appendChild(container);
+      root = createRoot(container);
+      await act(async () => {
+        root!.render(
+          <MemoryRouter>
+            <SpeedtestScreen />
+          </MemoryRouter>,
+        );
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const start = [...container.querySelectorAll("button")].find(
+        (button) => button.textContent?.trim() === "Start test",
+      );
+      expect(start).toBeTruthy();
+      await act(async () => {
+        start!.click();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(container.textContent).toContain("0 s so far");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(container.textContent).toContain("1 s so far");
+
+      hidden = true;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(container.textContent).toContain("1 s so far");
+
+      hidden = false;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(container.textContent).toContain("61 s so far");
+    } finally {
+      if (root) {
+        await act(async () => {
+          root?.unmount();
+        });
+        root = null;
+      }
+      container?.remove();
+      container = null;
+      hiddenSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("cancels a running test when the screen unmounts", async () => {
     mocks.nova.runSpeedTest.mockImplementation(
       () => new Promise<SpeedTestResult | null>(() => {}),

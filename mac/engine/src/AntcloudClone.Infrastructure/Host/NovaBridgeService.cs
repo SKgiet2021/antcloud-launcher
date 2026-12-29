@@ -1,7 +1,10 @@
 using System.Diagnostics;
 using System.Net.NetworkInformation;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AntcloudClone.Infrastructure.Games;
+using AntcloudClone.Infrastructure.Downloads;
+using AntcloudClone.Infrastructure.Files;
 using AntcloudClone.Infrastructure.Mic;
 using AntcloudClone.Infrastructure.Tailscale;
 using AntcloudClone.Core.Contracts;
@@ -38,6 +41,12 @@ public sealed class NovaBridgeService : IDisposable
     private int _environmentRequests;
     private int _environmentPublished;
     private System.Threading.Timer? _telemetryTimer;
+    private static readonly TimeSpan StatusGather = TimeSpan.FromMilliseconds(100);
+    private readonly object _statusGate = new();
+    private readonly System.Threading.Timer _statusTimer;
+    private StreamStatus? _statusToSend;
+    private StreamStatus? _statusSent;
+    private bool _shutdown;
     private System.Threading.Timer? _holdMeterTimer;
     private CancellationTokenSource? _cooldownEnd;
     private string? _telemetryVmIp;
@@ -52,8 +61,12 @@ public sealed class NovaBridgeService : IDisposable
     private readonly Func<string>? _clipboardAccess;
     private readonly MicService? _mic;
     private readonly GameService? _games;
+    private readonly HostStartScheduler? _scheduler;
+    private readonly FileSendService? _files;
+    private readonly DownloadGuardService? _downloads;
     private string _lastMicNote = "Mic off";
     private string _lastRecordingState = "Idle";
+    private CancellationTokenSource? _replayPush;
     private UiSessionSettings? _recordSettings;
 
     public NovaBridgeService(
@@ -72,7 +85,10 @@ public sealed class NovaBridgeService : IDisposable
         AntcloudLinkHost? link = null,
         MicService? mic = null,
         GameService? games = null,
-        Func<string>? clipboardAccess = null)
+        Func<string>? clipboardAccess = null,
+        HostStartScheduler? scheduler = null,
+        FileSendService? files = null,
+        DownloadGuardService? downloads = null)
     {
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
@@ -84,11 +100,15 @@ public sealed class NovaBridgeService : IDisposable
         _sink = sink ?? throw new ArgumentNullException(nameof(sink));
         _recording = recording;
         _lastRecordingState = _recording?.Status.State ?? "Idle";
+        _controller.SetRecordingActive(_recording is not null && RecordingActive(_recording.Status));
         _secondDisplay = secondDisplay;
         _link = link;
         _clipboardAccess = clipboardAccess;
         _mic = mic;
         _games = games;
+        _scheduler = scheduler;
+        _files = files;
+        _downloads = downloads;
         _speedTest = speedTest ?? new SpeedTestService();
         _dataMeter = dataMeter ?? new SessionDataMeter();
         _previousState = _controller.Snapshot.State;
@@ -97,9 +117,32 @@ public sealed class NovaBridgeService : IDisposable
         ApplyLeaveAction(_settings.Current);
         if (_games is not null)
         {
-            _games.Connect = () => _controller.ConnectAsync(_settings.ToCore());
+            _games.Connect = () => _controller.ConnectAsync(EffectiveSettings(_settings.ToCore()));
             _games.Note = text => _ = _controller.ShowStreamNoteAsync(text);
+            _games.GameOpened = async id =>
+            {
+                var free = GameOverrides.Apply(_settings.ToCore(), _games.OverridesFor(id)).AbsoluteMouse;
+                await _controller.SetMouseFreeAsync(free);
+            };
             _games.Changed += (_, status) => _sink.Emit("games.changed", status);
+        }
+
+        if (_files is not null)
+        {
+            _files.Note = NoteOverStream;
+            _files.Changed += (_, status) => _sink.Emit("files.changed", status);
+            _files.OnState(_controller.Snapshot.State);
+        }
+
+        if (_downloads is not null)
+        {
+            if (_files is not null)
+            {
+                _downloads.UploadBusy = () => _files.Busy;
+            }
+
+            _downloads.Changed += (_, status) => _sink.Emit("downloads.changed", status);
+            _downloads.OnState(_controller.Snapshot.State);
         }
 
         if (_mic is not null)
@@ -109,14 +152,21 @@ public sealed class NovaBridgeService : IDisposable
             _mic.SetOn(_settings.Current.MicOn);
         }
 
+        _statusTimer = new System.Threading.Timer(_ => SendStreamStatus(), null, Timeout.Infinite, Timeout.Infinite);
         _controller.SnapshotChanged += OnSnapshotChanged;
         _controller.StreamStatusChanged += OnStreamStatusChanged;
+        _controller.LowerQualityRequested += (_, _) => _ = _controller.LowerQualityAsync()
+            .ContinueWith(static task => _ = task.Exception, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        _controller.QualityChanged += (_, state) => _sink.Emit("session.qualityChanged", ToUi(state));
         _controller.TimeLeftWarning += OnTimeLeftWarning;
         _controller.Diagnostic += (_, message) => Log("info", message);
         if (_recording is not null)
         {
             _recording.Changed += (_, status) =>
             {
+                _controller.SetRecordingActive(RecordingActive(status));
                 _sink.Emit("recording.changed", status);
                 NoteRecordingChange(_recording);
             };
@@ -136,9 +186,41 @@ public sealed class NovaBridgeService : IDisposable
 
     internal TimeSpan HoldMeterInterval { get; set; } = TimeSpan.FromMinutes(1);
 
+    private const int LinkDetailLimit = 300;
+    private static readonly Regex LinkSignInAddress = new(
+        @"(?:https?://)?login\.tailscale\.com(?:/[^\s]*)?",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex LinkKey = new(
+        @"\btskey-[A-Za-z0-9_-]+",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex LinkNamedKey = new(
+        @"(?<![A-Za-z0-9])[""']?(?:[A-Za-z0-9_-]*key|auth|token|secret|password)[""']?\s*[:=]\s*[""']?\S+",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
     /// <summary>Only ever open the sign-in address of the service the helper uses.</summary>
     private static bool IsLinkSignIn(string? url)
         => url?.StartsWith("https://login.tailscale.com/", StringComparison.Ordinal) == true;
+
+    /// <summary>The error reason from the helper, without the sign-in address, a key or more than 300 characters.</summary>
+    private static string? LinkDetail(string? detail, string? signInUrl)
+    {
+        if (string.IsNullOrWhiteSpace(detail))
+        {
+            return null;
+        }
+
+        var text = detail;
+        if (!string.IsNullOrEmpty(signInUrl))
+        {
+            text = text.Replace(signInUrl, "[redacted]", StringComparison.OrdinalIgnoreCase);
+        }
+
+        text = LinkSignInAddress.Replace(text, "[redacted]");
+        text = LinkKey.Replace(text, "[redacted]");
+        text = LinkNamedKey.Replace(text, "[redacted]");
+        text = Redactor.Redact(text);
+        return text.Length > LinkDetailLimit ? text[..LinkDetailLimit] : text;
+    }
 
     /// <summary>Cheap and safe to ask; the answer is remembered from the last clipboard read.</summary>
     private string ClipboardAccess()
@@ -225,6 +307,7 @@ public sealed class NovaBridgeService : IDisposable
                     return ToUi(plan);
                 }
                 case "session.logout":
+                    _scheduler?.OwnerDecided();
                     await _controller.LogoutAsync(ct);
                     SaveSettingsSafely(_settings.Current);
                     Log("info", "session.logout");
@@ -241,10 +324,11 @@ public sealed class NovaBridgeService : IDisposable
                     var settings = ReadSettings(payload);
                     SaveSettingsSafely(settings);
                     var keepAlive = ReadBool(payload, "keepAlive");
+                    _scheduler?.OwnerStarted();
                     Log("info", $"session.start begin (keepAlive={keepAlive})");
                     await _controller.StartAsync(new StartSessionOptions
                     {
-                        Settings = HostStreamSettingsMapper.ToCore(settings),
+                        Settings = EffectiveSettings(HostStreamSettingsMapper.ToCore(settings)),
                         KeepAlive = keepAlive
                     }, ct);
                     Log("info", "session.start requested");
@@ -254,8 +338,9 @@ public sealed class NovaBridgeService : IDisposable
                 {
                     var settings = ReadSettings(payload);
                     SaveSettingsSafely(settings);
+                    _scheduler?.OwnerDecided();
                     Log("info", "session.connect begin");
-                    await _controller.ConnectAsync(HostStreamSettingsMapper.ToCore(settings), ct);
+                    await _controller.ConnectAsync(EffectiveSettings(HostStreamSettingsMapper.ToCore(settings)), ct);
                     Log("info", "session.connect requested");
                     return null;
                 }
@@ -263,7 +348,8 @@ public sealed class NovaBridgeService : IDisposable
                 {
                     var settings = ReadSettings(payload);
                     SaveSettingsSafely(settings);
-                    await _controller.EnableKeepAliveAsync(HostStreamSettingsMapper.ToCore(settings), ct);
+                    _scheduler?.OwnerDecided();
+                    await _controller.EnableKeepAliveAsync(EffectiveSettings(HostStreamSettingsMapper.ToCore(settings)), ct);
                     Log("info", "session.enableKeepAlive");
                     return null;
                 }
@@ -275,10 +361,12 @@ public sealed class NovaBridgeService : IDisposable
                     return null;
                 }
                 case "session.disconnect":
+                    _scheduler?.OwnerDecided();
                     await _controller.DisconnectAsync(ct);
                     Log("info", method);
                     return null;
                 case "session.stop":
+                    _scheduler?.OwnerDecided();
                     _games?.Cancel(); // the person said stop, so no game may open later
                     await _controller.StopAsync(ct);
                     Log("info", method);
@@ -304,6 +392,29 @@ public sealed class NovaBridgeService : IDisposable
                     PublishSettings();
                     return _settings.Current;
                 }
+                case "schedule.get":
+                    return _scheduler is null
+                        ? new UiScheduleState()
+                        : _scheduler.GetState();
+                case "schedule.set":
+                {
+                    if (_scheduler is null)
+                    {
+                        throw new NovaBridgeException("scheduleUnavailable", "The schedule is not available in this build.");
+                    }
+
+                    return await _scheduler.SetScheduleAsync(ReadSchedule(payload), ct);
+                }
+                case "schedule.skip":
+                {
+                    if (_scheduler is null)
+                    {
+                        throw new NovaBridgeException("scheduleUnavailable", "The schedule is not available in this build.");
+                    }
+
+                    return await _scheduler.SkipAsync(
+                        RequireString(payload, "readyAt"), ReadBool(payload, "undo"), ct);
+                }
                 case "session.hideStream":
                     // Unlike keepAlive.toggle, repeating this never stops the PC.
                     if (_controller.Snapshot.State != SessionState.KeepAlive)
@@ -318,6 +429,59 @@ public sealed class NovaBridgeService : IDisposable
                     }
 
                     return null;
+                case "session.lowerQuality":
+                {
+                    if (_controller.Snapshot.State != SessionState.Streaming)
+                    {
+                        throw new NovaBridgeException("notStreaming", "Start a stream first.");
+                    }
+
+                    var accept = !payload.HasValue ||
+                                 payload.Value.ValueKind != JsonValueKind.Object ||
+                                 !payload.Value.TryGetProperty("accept", out var answer) ||
+                                 answer.ValueKind != JsonValueKind.False;
+                    var state = accept
+                        ? await _controller.LowerQualityAsync(ct)
+                        : _controller.DeclineQualityOffer();
+                    Log("info", accept ? "session.lowerQuality -> lower" : "session.lowerQuality -> keep");
+                    return ToUi(state);
+                }
+                case "session.miniStream":
+                {
+                    var on = ReadBool(payload, "on");
+                    if (_controller.Snapshot.State != SessionState.Streaming)
+                    {
+                        throw new NovaBridgeException("notStreaming", "There is no stream to make small.");
+                    }
+
+                    if (!await _controller.SetStreamMiniAsync(on, ct))
+                    {
+                        throw new NovaBridgeException("streamNotReady", "The stream window is not ready.");
+                    }
+
+                    Log("info", "session.miniStream -> " + (on ? "on" : "off"));
+                    return null;
+                }
+                case "session.saveReplay":
+                {
+                    if (_controller.Snapshot.State != SessionState.Streaming)
+                    {
+                        throw new NovaBridgeException("notStreaming", "There is no stream to save a replay from.");
+                    }
+
+                    if (!_settings.Current.InstantReplay)
+                    {
+                        throw new NovaBridgeException("replayOff", "Instant replay is off. Turn it on in Settings, Recording.");
+                    }
+
+                    if (!await _controller.SaveReplayAsync(ct))
+                    {
+                        throw new NovaBridgeException("streamNotReady", "The stream window is not ready.");
+                    }
+
+                    Log("info", "session.saveReplay");
+                    return null;
+                }
                 case "keepAlive.toggle":
                     await ToggleKeepAliveAsync(ct);
                     return null;
@@ -331,12 +495,13 @@ public sealed class NovaBridgeService : IDisposable
                 case "holdTimer.get":
                 {
                     var controller = RequireHoldTimerController();
-                    return new { stopAt = controller.HoldStopAt };
+                    return new { stopAt = controller.HoldStopAt ?? _scheduler?.UnusedOffAt };
                 }
                 case "holdTimer.set":
                 {
                     var minutes = ReadHoldMinutes(payload);
                     var controller = RequireHoldTimerController();
+                    _scheduler?.OwnerDecided();
                     controller.SetHoldTimer(minutes);
                     return new { stopAt = controller.HoldStopAt };
                 }
@@ -375,6 +540,10 @@ public sealed class NovaBridgeService : IDisposable
                         available = _link is { IsAvailable: true },
                         state = link?.State ?? AntcloudLinkStatus.Off,
                         canSignIn = IsLinkSignIn(link?.SignInUrl),
+                        account = link?.Account,
+                        detail = link?.State == AntcloudLinkStatus.Error
+                            ? LinkDetail(link.Detail, link.SignInUrl)
+                            : null,
                         clipboardAccess = ClipboardAccess()
                     };
                 }
@@ -389,6 +558,9 @@ public sealed class NovaBridgeService : IDisposable
                     _shell.OpenLinkSignIn(url!);
                     return null;
                 }
+                case "link.signOut":
+                    await (_link?.SignOutAsync() ?? Task.CompletedTask);
+                    return null;
                 case "mic.status":
                     return _mic?.Status ?? UiMicStatus.Off;
                 case "mic.set":
@@ -420,6 +592,36 @@ public sealed class NovaBridgeService : IDisposable
                 case "games.cancel":
                     _games?.Cancel();
                     return _games?.Current;
+                case "games.setSettings":
+                {
+                    var (id, overrides) = ReadGameOverrides(payload);
+                    var games = RequireGames();
+                    var before = games.OverridesFor(id);
+                    games.SetSettings(id, overrides);
+                    bool? mouseNow = null;
+                    var normal = _settings.ToCore();
+                    if (_controller.Snapshot.State == SessionState.Streaming && games.ActiveId == id &&
+                        before?.Mouse != overrides.Mouse)
+                    {
+                        var free = GameOverrides.Apply(normal, overrides).AbsoluteMouse;
+                        mouseNow = await _controller.SetMouseFreeAsync(free, ct);
+                    }
+
+                    return new { games = games.Current, mouseNow };
+                }
+                case "files.list":
+                    return RequireFiles().Current;
+                case "files.send":
+                    return RequireFiles().Send(ReadPaths(payload));
+                case "files.cancel":
+                    return RequireFiles().Cancel(RequireString(payload, "id"));
+                case "downloads.get":
+                    return _downloads?.Current ??
+                           new UiDownloadsStatus(false, "off", "unknown", "unknown", "unknown", null, null, null);
+                case "downloads.set":
+                    return RequireDownloads().SetArmed(ReadBool(payload, "on"));
+                case "downloads.cancel":
+                    return RequireDownloads().Cancel();
                 case "mic.openSettings":
                     _shell.OpenMicSettings(access: _mic?.Status.Error == "blocked");
                     return null;
@@ -554,7 +756,17 @@ public sealed class NovaBridgeService : IDisposable
 
     public void Shutdown()
     {
+        _scheduler?.Dispose();
+        _files?.Dispose();
+        _downloads?.Dispose();
         StopTelemetry();
+        lock (_statusGate)
+        {
+            _shutdown = true;
+            _statusTimer.Dispose();
+            FlushStreamStatus();
+        }
+
         var snapshot = _controller.Snapshot;
         CompleteRecord(snapshot.State, snapshot.Error, quitting: true);
     }
@@ -575,10 +787,148 @@ public sealed class NovaBridgeService : IDisposable
     {
         ApplyLeaveAction(settings);
         _mic?.SetOn(settings.MicOn);
+        if (_controller.Snapshot.State == SessionState.Streaming)
+        {
+            PushReplaySettings();
+        }
+    }
+
+    private void PushReplaySettings()
+    {
+        IRecordingService? recording = _recording;
+        if (recording is null)
+        {
+            return;
+        }
+
+        var settings = _settings.Current;
+        var push = new CancellationTokenSource();
+        lock (_gate)
+        {
+            // A newer value wins over any earlier attempt that is still retrying.
+            _replayPush?.Cancel();
+            _replayPush = push;
+        }
+
+        _ = PushReplaySettingsAsync(recording, settings, push.Token);
+    }
+
+    private async Task PushReplaySettingsAsync(IRecordingService recording, UiStreamSettings settings, CancellationToken ct)
+    {
+        try
+        {
+            await recording.ConfigureReplayAsync(settings.InstantReplay, settings.InstantReplaySeconds, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Replaced by a newer setting.
+        }
+        catch (Exception ex)
+        {
+            Log("warn", "replay settings not sent: " + ex.Message);
+        }
     }
 
     private GameService RequireGames()
         => _games ?? throw new NovaBridgeException("gamesUnavailable", "The game list is not available in this build.");
+
+    private StreamSettings EffectiveSettings(StreamSettings normal)
+        => _games?.PendingId is { } id ? GameOverrides.Apply(normal, _games.OverridesFor(id)) : normal;
+
+    private static (string Id, GameOverrides Settings) ReadGameOverrides(JsonElement? payload)
+    {
+        var id = RequireString(payload, "id");
+        if (!payload.HasValue || payload.Value.ValueKind != JsonValueKind.Object ||
+            !payload.Value.TryGetProperty("settings", out var settings) || settings.ValueKind != JsonValueKind.Object)
+        {
+            throw InvalidGameSettings();
+        }
+
+        GameSettingsInput? input;
+        try
+        {
+            input = settings.Deserialize<GameSettingsInput>(HostJson.Options);
+        }
+        catch (JsonException)
+        {
+            throw InvalidGameSettings();
+        }
+
+        if (input is null)
+        {
+            throw InvalidGameSettings();
+        }
+
+        ResolutionTier? resolution = null;
+        if (input.Resolution is not null)
+        {
+            if (!Enum.TryParse<ResolutionTier>(input.Resolution, ignoreCase: true, out var parsed) ||
+                !GameOverrides.IsAllowedResolution(parsed))
+            {
+                throw InvalidGameSettings();
+            }
+
+            resolution = parsed;
+        }
+
+        GameMouseMode? mouse = input.Mouse switch
+        {
+            null => null,
+            "locked" => GameMouseMode.Locked,
+            "free" => GameMouseMode.Free,
+            _ => throw InvalidGameSettings()
+        };
+        var overrides = new GameOverrides
+        {
+            Resolution = resolution,
+            Fps = input.Fps,
+            BitrateKbps = input.BitrateKbps,
+            Mouse = mouse
+        };
+        if (!overrides.IsValid)
+        {
+            throw InvalidGameSettings();
+        }
+
+        return (id, overrides);
+    }
+
+    private static NovaBridgeException InvalidGameSettings()
+        => new("gameSettingsInvalid", "Those settings for this game are not valid.");
+
+    private sealed record GameSettingsInput(string? Resolution, int? Fps, int? BitrateKbps, string? Mouse);
+
+    private FileSendService RequireFiles()
+        => _files ?? throw new NovaBridgeException("filesUnavailable", "Sending files is not available in this build.");
+
+    private DownloadGuardService RequireDownloads()
+        => _downloads ?? throw new NovaBridgeException("downloadsUnavailable", "Turning off after downloads is not available in this build.");
+
+    private static IReadOnlyList<string> ReadPaths(JsonElement? payload)
+    {
+        if (!payload.HasValue || payload.Value.ValueKind != JsonValueKind.Object ||
+            !payload.Value.TryGetProperty("paths", out var value) || value.ValueKind != JsonValueKind.Array)
+        {
+            throw new NovaBridgeException("unknown", "paths is required.");
+        }
+
+        var paths = new List<string>();
+        foreach (var item in value.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                throw new NovaBridgeException("unknown", "paths must be strings.");
+            }
+
+            var path = item.GetString();
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                paths.Add(path);
+            }
+        }
+
+        return paths;
+    }
 
     private static string PictureUrl(byte[] picture)
         => (picture is [0x89, (byte)'P', ..] ? "data:image/png;base64," : "data:image/jpeg;base64,") +
@@ -754,6 +1104,7 @@ public sealed class NovaBridgeService : IDisposable
 
     private void OnSnapshotChanged(object? sender, SessionSnapshot snapshot)
     {
+        SendStreamStatus();
         var ui = ToUi(snapshot);
         _sink.Emit("session.snapshotChanged", ui);
 
@@ -781,6 +1132,8 @@ public sealed class NovaBridgeService : IDisposable
 
         _mic?.SetTarget(snapshot.State == SessionState.Streaming ? snapshot.VmIp : null);
         _games?.OnState(snapshot.State);
+        _files?.OnState(snapshot.State);
+        _downloads?.OnState(snapshot.State);
 
         if (!string.Equals(_lastVmIp, snapshot.VmIp, StringComparison.Ordinal))
         {
@@ -798,6 +1151,7 @@ public sealed class NovaBridgeService : IDisposable
         if (snapshot.State == SessionState.Streaming)
         {
             StartTelemetry(snapshot.VmIp);
+            PushReplaySettings();
         }
         else
         {
@@ -882,6 +1236,8 @@ public sealed class NovaBridgeService : IDisposable
             else if (code == "videonotstarting" && previous == SessionState.Ready)
             {
                 EmitEvent("ready-expired");
+                // Nobody connected and the PC is off. An error page with "Connect again" would lead nowhere.
+                _ = Task.Run(_controller.DismissError);
             }
         }
 
@@ -1085,6 +1441,14 @@ public sealed class NovaBridgeService : IDisposable
 
     private void OnStreamStatusChanged(object? sender, StreamStatus status)
     {
+        lock (_statusGate)
+        {
+            if (_shutdown)
+            {
+                return;
+            }
+        }
+
         if (status.LatencyMs is > 0)
         {
             lock (_gate)
@@ -1099,6 +1463,58 @@ public sealed class NovaBridgeService : IDisposable
             }
         }
 
+        // The client writes seven lines of numbers each second. Each one on its own woke
+        // the app and drew the page again, so they go out together. The first picture and
+        // a connection that turns good or bad do not wait.
+        lock (_statusGate)
+        {
+            if (_shutdown)
+            {
+                return;
+            }
+
+            var waiting = _statusToSend is not null;
+            _statusToSend = status;
+            if (_statusSent is { } sent &&
+                sent.FirstVideoPacket == status.FirstVideoPacket &&
+                sent.ConnectionStatus == status.ConnectionStatus)
+            {
+                if (!waiting)
+                {
+                    _statusTimer.Change(StatusGather, Timeout.InfiniteTimeSpan);
+                }
+
+                return;
+            }
+        }
+
+        SendStreamStatus();
+    }
+
+    /// <summary>Sends what waits, if anything does: always before the state that comes after it.</summary>
+    private void SendStreamStatus()
+    {
+        lock (_statusGate)
+        {
+            if (_shutdown)
+            {
+                return;
+            }
+
+            FlushStreamStatus();
+        }
+    }
+
+    /// <summary>Caller holds the status lock.</summary>
+    private void FlushStreamStatus()
+    {
+        if (_statusToSend is not { } status)
+        {
+            return;
+        }
+
+        _statusToSend = null;
+        _statusSent = status;
         _sink.Emit("session.streamStatusChanged", ToUi(status));
     }
 
@@ -1262,6 +1678,7 @@ public sealed class NovaBridgeService : IDisposable
         QueueNextAttemptAt = snapshot.QueueNextAttemptAt?.ToString("O"),
         QueueLastResult = snapshot.QueueLastResult,
         TimeLeftMinutes = snapshot.TimeLeftMinutes,
+        OnSince = snapshot.OnSince?.ToString("O"),
         Error = snapshot.State == SessionState.Error ? HostErrorMapper.Map(snapshot.Error) : null,
         KeepAliveEnabled = snapshot.KeepAliveEnabled,
         ReconnectOffered = snapshot.ReconnectOffered,
@@ -1269,6 +1686,8 @@ public sealed class NovaBridgeService : IDisposable
         HoldAtRisk = snapshot.HoldAtRisk,
         StartWaits = snapshot.StartWaits,
         HoldIsSmall = snapshot.HoldIsSmall,
+        HoldHasNoStream = snapshot.HoldHasNoStream,
+        MiniStream = snapshot.MiniStream,
         StreamFailure = snapshot.StreamFailure,
         UpdatedAt = snapshot.UpdatedAt.ToString("O")
     };
@@ -1400,6 +1819,18 @@ public sealed class NovaBridgeService : IDisposable
         NetworkDropPercent = status.NetworkDropPercent,
         JitterDropPercent = status.JitterDropPercent,
         DecodeTimeMs = status.DecodeTimeMs
+    };
+
+    private static bool RecordingActive(UiRecordingStatus status) =>
+        status.State is "Recording" or "Paused" or "Finalizing";
+
+    private static UiStreamQuality ToUi(StreamQualityState state) => new()
+    {
+        Offer = state.Offer,
+        Lowered = state.Lowered,
+        BitrateKbps = state.BitrateKbps,
+        CeilingKbps = state.CeilingKbps,
+        Recording = state.Recording
     };
 
     private static UiRecordingRequest? ReadRecordingRequest(JsonElement? payload)
@@ -1778,5 +2209,23 @@ public sealed class NovaBridgeService : IDisposable
 
         throw new NovaBridgeException("invalidNotificationKind",
             "kind must be one of ready, failed, low, lost, done, test.");
+    }
+
+    private static StartSchedule ReadSchedule(JsonElement? payload)
+    {
+        if (!payload.HasValue || payload.Value.ValueKind != JsonValueKind.Object)
+        {
+            throw new NovaBridgeException("scheduleInvalid", "Schedule details are missing.");
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<StartSchedule>(payload.Value.GetRawText(), HostJson.Options)
+                   ?? throw new NovaBridgeException("scheduleInvalid", "Schedule details are missing.");
+        }
+        catch (JsonException)
+        {
+            throw new NovaBridgeException("scheduleInvalid", "Schedule details are invalid.");
+        }
     }
 }

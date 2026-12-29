@@ -6,7 +6,7 @@ import { failureText } from "@/lib/nova/failureText";
 import { dismissErrorToIdle, goStart, requestStop } from "@/lib/nova/sessionActions";
 import type { SessionSnapshot, SessionState } from "@/lib/nova/types";
 import { nova, toast, useNova } from "@/lib/nova/useNova";
-import { askMacApp } from "@/lib/nova/platform";
+import { askMacApp, isMac } from "@/lib/nova/platform";
 import { useMic } from "./MicSwitch";
 import { VEGA_EVENT } from "./Vega";
 
@@ -23,6 +23,7 @@ export interface NativeMenuState {
   kept: boolean;
   recording: "Idle" | "Recording" | "Paused" | "Finalizing";
   microphone: boolean;
+  mini: boolean;
 }
 
 const MACHINE_ON: SessionState[] = ["Starting", "Booting", "Ready", "Connecting", "Streaming", "KeepAlive"];
@@ -45,6 +46,7 @@ export function menuState(
   microphone: boolean,
   mayStillBeOn = false,
   waiting = false,
+  mini = false,
 ): NativeMenuState {
   return {
     signedIn: state !== "LoggedOut",
@@ -56,6 +58,7 @@ export function menuState(
     recording:
       recording === "Recording" || recording === "Paused" || recording === "Finalizing" ? recording : "Idle",
     microphone,
+    mini: state === "Streaming" && mini,
   };
 }
 
@@ -74,8 +77,11 @@ export function NativeCommands() {
   const waiting = isWaiting(n.snapshot);
 
   useEffect(() => {
-    askMacApp("app.menuState", menuState(state, recording, microphone, mayStillBeOn, waiting));
-  }, [state, recording, microphone, mayStillBeOn, waiting]);
+    askMacApp(
+      "app.menuState",
+      menuState(state, recording, microphone, mayStillBeOn, waiting, n.snapshot.miniStream === true),
+    );
+  }, [state, recording, microphone, mayStillBeOn, waiting, n.snapshot.miniStream]);
 
   const run = useRef<(command: string) => void>(() => {});
   useEffect(() => {
@@ -142,8 +148,21 @@ export function NativeCommands() {
             });
           }
           break;
+        case "small-stream":
+          if (isMac() && state === "Streaming") {
+            attempt("Small stream not changed", () => nova.setMiniStream(!(n.snapshot.miniStream === true)));
+          }
+          break;
+        case "save-replay":
+          if (isMac() && state === "Streaming") {
+            attempt("Replay not saved", () => nova.saveReplay());
+          }
+          break;
         case "vega":
           if (signedIn) window.dispatchEvent(new Event(VEGA_EVENT));
+          break;
+        case "open-vega-settings":
+          if (signedIn) nav("/settings", { state: { section: "vega" } });
           break;
         case "legal":
           nav("/legal");

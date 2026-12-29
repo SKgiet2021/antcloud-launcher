@@ -10,10 +10,12 @@ import {
   type Projection,
   type RecordingStatus,
   type Scenario,
+  type ScheduleState,
   type Segment,
   type SessionRecord,
   type SessionSnapshot,
   type SessionState,
+  type StreamQualityState,
   type StreamSettings,
   type StreamStatus,
 } from "./types";
@@ -92,9 +94,13 @@ export interface NovaState {
   idleSec: number;
   heldSec: number;
   stream: StreamStatus | null;
+  /** Auto quality: an open offer, or the lowered bitrate for this stream. */
+  quality?: StreamQualityState | null;
   latencyHistory: number[];
   bitrateHistory: number[];
   settings: StreamSettings;
+  /** Saved scheduled start and the next start; off by default. */
+  schedule: ScheduleState;
   recent: SessionRecord[];
   archive: SessionRecord[];
   earlier: { count: number; minutes: number };
@@ -195,6 +201,7 @@ export function defaultSettings(): StreamSettings {
     autoPair: true,
     autoFallback: true,
     recommendProfile: true,
+    autoQuality: false,
     openAtLogin: true,
     preflight: true,
     resumePreset: true,
@@ -206,9 +213,26 @@ export function defaultSettings(): StreamSettings {
     recordSystemAudio: true,
     recordMic: true,
     screenshotFormat: "PNG",
+    instantReplay: false,
+    instantReplaySeconds: 60,
     leaveAction: "Ask",
     clipboardSync: true,
     micOn: false,
+  };
+}
+
+export function defaultSchedule(): ScheduleState {
+  return {
+    enabled: false,
+    mode: "once",
+    time: "20:00",
+    date: null,
+    days: [],
+    leadMinutes: 10,
+    unusedMinutes: 20,
+    nextStartAt: null,
+    nextReadyAt: null,
+    startedByTimer: false,
   };
 }
 
@@ -232,8 +256,8 @@ export function computeSegments(input: {
   sessionSec: number;
   heldSec: number;
   recent: SessionRecord[];
-  earlier: { count: number; minutes: number };
   remaining: number;
+  total: number;
 }): Segment[] {
   const list: Segment[] = [];
   let v = input.remaining;
@@ -244,11 +268,14 @@ export function computeSegments(input: {
     v += liveMin;
   }
   for (const s of input.recent) {
-    list.push({ id: s.id, from: v, to: v + s.minutes, held: s.held, kind: "session", session: s });
-    v += s.minutes;
+    const to = Math.min(input.total, v + s.minutes);
+    // More than was used: this session is from before the plan was renewed.
+    if (to - v < s.minutes / 2) break;
+    list.push({ id: s.id, from: v, to, held: Math.min(s.held, to - v), kind: "session", session: s });
+    v = to;
   }
-  if (input.earlier.minutes > 0)
-    list.push({ id: "earlier", from: v, to: v + input.earlier.minutes, held: 0, kind: "earlier" });
+  if (Math.round(input.total - v) > 0)
+    list.push({ id: "earlier", from: v, to: input.total, held: 0, kind: "earlier" });
   return list;
 }
 
@@ -305,6 +332,7 @@ export interface AssembleInput {
   error: ErrorReasonLike;
   keepAlive: boolean;
   vmIp: string | null;
+  onSince?: string | null;
   queuePosition: number | null;
   queueEtaSec: number | null;
   /** Automatic capacity probes run so far while waiting. */
@@ -328,9 +356,12 @@ export interface AssembleInput {
   idleSec: number;
   heldSec: number;
   stream: StreamStatus | null;
+  /** Auto quality: an open offer, or the lowered bitrate for this stream. */
+  quality?: StreamQualityState | null;
   latencyHistory: number[];
   bitrateHistory: number[];
   settings: StreamSettings;
+  schedule?: ScheduleState;
   recent: SessionRecord[];
   archive: SessionRecord[];
   earlier: { count: number; minutes: number };
@@ -357,7 +388,10 @@ export interface AssembleInput {
   /** Held without an attached stream; the VM may stop within about a minute. */
   holdAtRisk?: boolean;
   holdIsSmall?: boolean;
+  holdHasNoStream?: boolean;
+  miniStream?: boolean;
   mayStillBeOn?: boolean;
+  shutDown?: boolean;
   /** Why the last stream ended by itself, while the PC is still held. */
   streamFailure?: string | null;
   updatedAt: string;
@@ -381,6 +415,7 @@ export function assembleState(input: AssembleInput): NovaState {
     snapshot: {
       state: input.phase,
       vmIp: input.vmIp,
+      onSince: input.onSince,
       queuePosition: input.queuePosition,
       timeLeftMinutes: active ? Math.ceil(remaining - 1e-6) : null,
       error: input.error,
@@ -389,7 +424,10 @@ export function assembleState(input: AssembleInput): NovaState {
       leavePrompt: input.phase === "KeepAlive" ? (input.leavePrompt ?? false) : undefined,
       holdAtRisk: input.holdAtRisk ?? false,
       holdIsSmall: input.holdIsSmall ?? false,
+      holdHasNoStream: input.holdHasNoStream ?? false,
+      miniStream: input.phase === "Streaming" && (input.miniStream ?? false),
       mayStillBeOn: input.phase === "Error" && (input.mayStillBeOn ?? false),
+      shutDown: input.phase === "Idle" && (input.shutDown ?? false),
       streamFailure: input.phase === "KeepAlive" ? (input.streamFailure ?? null) : null,
       updatedAt: input.updatedAt,
     },
@@ -415,9 +453,11 @@ export function assembleState(input: AssembleInput): NovaState {
     idleSec: input.idleSec,
     heldSec: input.heldSec,
     stream: input.stream,
+    quality: input.quality ?? null,
     latencyHistory: input.latencyHistory,
     bitrateHistory: input.bitrateHistory,
     settings: input.settings,
+    schedule: input.schedule ?? defaultSchedule(),
     recent: input.recent,
     archive: input.archive,
     earlier: input.earlier,
@@ -434,8 +474,8 @@ export function assembleState(input: AssembleInput): NovaState {
       sessionSec: input.sessionSec,
       heldSec: input.heldSec,
       recent: input.recent,
-      earlier: input.earlier,
       remaining,
+      total: input.totalMinutes,
     }),
     projection: computeProjection({
       phase: input.phase,

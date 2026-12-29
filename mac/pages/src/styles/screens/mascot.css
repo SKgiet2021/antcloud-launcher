@@ -98,7 +98,7 @@
   position: absolute;
   top: calc(100% + 10px);
   right: 0;
-  width: 27.5em;
+  width: min(27.5em, calc(100vw - 16px));
   overflow: hidden;
   border: 1px solid var(--rule);
   border-radius: 20px;
@@ -224,6 +224,16 @@
 .vega-ask li button:hover {
   background: var(--plate-2);
   color: var(--ink);
+}
+.vega-hint {
+  margin: 0;
+  padding: 0.55em 1.2em 0.7em;
+  border-top: 1px solid var(--rule-faint);
+  background: var(--ground);
+  color: var(--ink-4);
+  font-size: 0.78em;
+  line-height: 1.4;
+  text-align: center;
 }
 @media (prefers-reduced-motion: reduce) {
   .vega-panel {

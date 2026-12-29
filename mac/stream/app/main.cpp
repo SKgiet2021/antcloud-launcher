@@ -60,6 +60,7 @@
 #ifdef Q_OS_DARWIN
 #include "backend/macvisibility.h"
 #include "streaming/macrecorder.h"
+#include "streaming/macreplay.h"
 #endif
 #include "settings/streamingpreferences.h"
 #include "gui/sdlgamepadkeynavigation.h"
@@ -399,7 +400,7 @@ static void watchParentProcess(pid_t parentPid)
 
     // A hidden stream must not survive a crashed launcher even if the clean
     // shutdown gets stuck. A recording needs up to 8 seconds to be completed.
-    for (unsigned int remaining = MacRecorder::isActive() ? 10 : 3; remaining > 0; ) {
+    for (unsigned int remaining = (MacRecorder::isActive() || MacReplay::isSaving()) ? 10 : 3; remaining > 0; ) {
         remaining = (unsigned int)sleep(remaining);
     }
     _exit(0);

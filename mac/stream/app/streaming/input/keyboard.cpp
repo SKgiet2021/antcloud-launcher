@@ -3,11 +3,15 @@
 #include "backend/ipcmanager.h"
 #ifdef Q_OS_DARWIN
 #include "backend/macvisibility.h"
+#include "streaming/macreplay.h"
 #endif
 #include "streaming/holdwindow.h"
 
 #include <Limelight.h>
 #include <SDL.h>
+#ifdef Q_OS_DARWIN
+#include <utility>
+#endif
 
 #define VK_0 0x30
 #define VK_A 0x41
@@ -21,6 +25,10 @@
 
 void SdlInputHandler::typeText(char* text)
 {
+    if (m_Watching) {
+        return;
+    }
+
     // Force raise all keys to ensure that none of them interfere
     // with the text we're going to type.
     raiseAllKeys();
@@ -121,16 +129,7 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Detected mouse mode toggle combo");
 
-        // Uncapture input
-        setCaptureActive(false);
-
-        // Toggle mouse mode
-        m_AbsoluteMouseMode = !m_AbsoluteMouseMode;
-
-        // Recapture input
-        setCaptureActive(true);
-
-        Session::get()->showNote(m_AbsoluteMouseMode ? "Mouse is free" : "Mouse is locked to the stream");
+        setMouseFree(!m_AbsoluteMouseMode);
         break;
 
     case KeyComboToggleCursorHide:
@@ -213,12 +212,105 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
         Session::get()->dismissConnectionWarning();
         break;
 
+    case KeyComboLowerQuality:
+        // The launcher owns the bitrate. It answers with a note, or reopens the stream lower.
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Antcloud lower quality requested");
+        break;
+
+    case KeyComboToggleMini:
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Detected mini stream toggle combo");
+        Session::s_ActiveSession->toggleMiniStream();
+        raiseAllKeys();
+        break;
+
+    case KeyComboSaveReplay:
+#ifdef Q_OS_DARWIN
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Antcloud replay requested");
+        MacReplay::save();
+#endif
+        break;
+
     default:
         Q_UNREACHABLE();
     }
 }
 
 #ifdef Q_OS_DARWIN
+namespace {
+// The modifier flags for the modifier keys Vega currently holds down.
+char vegaModifiers(const QList<int>& keys)
+{
+    char modifiers = 0;
+    for (int vk : keys) {
+        switch (vk) {
+        case 0x10: case 0xA0: case 0xA1: // Shift
+            modifiers |= MODIFIER_SHIFT;
+            break;
+        case 0x11: case 0xA2: case 0xA3: // Control
+            modifiers |= MODIFIER_CTRL;
+            break;
+        case 0x12: case 0xA4: case 0xA5: // Alt
+            modifiers |= MODIFIER_ALT;
+            break;
+        case 0x5B: case 0x5C: // Windows key
+            modifiers |= MODIFIER_META;
+            break;
+        default:
+            break;
+        }
+    }
+    return modifiers;
+}
+}
+
+bool SdlInputHandler::vegaKey(int vk, bool down)
+{
+    if (vk <= 0 || vk > 0xFF) {
+        return false;
+    }
+    if (down) {
+        if (!m_VegaKeysDown.contains(vk)) {
+            m_VegaKeysDown.append(vk);
+        }
+    }
+    else {
+        m_VegaKeysDown.removeAll(vk);
+    }
+    // A modifier sends its own flag on the way down and not on the way up.
+    LiSendKeyboardEvent((short)(0x8000 | vk),
+                        down ? KEY_ACTION_DOWN : KEY_ACTION_UP,
+                        vegaModifiers(m_VegaKeysDown));
+    return true;
+}
+
+void SdlInputHandler::vegaText(const QString& text)
+{
+    if (text.isEmpty()) {
+        return;
+    }
+    QByteArray utf8 = text.toUtf8();
+    // Like typeText, CRLF is one line ending, not two.
+    utf8.replace("\r\n", "\n");
+    LiSendUtf8TextEvent(utf8.constData(), (unsigned int)utf8.size());
+}
+
+void SdlInputHandler::releaseVegaInputs()
+{
+    for (int button : std::as_const(m_VegaButtonsDown)) {
+        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
+    }
+    m_VegaButtonsDown.clear();
+
+    // Newest first, so a modifier is still reported while the key it belongs to goes up.
+    while (!m_VegaKeysDown.isEmpty()) {
+        const int vk = m_VegaKeysDown.takeLast();
+        LiSendKeyboardEvent((short)(0x8000 | vk), KEY_ACTION_UP, vegaModifiers(m_VegaKeysDown));
+    }
+}
+
 void SdlInputHandler::sendStandInKey(short keyCode, bool down)
 {
     if (down) {
@@ -247,6 +339,56 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
     if (event->repeat) {
         // Ignore repeat key down events
         SDL_assert(event->state == SDL_PRESSED);
+        return;
+    }
+
+#ifdef Q_OS_DARWIN
+    // While the stream has the whole keyboard, macOS keeps every system-wide shortcut from the
+    // other apps. It gets them back as long as exactly Ctrl+Option is held, so that the launcher
+    // hears its own, their release too. Any other key with them still goes to the PC.
+    const Uint16 heldModifiers = event->keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT | KMOD_GUI);
+    const bool shortcutKeysHeld = (heldModifiers & KMOD_CTRL) && (heldModifiers & KMOD_ALT) &&
+            !(heldModifiers & (KMOD_SHIFT | KMOD_GUI));
+    if (shortcutKeysHeld != m_ShortcutKeysHeld) {
+        m_ShortcutKeysHeld = shortcutKeysHeld;
+        updateKeyboardGrabState();
+    }
+
+    // A very quick press comes before macOS has the shortcuts back, so it is passed on from
+    // here. With Vega switched off nobody listens, and the PC gets the keys as ever.
+    if (shortcutKeysHeld && event->state == SDL_PRESSED && event->keysym.scancode == SDL_SCANCODE_SPACE) {
+        macPassVegaShortcut();
+    }
+#endif
+
+    if (m_Watching) {
+        // Only the local shortcuts work while the small window is watching.
+        if (event->state != SDL_PRESSED) {
+            return;
+        }
+        const SDL_Keycode sym = event->keysym.sym;
+        const SDL_Scancode scancode = event->keysym.scancode;
+        const Uint8 mods = event->keysym.mod;
+        const auto pressed = [&](SDL_Keycode key, SDL_Scancode code) {
+            return sym == key || scancode == code;
+        };
+        if ((mods & KMOD_CTRL) && pressed(SDLK_F9, SDL_SCANCODE_F9) &&
+                !(mods & (KMOD_ALT | KMOD_SHIFT))) {
+            performSpecialKeyCombo(KeyComboQuit);
+        }
+        else if ((mods & KMOD_CTRL) && pressed(SDLK_F5, SDL_SCANCODE_F5)) {
+            performSpecialKeyCombo(KeyComboToggleStatsOverlay);
+        }
+#ifdef Q_OS_DARWIN
+        else if ((mods & KMOD_CTRL) && (mods & KMOD_ALT) && !(mods & (KMOD_SHIFT | KMOD_GUI)) &&
+                 pressed(SDLK_n, SDL_SCANCODE_N)) {
+            requestLauncher();
+        }
+#endif
+        else if ((mods & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT)) == (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT) &&
+                 pressed(SDLK_p, SDL_SCANCODE_P)) {
+            performSpecialKeyCombo(KeyComboToggleMini);
+        }
         return;
     }
 

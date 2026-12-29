@@ -85,6 +85,8 @@ const settings = {
   recordMic: false,
   recordSystemAudio: true,
   screenshotFormat: "Png",
+  instantReplay: false,
+  instantReplaySeconds: 60,
   customWidth: 1920,
   customHeight: 1080,
   clipboardSync: false,

@@ -9,6 +9,8 @@ import { ScreenShell, Btn } from "../ui";
 import { TimeOdometer } from "../Odometer";
 import { SecondDisplayPilot } from "../SecondDisplayPilot";
 import { HoldTimer } from "../HoldTimer";
+import { DownloadGuard } from "../DownloadGuard";
+import { FileTray } from "../FileTray";
 import { LeaveDialog } from "../LeaveDialog";
 import { fmtClock, fmtDur, resetText, streamLine } from "@/lib/nova/format";
 import { usePlatform } from "@/lib/nova/platform";
@@ -19,6 +21,7 @@ export function KeepAliveScreen() {
   const n = useNova();
   const mac = usePlatform();
   const [connecting, setConnecting] = useState(false);
+  const nobodyYet = n.snapshot.holdHasNoStream === true;
   const failure = streamFailureText(n.snapshot.streamFailure, mac);
 
   const connect = async () => {
@@ -41,10 +44,10 @@ export function KeepAliveScreen() {
             <span />
           </div>
 
-          <h1 className="flow-title">Your PC is staying on</h1>
+          <h1 className="flow-title">{nobodyYet ? "Your PC is on" : "Your PC is staying on"}</h1>
           <p className="flow-sub">
-            The stream is hidden, not closed.{" "}
-            {n.snapshot.holdIsSmall
+            {nobodyYet ? "It is ready for you." : "The stream is hidden, not closed."}{" "}
+            {nobodyYet || n.snapshot.holdIsSmall
               ? "It uses plan time, but hardly any data."
               : "It uses plan time and as much data as a visible stream."}{" "}
             Keep this app open
@@ -83,7 +86,7 @@ export function KeepAliveScreen() {
           <div className="ka-stats">
             <div className="ka-stat">
               <b>{fmtClock(n.idleSec)}</b>
-              <span className="lab">you&apos;ve been away</span>
+              <span className="lab">{nobodyYet ? "since it was ready" : "you've been away"}</span>
             </div>
             <div className="ka-stat">
               <b>
@@ -120,6 +123,9 @@ export function KeepAliveScreen() {
           </p>
 
           <HoldTimer />
+
+          <DownloadGuard />
+          <FileTray />
 
           <SecondDisplayPilot enabled />
         </div>

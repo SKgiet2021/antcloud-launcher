@@ -86,9 +86,9 @@ func draw(scale: CGFloat, to path: String) {
     pixels("LEVEL 0: GET PAST THE GUARD", top: 324, size: 1.5, color: amber, x: 58)
     let font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
     for (index, step) in ["Double-click Antcloud. macOS blocks it at first. Press Done.",
-                          "Open System Settings > Privacy & Security and scroll down.",
-                          "Next to “Antcloud was blocked”, press Open Anyway and confirm.",
-                          "Now the game opens and installs Antcloud. You do this only once."].enumerated() {
+                          "Within the hour, open System Settings > Privacy & Security.",
+                          "Scroll down, press Open Anyway and enter your Mac password.",
+                          "Now the game opens and installs Antcloud."].enumerated() {
         let top = 356 + CGFloat(index) * 32
         if index < 3 { pixels("\(index + 1)", top: top - 3, size: 1.6, color: teal, x: 58) }
         words(step, x: 84, top: top, width: 430, font: font, color: index < 3 ? paper : paper.withAlphaComponent(0.65))

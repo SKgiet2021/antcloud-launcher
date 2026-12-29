@@ -12,7 +12,7 @@
 }
 .fg-track {
   fill: none;
-  stroke: var(--rule-faint);
+  stroke: color-mix(in oklab, var(--ink-2) 14%, transparent);
   stroke-width: 8;
 }
 .fg-fuel {
@@ -545,6 +545,40 @@
   justify-content: flex-end;
   align-items: center;
   z-index: 6;
+}
+
+/* Next scheduled start, left of the footer links. */
+.fg-schedule {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-right: auto;
+  padding: 9px 12px 9px 14px;
+  border: 1px solid var(--rule-faint);
+  border-radius: 16px;
+  background: var(--plate);
+  box-shadow: 0 12px 28px color-mix(in srgb, var(--board) 58%, transparent);
+  color: inherit;
+}
+.fg-schedule-copy {
+  display: grid;
+  gap: 1px;
+}
+.fg-schedule-label {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.fg-schedule-when {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.fg-schedule-ready {
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.fg-schedule-skip {
+  white-space: nowrap;
 }
 
 /* The artboard scales down, so lift the smallest useful copy at compact

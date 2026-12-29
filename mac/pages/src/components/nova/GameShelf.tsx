@@ -11,6 +11,7 @@ import { useNova } from "@/lib/nova/useNova";
 import { dismissErrorToIdle, goStart } from "@/lib/nova/sessionActions";
 import { NIGHT_WINDOW, type SessionState } from "@/lib/nova/types";
 import { GameTile } from "./GameTile";
+import { GameSettingsDialog } from "./GameSettingsDialog";
 import { Btn } from "./ui";
 
 const ON_HOME = 6;
@@ -22,11 +23,11 @@ export const NO_GAMES_YET = "Your games show up here about half a minute into yo
 export function GamesSetupNote() {
   return (
     <p className="games-empty">
-      Your games can show up here. This needs a one-time setup, described in{" "}
-      <Link to="/settings" state={{ section: "clipboard" }}>
-        Settings
-      </Link>{" "}
-      under Clipboard.
+      Your games can show up here. This needs a one-time setup in Settings, under{" "}
+      <Link to="/settings" state={{ section: "helper" }}>
+        PC helper
+      </Link>
+      .
     </p>
   );
 }
@@ -59,10 +60,11 @@ export function GameShelf({ className }: { className?: string }) {
   const n = useNova();
   const mac = usePlatform();
   const link = useLinkStatus(mac);
-  const { status, play } = useGames();
+  const { status, play, setSettings } = useGames();
   const start = usePlay(play);
   const locked = useGamesLocked();
   const [pointed, setPointed] = useState<Game | null>(null);
+  const [settingsFor, setSettingsFor] = useState<Game | null>(null);
   if (!status) return null;
 
   // On a Mac without games there is nothing to show until the link is set up.
@@ -98,14 +100,24 @@ export function GameShelf({ className }: { className?: string }) {
         <>
           <div className="shelf-grid">
             {shown.map((game) => (
-              <GameTile
-                key={game.id}
-                game={game}
-                locked={locked}
-                pending={status.pending?.id === game.id}
-                onPlay={(g) => void start(g)}
-                onPoint={setPointed}
-              />
+              <div className="shelf-item" key={game.id}>
+                <GameTile
+                  game={game}
+                  locked={locked}
+                  pending={status.pending?.id === game.id}
+                  onPlay={(g) => void start(g)}
+                  onPoint={setPointed}
+                />
+                <button
+                  type="button"
+                  className="game-setup"
+                  data-game-id={game.id}
+                  aria-label={`Set up ${game.name}`}
+                  onClick={() => setSettingsFor(game)}
+                >
+                  Set up
+                </button>
+              </div>
             ))}
           </div>
           <p className="shelf-hint" aria-live="polite">
@@ -122,6 +134,14 @@ export function GameShelf({ className }: { className?: string }) {
             NO_GAMES_YET
           )}
         </p>
+      )}
+      {settingsFor && (
+        <GameSettingsDialog
+          game={settingsFor}
+          active={status.active?.id === settingsFor.id}
+          onClose={() => setSettingsFor(null)}
+          onSave={setSettings}
+        />
       )}
     </section>
   );

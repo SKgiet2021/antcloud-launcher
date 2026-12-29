@@ -132,6 +132,22 @@ public class MicTests
         await Until(() => mic.Status.State == "live");
     }
 
+    // macOS calls a headset "Alex's AirPods", and the log goes into the diagnostics report.
+    [Fact]
+    public async Task The_name_of_the_microphone_stays_out_of_the_log()
+    {
+        using var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var log = new ConcurrentQueue<string>();
+        var source = new FakeSource { Name = "Alex's AirPods" };
+        using var mic = NewService(source, receiver, log.Enqueue);
+        mic.SetTarget("127.0.0.1");
+        mic.SetOn(true);
+        await Until(() => mic.Status is { State: "live", Device: "Alex's AirPods" });
+
+        Assert.NotEmpty(log);
+        Assert.DoesNotContain(log, line => line.Contains("Alex", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task Quick_switching_never_opens_the_microphone_twice()
     {
@@ -189,8 +205,8 @@ public class MicTests
         await Until(() => !source.IsRecording);
     }
 
-    private static MicService NewService(FakeSource source, UdpClient receiver)
-        => new(source, ((IPEndPoint)receiver.Client.LocalEndPoint!).Port, TimeSpan.FromMilliseconds(20));
+    private static MicService NewService(FakeSource source, UdpClient receiver, Action<string>? log = null)
+        => new(source, ((IPEndPoint)receiver.Client.LocalEndPoint!).Port, TimeSpan.FromMilliseconds(20), log);
 
     private static async Task Until(Func<bool> condition)
     {
@@ -208,6 +224,7 @@ public class MicTests
         private int _recording;
 
         public MicFault? Fault { get; set; }
+        public string Name { get; init; } = "Test mic";
         public int MostAtOnce { get; private set; }
         public bool IsRecording => Volatile.Read(ref _recording) > 0;
 
@@ -223,7 +240,7 @@ public class MicTests
             MostAtOnce = Math.Max(MostAtOnce, Interlocked.Increment(ref _recording));
             try
             {
-                onOpened("Test mic");
+                onOpened(Name);
                 foreach (var block in _blocks.GetConsumingEnumerable(ct))
                 {
                     onBlock(block);

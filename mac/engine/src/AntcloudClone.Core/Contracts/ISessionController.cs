@@ -16,6 +16,10 @@ public interface ISessionController
     event EventHandler? MicToggleRequested { add { } remove { } }
     /// <summary>The launcher key (Ctrl+Alt+N) was pressed in the stream window.</summary>
     event EventHandler? LauncherRequested { add { } remove { } }
+    /// <summary>The lower-quality key was pressed in the stream window.</summary>
+    event EventHandler? LowerQualityRequested { add { } remove { } }
+    /// <summary>Whether an offer is open, the stream is lowered, and recording blocks it.</summary>
+    event EventHandler<StreamQualityState>? QualityChanged { add { } remove { } }
     /// <summary>Redacted, human-readable trace of socket events for host logs.</summary>
     event EventHandler<string>? Diagnostic;
 
@@ -44,4 +48,17 @@ public interface ISessionController
     ClipboardCommand CreateClipboardPasteCommand(string? text = null);
     /// <summary>Show a short text on top of the stream for a moment.</summary>
     Task ShowStreamNoteAsync(string text) => Task.CompletedTask;
+    /// <summary>Lock or free the mouse in the visible running stream. False when it could not be done.</summary>
+    Task<bool> SetMouseFreeAsync(bool free, CancellationToken ct = default) => Task.FromResult(false);
+    /// <summary>Lower the picture for this stream now (offer button, key).</summary>
+    Task<StreamQualityState> LowerQualityAsync(CancellationToken ct = default)
+        => Task.FromResult(new StreamQualityState());
+    /// <summary>"Keep it as it is": no more offers during this stream.</summary>
+    StreamQualityState DeclineQualityOffer() => new();
+    /// <summary>Recording stops a lower picture from being offered with a button.</summary>
+    void SetRecordingActive(bool active) { }
+    /// <summary>Turn the small floating stream window on or off. False if the client could not take it.</summary>
+    Task<bool> SetStreamMiniAsync(bool on, CancellationToken ct = default) => Task.FromResult(false);
+    /// <summary>Save an instant replay from the running stream window. False if the client could not take it.</summary>
+    Task<bool> SaveReplayAsync(CancellationToken ct = default) => Task.FromResult(false);
 }

@@ -6,12 +6,14 @@ import "../../../styles/screens/home.css";
 import { SweepTime, TimeOdometer } from "../Odometer";
 import { useGaugeSweep } from "@/lib/nova/useGaugeSweep";
 import { useNova } from "@/lib/nova/useNova";
+import { FileTray } from "../FileTray";
 import { dismissErrorToIdle, goStart, requestStop } from "@/lib/nova/sessionActions";
 import { endedLabel, fmtClock, fmtDate, fmtDay, fmtDur, fmtMMSS, fmtPlanTotal, fmtTime, resetText, justEnded, streamLine } from "@/lib/nova/format";
 import { BOOT_STEPS, type Segment } from "@/lib/nova/types";
 import { forgetGame } from "@/lib/nova/useGames";
 import { GameShelf } from "../GameShelf";
 import { LeaveChoice } from "../LeaveChoice";
+import { NextStartCard } from "../NextStartCard";
 import { PageLinks, TopBar } from "../ui";
 
 /* Geometry: a 270° scale opening at the bottom, where the controls live. */
@@ -194,8 +196,10 @@ export function DashboardScreen() {
 
       <TopBar />
       <GameShelf />
+      <FileTray className="files-home" />
 
       <footer className="fg-foot">
+        <NextStartCard />
         <PageLinks className="fg-links" />
       </footer>
 
@@ -341,7 +345,13 @@ export function DashboardScreen() {
           <StatusLine
             // Closing the app leaves the PC on for up to 90 seconds, and the host
             // cannot say so until Start is pressed.
-            maybeOn={!n.demo && justEnded(n.recent[0], n.now)}
+            maybeOn={
+              !n.demo &&
+              !n.snapshot.shutDown &&
+              justEnded(n.recent[0], n.now) &&
+              // Antcloud itself ended these.
+              !["plan", "reset"].includes(n.recent[0].ended)
+            }
             status={status}
             bootStep={n.bootStep}
             queue={n.queuePosition}

@@ -17,21 +17,6 @@
 .nova-viewport[data-mac] {
   padding-top: 52px;
   cursor: default;
-  /* One shade from the title bar to the bottom edge. */
-  background: var(--ground);
-}
-.nova-viewport[data-mac]::before,
-.nova-viewport[data-mac] .nova-frame::before {
-  background: none;
-}
-/* The sign-in page's glow fills the window. Inside the artboard it would end
-   in a hard edge below the title bar. */
-.nova-viewport[data-mac]:has(.au)::before {
-  background: var(--au-glow);
-  opacity: 1;
-}
-.nova-viewport[data-mac] .nova-frame.au {
-  background: none;
 }
 .mac-titlebar {
   position: absolute;

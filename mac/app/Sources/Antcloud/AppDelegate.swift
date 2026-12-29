@@ -2,12 +2,12 @@ import AntcloudKit
 import AppKit
 import Foundation
 import UserNotifications
+import Vega
+import VegaKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let showNotification = Notification.Name("com.antcloud-clone.app.show-window")
-    private static let maxRestartsInWindow = 3
-    private static let restartWindow: TimeInterval = 30
     /// Followed by the process that is about to end and that this one takes over from.
     private static let replacesArgument = "-replaces"
 
@@ -23,13 +23,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var opensAgain = false
     private var startedAsSecondInstance = false
     private var showObserver: NSObjectProtocol?
-    private var restartTimestamps: [Date] = []
+    private var restartRule = RestartRule()
     private var menuState = MenuState() {
         didSet { updateDockBadge() }
     }
     private var launcherShortcut: LauncherShortcut?
     private var awake: NSObjectProtocol?
     private var silenceAlert: NSAlert?
+    private var intentHost: AppIntentHost?
+    private var vegaDesk: VegaDesk?
+    private var vega: VegaController?
+    private var wakeObserver: NSObjectProtocol?
+    private var engineIsRunning = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         guard !bringExistingInstanceForwardIfNeeded() else {
@@ -57,6 +62,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = AppWindowController(webRoot: RuntimePaths.webRoot())
         let windowService = AppKitWindowService(windowController: controller)
         self.windowService = windowService
+        let intentHost = AppIntentHost(
+            engine: { [weak self] in self?.engineIsRunning == true ? self?.engine : nil },
+            showStream: { [weak self] in
+                guard let self, let windowService = self.windowService else { return false }
+                let visible = NSRunningApplication.runningApplications(
+                    withBundleIdentifier: AppKitWindowService.streamID
+                ).contains { $0.activationPolicy == .regular }
+                await windowService.showStream()
+                return visible
+            },
+            beforeStreamConnect: { [weak self] in self?.windowService?.letStreamComeForward() }
+        )
+        self.intentHost = intentHost
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in await self?.intentHost?.refresh() }
+        }
         let router = HostCallRouter(
             shell: ShellHostHandler(service: AppKitShellService()),
             window: WindowHostHandler(service: windowService),
@@ -77,18 +102,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         self.windowController = controller
         self.router = router
+        installVega()
         UNUserNotificationCenter.current().delegate = self
+        UserNotificationService.registerCategories()
 
         MenuBuilder.install(appDelegate: self)
         launcherShortcut = LauncherShortcut { [weak self] in
             self?.showMainWindowAction(nil)
         }
-        controller.showWindow()
+        let launchedByIntent = (notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool) == false
+        if !launchedByIntent {
+            controller.showWindow()
+        }
         startEngine()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         NSApp.dockTile.badgeLabel = nil
+        intentHost?.tearDown()
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
         windowController?.tearDown()
         if let showObserver {
             DistributedNotificationCenter.default().removeObserver(showObserver)
@@ -116,21 +150,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if isTerminating {
             return .terminateLater
         }
-        guard let engine else {
-            return .terminateNow
+        if let engine {
+            if menuState.machineOn, !isSystemQuit, !mayQuitWithMachineOn {
+                askToQuitWithMachineOn()
+                return .terminateCancel
+            }
+            isTerminating = true
+            updateDockBadge()
+            // The engine can take some seconds, to finish a recording for example.
+            NSApp.hide(nil)
+            let vega = self.vega
+            if let vega, vega.busy || vega.isOn {
+                // Vega lets go of the PC and the microphone before the engine stops.
+                Task { @MainActor [weak self] in
+                    await self?.letVegaGo(vega)
+                    guard let self else { return }
+                    self.shutDownEngine(engine)
+                }
+            } else {
+                shutDownEngine(engine)
+            }
+            return .terminateLater
         }
-        if menuState.machineOn, !isSystemQuit, !mayQuitWithMachineOn {
-            askToQuitWithMachineOn()
-            return .terminateCancel
+        // No engine to stop, but Vega may still hold the PC or the microphone.
+        guard let vega = self.vega, vega.busy || vega.isOn else {
+            return .terminateNow
         }
         isTerminating = true
         updateDockBadge()
-        // The engine can take some seconds, to finish a recording for example.
         NSApp.hide(nil)
+        Task { @MainActor [weak self] in
+            await self?.letVegaGo(vega)
+            self?.finishQuitting()
+        }
+        return .terminateLater
+    }
+
+    private func shutDownEngine(_ engine: EngineProcess) {
         engine.shutdown {
             MainActor.assumeIsolated { self.finishQuitting() }
         }
-        return .terminateLater
+    }
+
+    /// Lets Vega put down the PC and the microphone. Vega promises at most
+    /// three seconds; quitting never waits longer than that.
+    private func letVegaGo(_ vega: VegaController) async {
+        let gate = VegaShutdownGate()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let timer = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(3))
+                if !Task.isCancelled, gate.finish() {
+                    continuation.resume()
+                }
+            }
+            Task { @MainActor in
+                await vega.shutdown()
+                timer.cancel()
+                if gate.finish() {
+                    continuation.resume()
+                }
+            }
+        }
     }
 
     private func finishQuitting() {
@@ -159,6 +239,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.title = menuState.title(for: command)
             menu.addItem(item)
         }
+        if vegaMenuState.allows(.ask) {
+            if !menu.items.isEmpty {
+                menu.addItem(.separator())
+            }
+            menu.addItem(MenuBuilder.vega(.ask, self, title: VegaMenuState.dockAskTitle))
+        }
         return menu.items.isEmpty ? nil : menu
     }
 
@@ -183,7 +269,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "Quit")
         alert.addButton(withTitle: "Cancel")
         alert.window.preventsApplicationTerminationWhenModal = false
-        RunLoop.main.perform {
+        Foreground.bringHere(alert)
+        // Also while another message of ours is open.
+        RunLoop.main.perform(inModes: [.common]) {
             MainActor.assumeIsolated {
                 var answer: NSApplication.ModalResponse
                 repeat {
@@ -217,6 +305,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowController?.dispatchCommand(command.rawValue)
     }
 
+    @objc func runVegaMenuCommand(_ sender: Any?) {
+        guard let command = (sender as? NSMenuItem)?.representedObject as? VegaMenuCommand,
+              vegaMenuState.allows(command)
+        else { return }
+        switch command {
+        case .ask: vega?.show()
+        case .stop: vega?.stop()
+        }
+    }
+
     @objc func goBack(_ sender: Any?) {
         windowController?.dispatchBackEvent()
     }
@@ -236,8 +334,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = "Antcloud Help"
         alert.informativeText = "Closing the window keeps Antcloud running, so your cloud PC stays on. Click the Dock icon to show the window again.\n\nQuit with ⌘Q. Go back with ⌘[."
         alert.addButton(withTitle: "OK")
+        // Otherwise macOS could not shut down for as long as this is open.
+        alert.window.preventsApplicationTerminationWhenModal = false
         NSApp.activate()
+        Foreground.bringHere(alert)
         alert.runModal()
+    }
+
+    // MARK: Vega
+
+    /// Both are made once at launch, after the window. They cost nothing until used.
+    private func installVega() {
+        let keys = VegaKeys()
+        let desk = VegaDesk(keys: keys, tester: VegaChecks()) { [weak self] settings in
+            self?.vega?.update(settings)
+        }
+        let controller = VegaController(settings: desk.settings, keys: keys)
+        controller.openSettings = { [weak self] in
+            guard let self, !self.isTerminating else { return }
+            self.showMainWindowAction(nil)
+            self.windowController?.dispatchCommand("open-vega-settings")
+        }
+        controller.quickAnswer = { [weak self] words in
+            guard let self, !self.isTerminating, let windowController = self.windowController else { return nil }
+            return await windowController.askPage(words)
+        }
+        controller.pressQuick = { [weak self] index in
+            guard let self, !self.isTerminating else { return }
+            // A press can open a page or ask a question in the main window.
+            self.showMainWindowAction(nil)
+            self.windowController?.pressPageAnswer(index)
+        }
+        controller.notify = { title, body in
+            await UserNotificationService().notify(title: title, body: body, kind: nil)
+        }
+        desk.onShow = { [weak self] in
+            self?.vega?.show()
+        }
+        desk.onForget = { [weak self] in
+            guard let vega = self?.vega else { throw VegaFailure("Vega isn't ready yet. Try again in a moment.") }
+            try vega.forget()
+        }
+        desk.onAsk = { [weak self] words, ask in
+            guard let vega = self?.vega else { return "Vega isn't ready yet. Try again in a moment." }
+            return vega.ask(words, as: ask)
+        }
+        self.vega = controller
+        self.vegaDesk = desk
+    }
+
+    private var vegaMenuState: VegaMenuState {
+        VegaMenuState(isOn: vega?.isOn == true, busy: vega?.busy == true)
     }
 
     // MARK: Engine
@@ -259,6 +406,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             windowController?.deliver(.response(NovaResponse(id: call.id, result: .null, error: nil)))
             return
         }
+        // Vega's settings live in the app. Only calls from our own bundled pages
+        // reach here, through the bridge injected by the window controller.
+        if call.method.hasPrefix("vega.") {
+            guard let desk = vegaDesk else {
+                windowController?.deliver(
+                    .response(NovaResponse(id: call.id, result: .null, error: "Vega is not ready yet."))
+                )
+                return
+            }
+            let payload = (try? JSONEncoder().encode(call.payload)) ?? Data()
+            Task { @MainActor [weak self] in
+                let answer = await desk.handle(method: call.method, payload: payload)
+                let response: NovaResponse
+                switch answer {
+                case .success(let data):
+                    let result = (try? JSONDecoder().decode(JSONValue.self, from: data)) ?? .null
+                    response = NovaResponse(id: call.id, result: result)
+                case .failure(let failure):
+                    response = NovaResponse(id: call.id, error: failure.message)
+                }
+                self?.windowController?.deliver(.response(response))
+            }
+            return
+        }
         guard let engine else {
             windowController?.deliver(
                 .response(NovaResponse(id: call.id, result: .null, error: EngineProcess.offlineError))
@@ -272,6 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startEngine(reloadingPage: Bool = false) {
+        engineIsRunning = false
         guard let executable = RuntimePaths.engineExecutable() else {
             engine = nil
             presentEngineAlert(
@@ -304,12 +476,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor [weak self] in
             do {
                 try await process.start()
+                guard let self, self.engine === process else { return }
+                self.engineIsRunning = true
                 if reloadingPage {
-                    self?.windowController?.reloadPage()
+                    self.windowController?.reloadPage()
                 }
+                self.intentHost?.engineDidStart()
             } catch {
                 guard let self, self.engine === process else { return }
                 self.engine = nil
+                self.engineIsRunning = false
                 if self.isTerminating { return }
                 self.presentEngineAlert(
                     title: "Antcloud could not start",
@@ -325,25 +501,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if event.event == AwakeRule.event {
                 keepMacAwake(AwakeRule.needsAwake(snapshot: event.payload))
             }
+            intentHost?.handle(event: event)
             windowController?.deliver(envelope)
-        case .response:
+        case .response(let response):
+            if intentHost?.handle(response: response) == true {
+                return
+            }
             windowController?.deliver(envelope)
         case .hostCall(let call):
-            guard let router else { return }
+            guard let router, let engine else { return }
             Task { @MainActor [weak self] in
-                let response: HostResponse
                 if call.method.hasPrefix("window."), self?.isTerminating == true {
-                    response = HostResponse(id: call.id, result: .object(["ok": .bool(true)]))
+                    try? engine.send(.hostResponse(HostResponse(id: call.id, result: .object(["ok": .bool(true)]))))
                 } else {
-                    response = await router.respond(to: call)
-                }
-                guard let self else { return }
-                if let engine = self.engine {
-                    do {
-                        try engine.send(.hostResponse(response))
-                    } catch {
-                        // Encoding constant envelopes cannot fail; ignore.
-                    }
+                    await router.answer(call, from: engine)
                 }
             }
         case .call, .hostResponse:
@@ -352,6 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleEngineTermination(_ termination: EngineProcess.Termination) {
+        engineIsRunning = false
         switch termination {
         case .requested:
             break
@@ -418,16 +590,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Starts the engine again and lets the page load afresh from it. A PC that
     /// was on is then offered again, because the engine remembers it.
     private func restartEngine() {
-        let now = Date()
-        restartTimestamps = restartTimestamps.filter { now.timeIntervalSince($0) < Self.restartWindow }
-        guard restartTimestamps.count < Self.maxRestartsInWindow else {
+        guard restartRule.allowsRestart(at: Date()) else {
             presentEngineAlert(
                 title: "Antcloud keeps stopping",
                 message: "It stopped several times in a row. If this goes on, restart your Mac or install Antcloud again."
             )
             return
         }
-        restartTimestamps.append(now)
         engine = nil
         startEngine(reloadingPage: true)
     }
@@ -438,7 +607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             title: title, message: message, buttons: canTryAgain ? ["Try Again", "Quit Antcloud"] : ["Quit Antcloud"]
         ) { [weak self] answer in
             if canTryAgain, answer == .alertFirstButtonReturn {
-                self?.restartTimestamps = []
+                self?.restartRule = RestartRule()
                 self?.restartEngine()
             } else {
                 NSApp.terminate(nil)
@@ -491,13 +660,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Lets only the first of two racing waits resume the continuation.
+@MainActor
+private final class VegaShutdownGate {
+    private var waiting = true
+
+    func finish() -> Bool {
+        guard waiting else { return false }
+        waiting = false
+        return true
+    }
+}
+
 // MARK: - Menu items
 
 extension AppDelegate: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if let command = menuItem.representedObject as? VegaMenuCommand {
+            let state = vegaMenuState
+            menuItem.isHidden = !state.showsItems
+            // The separator before the two Vega items goes with them.
+            if command == .ask, let menu = menuItem.menu {
+                let index = menu.index(of: menuItem)
+                if index > 0, index < menu.numberOfItems, let before = menu.item(at: index - 1),
+                   before.isSeparatorItem {
+                    before.isHidden = !state.showsItems
+                }
+            }
+            return state.allows(command)
+        }
         guard let command = menuItem.representedObject as? MenuCommand else { return true }
         menuItem.title = menuState.title(for: command)
-        menuItem.state = command == .microphone && menuState.microphone ? .on : .off
+        menuItem.state = ((command == .microphone && menuState.microphone) ||
+                          (command == .smallStream && menuState.mini)) ? .on : .off
         return menuState.allows(command)
     }
 }
@@ -517,6 +712,12 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
+        if let method = TurnOffNotice.engineMethod(actionIdentifier: response.actionIdentifier) {
+            await MainActor.run {
+                engine?.callFromPage(id: .int(-3), method: method, payload: .null)
+            }
+            return
+        }
         await MainActor.run { showMainWindowAction(nil) }
     }
 }

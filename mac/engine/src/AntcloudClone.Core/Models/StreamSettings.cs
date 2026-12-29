@@ -92,6 +92,8 @@ public sealed record StreamSettings
     public bool AutoPair { get; init; } = true;
     public bool AutoFallback { get; init; } = true;
     public bool RecommendProfile { get; init; } = true;
+    /// <summary>Lowers the bitrate by itself for a while when the connection stays weak. Off: only offers.</summary>
+    public bool AutoQuality { get; init; }
 
     public static StreamSettings Default => new();
 }

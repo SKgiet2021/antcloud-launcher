@@ -1,15 +1,15 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowUp } from "lucide-react";
 import { failureText } from "@/lib/nova/failureText";
 import { usePlatform } from "@/lib/nova/platform";
-import { goStart, requestStop } from "@/lib/nova/sessionActions";
-import { nova, toast, useNova } from "@/lib/nova/useNova";
-import { micText, useMic } from "./MicSwitch";
+import { vegaAsk } from "@/lib/nova/vega";
+import { currentHelper, refreshHelper, subscribeHelper } from "@/lib/nova/vegaHelper";
+import { useNova } from "@/lib/nova/useNova";
 import { VegaFigure } from "./VegaFigure";
-import { answer, insights, suggestions, type VegaAct, type VegaButton, type VegaReply } from "./vegaBrain";
+import { useVegaAct } from "./useVegaAct";
+import { understand, insights, suggestions, type VegaAct, type VegaButton, type VegaReply } from "./vegaBrain";
 
 /** Opens her panel from the menu bar or a shortcut. */
 export const VEGA_EVENT = "nova-vega";
@@ -20,18 +20,21 @@ const topic = (r: VegaReply) => r.title.replace(/\d[\d.hm ]*/g, "");
 
 /**
  * Vega, the assistant. She waits in the title bar as one small button on every
- * page. Her panel says what matters now and answers questions from the app's
- * own numbers; a dot on the button means something needs a look.
+ * page. Her panel answers from the app's own numbers and hands jobs on the PC
+ * to the AI helper; a dot on the button means something needs a look.
  */
 export function Vega() {
   const n = useNova();
   const mac = usePlatform();
-  const nav = useNavigate();
-  const mic = useMic();
+  const { act: run, mic } = useVegaAct();
+  const helper = useSyncExternalStore(subscribeHelper, currentHelper, currentHelper);
   const id = useId();
   const [open, setOpen] = useState(false);
   const [question, setQuestion] = useState("");
   const [reply, setReply] = useState<VegaReply | null>(null);
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const askSeq = useRef(0);
   const dock = useRef<HTMLDivElement>(null);
   const face = useRef<HTMLButtonElement>(null);
   const field = useRef<HTMLInputElement>(null);
@@ -41,6 +44,7 @@ export function Vega() {
   const dot = first.urgent && !open && topic(first) !== seen;
 
   const show = (next: boolean) => {
+    askSeq.current += 1;
     seen = first.urgent ? topic(first) : "";
     setOpen(next);
     setReply(null);
@@ -49,6 +53,7 @@ export function Vega() {
 
   useEffect(() => {
     const toggle = () => {
+      askSeq.current += 1;
       setReply(null);
       setOpen((was) => !was);
     };
@@ -59,6 +64,8 @@ export function Vega() {
   useEffect(() => {
     if (!open) return;
     field.current?.focus();
+    // Learn whether the AI helper is on and ready without holding up the panel.
+    void refreshHelper();
     const away = (e: PointerEvent) => {
       if (!dock.current?.contains(e.target as Node)) show(false);
     };
@@ -77,48 +84,39 @@ export function Vega() {
     };
   }, [open]);
 
-  const ask = (text: string) => {
-    if (!text.trim()) return;
-    setReply(answer(text, { ...n, settings: { ...n.settings, micOn: mic.status?.on ?? n.settings.micOn } }, mac));
+  const ask = async (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed || sendingRef.current) return;
     setQuestion("");
+    const current = { ...n, settings: { ...n.settings, micOn: mic.status?.on ?? n.settings.micOn } };
+    const outcome = understand(trimmed, current, mac, helper);
+    if (outcome.kind === "reply") {
+      setReply(outcome.reply);
+      return;
+    }
+    const seq = askSeq.current;
+    sendingRef.current = true;
+    setSending(true);
+    setReply({ mood: "working", title: "On it" });
+    try {
+      await vegaAsk(trimmed, outcome.as);
+      sendingRef.current = false;
+      setSending(false);
+      // The Mac's floating bar takes over and shows what happens.
+      if (askSeq.current === seq) show(false);
+    } catch (e) {
+      sendingRef.current = false;
+      setSending(false);
+      if (askSeq.current === seq) {
+        setReply({ mood: "alert", title: "That didn't work", text: failureText(e) });
+      }
+    }
   };
 
   const act = async (a: VegaAct) => {
     if (a.do === "ask") return ask(a.question);
-    if (a.do === "set") {
-      const ok = await Promise.resolve(nova.setSettings(a.patch)).catch(() => false);
-      setReply(
-        ok === false
-          ? { mood: "alert", title: "That was not saved", text: "Try again in a moment." }
-          : {
-              mood: "cheer",
-              title: `Done: ${a.saved}`,
-              text: n.snapshot.state === "Streaming" ? "It counts from the next time you connect." : undefined,
-            },
-      );
-      return;
-    }
-    if (a.do === "mic") {
-      const now = await mic.set(a.on);
-      setReply(
-        !now || now.state === "error"
-          ? { mood: "alert", title: "Your microphone did not switch", text: now ? micText(now, mac) : undefined }
-          : { mood: now.on ? "cheer" : "idle", title: now.on ? "Your microphone is on" : "Your microphone is off", text: micText(now, mac) },
-      );
-      return;
-    }
-    show(false);
-    try {
-      if (a.do === "page") nav(a.to);
-      else if (a.do === "start") goStart(nav);
-      else if (a.do === "stop") await requestStop();
-      else if (a.do === "connect") await nova.connect(n.settings);
-      else if (a.do === "leave") await nova.hideStream();
-      else if (a.do === "plans") nova.openPlans();
-      else window.dispatchEvent(new Event("nova-show-shortcuts"));
-    } catch (e) {
-      toast.error("That didn't work", failureText(e));
-    }
+    if (a.do !== "set" && a.do !== "mic") show(false);
+    await run(a, { onReply: (next) => setReply(next) });
   };
 
   const buttons = (list: VegaButton[] | undefined) =>
@@ -161,19 +159,20 @@ export function Vega() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                ask(question);
+                void ask(question);
               }}
             >
               <input
                 ref={field}
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
-                placeholder="Ask me something, or say 1440p"
+                placeholder={helper.ready ? "Ask me, or tell me what to do on your PC" : "Ask me something, or say 1440p"}
                 aria-label="Ask Vega"
                 maxLength={200}
                 spellCheck={false}
+                disabled={sending}
               />
-              <button type="submit" aria-label="Ask" disabled={!question.trim()}>
+              <button type="submit" aria-label="Ask" disabled={!question.trim() || sending}>
                 <ArrowUp size={16} strokeWidth={2.4} />
               </button>
             </form>
@@ -186,17 +185,18 @@ export function Vega() {
                     </button>
                   </li>
                 ))}
-              {suggestions(n)
+              {suggestions(n, helper)
                 .slice(0, reply ? 3 : 2)
                 .map((q) => (
                   <li key={q}>
-                    <button type="button" onClick={() => ask(q)}>
+                    <button type="button" onClick={() => void ask(q)}>
                       {q}
                     </button>
                   </li>
                 ))}
             </ul>
           </div>
+          {helper.on && <p className="vega-hint">⌃⌥Space brings me up anywhere</p>}
         </section>
       )}
     </div>

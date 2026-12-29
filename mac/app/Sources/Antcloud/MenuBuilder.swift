@@ -1,5 +1,6 @@
 import AntcloudKit
 import AppKit
+import VegaKit
 
 @MainActor
 enum MenuBuilder {
@@ -82,8 +83,12 @@ enum MenuBuilder {
         pcMenu.addItem(command(.stop, appDelegate, key: "x", modifiers: [.command, .shift]))
         pcMenu.addItem(.separator())
         pcMenu.addItem(command(.showStream, appDelegate, key: "0"))
+        pcMenu.addItem(command(.smallStream, appDelegate))
         pcMenu.addItem(command(.microphone, appDelegate))
         pcMenu.addItem(command(.sendClipboard, appDelegate, key: "v", modifiers: [.command, .shift]))
+        pcMenu.addItem(.separator())
+        pcMenu.addItem(vega(.ask, appDelegate, showsShortcut: true))
+        pcMenu.addItem(vega(.stop, appDelegate))
 
         // Recording menu
         let recordingMenuItem = NSMenuItem()
@@ -94,6 +99,7 @@ enum MenuBuilder {
         recordingMenu.addItem(command(.pause, appDelegate, key: "p", modifiers: [.command, .shift]))
         recordingMenu.addItem(.separator())
         recordingMenu.addItem(command(.screenshot, appDelegate, key: "s", modifiers: [.command, .shift]))
+        recordingMenu.addItem(command(.saveReplay, appDelegate))
 
         // Window menu
         let windowMenuItem = NSMenuItem()
@@ -142,6 +148,34 @@ enum MenuBuilder {
         menuItem.target = appDelegate
         menuItem.representedObject = command
         return menuItem
+    }
+
+    /// A Vega item the app carries out itself; hidden while Vega is off.
+    static func vega(
+        _ command: VegaMenuCommand,
+        _ appDelegate: AppDelegate,
+        title: String? = nil,
+        showsShortcut: Bool = false
+    ) -> NSMenuItem {
+        let menuItem = item(title ?? command.title, action: #selector(AppDelegate.runVegaMenuCommand(_:)))
+        menuItem.target = appDelegate
+        menuItem.representedObject = command
+        if showsShortcut {
+            menuItem.attributedTitle = withShortcut(command.title, VegaDesk.shortcut)
+        }
+        return menuItem
+    }
+
+    /// The bar's shortcut is a Carbon hot key. A menu key equivalent could make
+    /// it fire twice, so the item only shows the keys, in its title.
+    private static func withShortcut(_ title: String, _ shortcut: String) -> NSAttributedString {
+        let font = NSFont.menuFont(ofSize: 0)
+        let text = NSMutableAttributedString(string: title, attributes: [.font: font])
+        text.append(NSAttributedString(
+            string: "  \(shortcut)",
+            attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]
+        ))
+        return text
     }
 
     private static func item(

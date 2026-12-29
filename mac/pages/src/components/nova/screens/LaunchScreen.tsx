@@ -46,6 +46,7 @@ import {
   startWished,
 } from "@/lib/nova/sessionActions";
 import { deviceName, usePlatform } from "@/lib/nova/platform";
+import { whileShown } from "@/lib/nova/onScreen";
 
 /* ————————————————————————————— phases ——————————————————————————————— */
 
@@ -72,8 +73,7 @@ function useSecondsToNextCheck(): number {
   useEffect(() => {
     if (due == null) return;
     setNow(Date.now());
-    const id = setInterval(() => setNow(Date.now()), 500);
-    return () => clearInterval(id);
+    return whileShown(() => setNow(Date.now()), 500);
   }, [due]);
   return due == null ? 0 : Math.max(0, Math.round((due - now) / 1000));
 }
@@ -545,8 +545,7 @@ function useSecondsSince(since: number | null): number {
   useEffect(() => {
     if (since == null) return;
     setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    return whileShown(() => setNow(Date.now()), 1000);
   }, [since]);
   return since == null ? 0 : Math.max(0, Math.floor((now - since) / 1000));
 }

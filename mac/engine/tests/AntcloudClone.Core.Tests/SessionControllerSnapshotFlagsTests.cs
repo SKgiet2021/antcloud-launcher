@@ -82,6 +82,28 @@ public class SessionControllerSnapshotFlagsTests
     }
 
     [Fact]
+    public async Task A_pc_kept_on_that_nobody_streamed_has_no_stream()
+    {
+        var t = new SessionSetup();
+        await t.Controller.LoginWithRefreshAsync();
+        await t.Controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        t.Socket.Raise(new NewConnectionEvent(2, true));
+        await Wait.UntilAsync(() => t.State == SessionState.Ready);
+        Assert.False(t.Controller.Snapshot.HoldHasNoStream);
+
+        await t.Controller.EnableKeepAliveAsync(Settings);
+
+        Assert.Equal(SessionState.KeepAlive, t.State);
+        Assert.True(t.Controller.Snapshot.HoldHasNoStream);
+        Assert.False(t.Controller.Snapshot.HoldIsSmall);
+
+        await t.Controller.ConnectAsync(Settings).WaitAsync(Soon);
+
+        Assert.False(t.Controller.Snapshot.HoldHasNoStream);
+        await t.Controller.StopAsync();
+    }
+
+    [Fact]
     public async Task A_visible_stream_hidden_in_keep_alive_is_not_the_small_stream()
     {
         var t = await new SessionSetup().StreamAsync();
@@ -90,6 +112,7 @@ public class SessionControllerSnapshotFlagsTests
         await t.Controller.SwitchToKeepAliveAsync(Settings);
 
         Assert.Equal(SessionState.KeepAlive, t.State);
+        Assert.False(t.Controller.Snapshot.HoldHasNoStream);
         Assert.False(t.Controller.Snapshot.HoldIsSmall);
         await t.Controller.StopAsync();
         Assert.False(t.Controller.Snapshot.HoldIsSmall);

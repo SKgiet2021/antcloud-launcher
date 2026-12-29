@@ -164,7 +164,7 @@ macx {
         LIBS += -lssl.3 -lcrypto.3 -lavcodec.61 -lavutil.59 -lswscale.8 -lopus -framework SDL2 -framework SDL2_ttf
     }
 
-    LIBS += -lobjc -framework VideoToolbox -framework AVFoundation -framework CoreVideo -framework CoreGraphics -framework CoreMedia -framework AppKit -framework Metal -framework QuartzCore -framework AudioToolbox -framework CoreImage -framework ImageIO -framework GameController -weak_framework MetalFX
+    LIBS += -lobjc -framework VideoToolbox -framework AVFoundation -framework CoreVideo -framework CoreGraphics -framework CoreMedia -framework AppKit -framework Carbon -framework Metal -framework QuartzCore -framework AudioToolbox -framework CoreImage -framework ImageIO -framework GameController -weak_framework MetalFX
 
     # For libsoundio
     LIBS += -framework CoreAudio -framework AudioUnit
@@ -403,13 +403,14 @@ macx {
 
     SOURCES += \
         backend/macvisibility.mm \
+        backend/macmini.mm \
         backend/macrawmouse.mm \
         streaming/video/ffmpeg-renderers/vt_base.mm \
         streaming/video/ffmpeg-renderers/vt_avsamplelayer.mm \
         streaming/video/ffmpeg-renderers/vt_metal.mm
 
     # The recorder is written for automatic reference counting, the rest is not.
-    ARC_SOURCES = streaming/macrecorder.mm
+    ARC_SOURCES = streaming/macrecorder.mm streaming/macreplay.mm
     arc.input = ARC_SOURCES
     arc.output = ${QMAKE_FILE_BASE}.o
     arc.commands = $(CXX) $(CXXFLAGS) $(INCPATH) -fobjc-arc -c ${QMAKE_FILE_NAME} -o ${QMAKE_FILE_OUT}
@@ -419,9 +420,14 @@ macx {
 
     HEADERS += \
         backend/macvisibility.h \
+        backend/macmini.h \
         backend/macrawmouse.h \
         streaming/macrecorder.h \
+        streaming/macreplay.h \
+        streaming/replayring.h \
         streaming/video/ffmpeg-renderers/vt.h
+
+    SOURCES += streaming/replayring.cpp
 }
 soundio {
     message(libsoundio audio renderer selected)

@@ -17,6 +17,12 @@ public sealed partial record SessionSnapshot
     /// <summary>Only the small hidden stream is holding the PC while it is kept on.</summary>
     public bool HoldIsSmall { get; init; }
 
+    /// <summary>No stream is open at all, not even a hidden one: only the app keeps the PC on.</summary>
+    public bool HoldHasNoStream { get; init; }
+
+    /// <summary>The stream window is the small floating watching window.</summary>
+    public bool MiniStream { get; init; }
+
     /// <summary>One word for why the user's last stream ended or never opened, while the VM is still held.</summary>
     public string? StreamFailure { get; init; }
 }

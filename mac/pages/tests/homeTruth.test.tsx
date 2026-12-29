@@ -419,6 +419,28 @@ describe("data usage and history report metered data honestly", () => {
     expect(container!.textContent).toContain("PC is off");
   });
 
+  it("home does not doubt that the PC is off after a shutdown, or when Antcloud ended the session", async () => {
+    const page = () => (
+      <MemoryRouter>
+        <DashboardScreen />
+      </MemoryRouter>
+    );
+    const justNow = (ended: string) => [record("r1", 0, 0, { start: new Date(2026, 11, 23, 11, 58, 30), minutes: 1, ended })];
+    const idle = { state: "Idle", keepAliveEnabled: false, reconnectOffered: false };
+    h.state = makeState({ recent: justNow("you"), snapshot: { ...idle, shutDown: true } });
+    await render(page());
+    expect(container!.textContent).toContain("PC is off");
+
+    for (const ended of ["plan", "reset"]) {
+      h.state = makeState({ recent: justNow(ended), snapshot: idle });
+      await rerender(page());
+      expect(container!.textContent, ended).toContain("PC is off");
+    }
+    h.state = makeState({ recent: justNow("lost"), snapshot: idle });
+    await rerender(page());
+    expect(container!.textContent).toContain("PC may still be on");
+  });
+
   it("history adds down and up per session and totals across all records even when a filter is active", async () => {
     h.state = makeState({
       recent: [record("r1", 5_000_000, 2_000_000)],

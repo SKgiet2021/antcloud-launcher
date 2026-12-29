@@ -4,6 +4,7 @@ import type {
   MachineInfo,
   PlanSnapshot,
   SessionRecord,
+  StreamResolution,
   StreamSettings,
   StreamStatus,
   SessionSnapshot,
@@ -62,19 +63,31 @@ export const BridgeMethods = {
   settingsGet: "settings.get",
   settingsSet: "settings.set",
   settingsApplyPreset: "settings.applyPreset",
+  scheduleGet: "schedule.get",
+  scheduleSet: "schedule.set",
+  scheduleSkip: "schedule.skip",
   keepAliveToggle: "keepAlive.toggle",
   sessionHideStream: "session.hideStream",
+  sessionLowerQuality: "session.lowerQuality",
   keepAliveSet: "keepAlive.set",
   secondDisplayStart: "secondDisplay.start",
   secondDisplayStop: "secondDisplay.stop",
   secondDisplayStatus: "secondDisplay.status",
   linkStatus: "link.status",
   linkSignIn: "link.signIn",
+  linkSignOut: "link.signOut",
   gamesList: "games.list",
   gamesArt: "games.art",
   gamesPlay: "games.play",
   gamesCancel: "games.cancel",
   gamesShow: "games.show",
+  gamesSetSettings: "games.setSettings",
+  filesList: "files.list",
+  filesSend: "files.send",
+  filesCancel: "files.cancel",
+  downloadsGet: "downloads.get",
+  downloadsSet: "downloads.set",
+  downloadsCancel: "downloads.cancel",
   micStatus: "mic.status",
   micSet: "mic.set",
   micOpenSettings: "mic.openSettings",
@@ -88,6 +101,8 @@ export const BridgeMethods = {
   historyList: "history.list",
   logsTail: "logs.tail",
   clipboardPaste: "clipboard.paste",
+  sessionMiniStream: "session.miniStream",
+  sessionSaveReplay: "session.saveReplay",
   shellOpenPlans: "shell.openPlans",
   shellOpenSignup: "shell.openSignup",
   shellOpenSupport: "shell.openSupport",
@@ -104,6 +119,17 @@ export const BridgeMethods = {
   recordingStatus: "recording.status",
   recordingShowInFolder: "recording.showInFolder",
   updateCheck: "update.check",
+  vegaGet: "vega.get",
+  vegaAsk: "vega.ask",
+  vegaSet: "vega.set",
+  vegaAddService: "vega.addService",
+  vegaRemoveService: "vega.removeService",
+  vegaSetKey: "vega.setKey",
+  vegaRemoveKey: "vega.removeKey",
+  vegaTest: "vega.test",
+  vegaModels: "vega.models",
+  vegaShow: "vega.show",
+  vegaForget: "vega.forget",
 } as const;
 
 /* —————————————————————————————— events ——————————————————————————————— */
@@ -112,12 +138,14 @@ export const BridgeEvents = {
   snapshotChanged: "session.snapshotChanged",
   planChanged: "session.planChanged",
   streamStatusChanged: "session.streamStatusChanged",
+  qualityChanged: "session.qualityChanged",
   timeLeftWarning: "session.timeLeftWarning",
   sessionEvent: "session.event",
   environmentChanged: "environment.changed",
   historyChanged: "history.changed",
   logsAppended: "logs.appended",
   settingsChanged: "settings.changed",
+  scheduleChanged: "schedule.changed",
   recordingChanged: "recording.changed",
   speedTestProgress: "speedTest.progress",
   speedTestChanged: "speedTest.changed",
@@ -125,6 +153,8 @@ export const BridgeEvents = {
   secondDisplayChanged: "secondDisplay.changed",
   micChanged: "mic.changed",
   gamesChanged: "games.changed",
+  filesChanged: "files.changed",
+  downloadsChanged: "downloads.changed",
 } as const;
 
 /** `{ type: NovaEvent }` payloads ride `session.event`; warnings also ride
@@ -185,6 +215,14 @@ export interface ClipboardPasteResult {
   message?: string;
 }
 
+/** Choices that belong to one game. Null means "same as always". */
+export interface GameSettings {
+  resolution: Exclude<StreamResolution, "Custom"> | null;
+  fps: number | null;
+  bitrateKbps: number | null;
+  mouse: "locked" | "free" | null;
+}
+
 /** A game or desktop shortcut found on the cloud PC. */
 export interface Game {
   id: string;
@@ -197,6 +235,7 @@ export interface Game {
   lastPlayed?: number;
   /** Shown on Home. */
   shown: boolean;
+  settings: GameSettings;
 }
 
 export interface GamesStatus {
@@ -206,12 +245,80 @@ export interface GamesStatus {
   games: Game[];
   /** Opens by itself once the stream is running. */
   pending?: { id: string; name: string } | null;
+  /** The game the running stream is playing through this list. */
+  active?: { id: string; name: string } | null;
+}
+
+export type FileSendState = "queued" | "sending" | "done" | "cancelled" | "failed";
+export type FileSendError =
+  | "folder"
+  | "notFound"
+  | "unreadable"
+  | "notConnected"
+  | "pcOff"
+  | "helperOld"
+  | "noRoom"
+  | "connection"
+  | "unconfirmed"
+  | "changed"
+  | "badName"
+  | "failed"
+  | "cancelled"
+  | null;
+
+/** One file being sent to Downloads\From Mac. */
+export interface FileSendItem {
+  id: string;
+  name: string;
+  totalBytes: number;
+  sentBytes: number;
+  state: FileSendState;
+  /** The name it got on the PC, when different. */
+  savedName?: string | null;
+  error?: FileSendError;
+}
+
+export interface FilesStatus {
+  /** "old" means the helper on the cloud PC is too old to take files. */
+  helper: "unknown" | "ready" | "old";
+  items: FileSendItem[];
+}
+
+export type DownloadsPhase = "off" | "watching" | "waiting" | "ask" | "turningOff" | "blocked";
+export type DownloadSourceState = "downloading" | "none" | "unknown";
+export type DownloadsReason =
+  | "helperOld"
+  | "linkOff"
+  | "unknown"
+  | "notifyFailed"
+  | "slept"
+  | "stopFailed"
+  | "upload"
+  | "sessionEnded"
+  | "turnedOff"
+  | null;
+
+/** Turn off when downloads finish, for this session. */
+export interface DownloadsStatus {
+  armed: boolean;
+  phase: DownloadsPhase;
+  helper: "unknown" | "ready" | "old";
+  steam: DownloadSourceState;
+  epic: DownloadSourceState;
+  quietLeftSec: number | null;
+  /** When the 2-minute warning ends, ISO date. */
+  turnOffAt: string | null;
+  reason?: DownloadsReason;
 }
 
 export interface LinkStatus {
   available: boolean;
   state: "connected" | "waiting" | "starting" | "sign-in" | "error" | "off";
   canSignIn: boolean;
+  /** The Tailscale account of this side, once it is signed in. */
+  account?: string | null;
+  /** Why the link is in the error state, as reported by the host. Never shown as it is. */
+  detail?: string | null;
   clipboardAccess?: "ok" | "ask" | "denied";
 }
 
@@ -306,4 +413,133 @@ export interface LogLineWire {
   t?: string;
   level?: LogLine["level"];
   msg: string;
+}
+
+/* ——————————————————————————————- Vega ———————————————————————————————— */
+
+/** How a service wants to be asked. */
+export type VegaFormat = "openai" | "anthropic";
+
+/** What a sentence from the app's window should become: do it on the PC, or only answer. */
+export type VegaAsk = "pc" | "ask";
+
+/** What a model can take in or give out. */
+export type VegaSense = "text" | "image" | "audio" | "video" | "file";
+
+/** The jobs a model can do for Vega. */
+export type VegaJob = "brain" | "hearing" | "speaking" | "live";
+
+/** A model's main use. */
+export type VegaModelKind = "chat" | "live" | "hears" | "speaks" | "other";
+
+/** A place that offers models: a base address, a style and a key in the Keychain. */
+export interface VegaService {
+  id: string;
+  name: string;
+  format: VegaFormat;
+  address: string;
+}
+
+/** One service and one model of it. Empty strings mean nothing is picked. */
+export interface VegaModelPick {
+  service: string;
+  model: string;
+}
+
+export interface VegaHearingChoice {
+  how: "mac" | "service";
+  pick: VegaModelPick;
+}
+
+export interface VegaSpeakingChoice {
+  how: "off" | "mac" | "service";
+  pick: VegaModelPick;
+  /** The service's voice name, for example "alloy". */
+  speaker: string;
+}
+
+export interface VegaLiveChoice {
+  on: boolean;
+  pick: VegaModelPick;
+  /** Empty: the usual voice. */
+  speaker: string;
+}
+
+/** Who works on the PC when the owner talks to Vega. */
+export type VegaAgent = "live" | "both";
+
+/** How the owner agrees to a risky step. */
+export type VegaConfirm = "click" | "voice";
+
+/** Everything about Vega the person can set. Keys are never in here. */
+export interface VegaSettings {
+  enabled: boolean;
+  services: VegaService[];
+  brain: VegaModelPick;
+  hearing: VegaHearingChoice;
+  speaking: VegaSpeakingChoice;
+  live: VegaLiveChoice;
+  search: boolean;
+  everyStep: boolean;
+  remembers: boolean;
+  /** "live": Google's live voice does it all. "both": long, hard jobs go to the assistant. */
+  agent: VegaAgent;
+  /** "click": a click on Go ahead in the bar. "voice": during live talk the owner's spoken yes is enough. */
+  confirm: VegaConfirm;
+}
+
+/** Only the top-level parts of the settings that changed. Services change on their own. */
+export type VegaSettingsPatch = Partial<Omit<VegaSettings, "services">>;
+
+export type VegaLiveKind = "gemini" | "openai";
+
+/** One model a service offers, with what it can do. */
+export interface VegaModel {
+  id: string;
+  name: string;
+  kind: VegaModelKind;
+  takes: VegaSense[];
+  gives: VegaSense[];
+  /** False: the service did not say, so kind, takes and gives are a guess from the name. */
+  known: boolean;
+  /** How much it can read at once, in tokens. */
+  context?: number;
+  /** The jobs it can do. */
+  fits: VegaJob[];
+  /** The jobs this app suggests it for. */
+  suggested: VegaJob[];
+}
+
+/** What the page needs to draw the Vega settings. Never holds a key. */
+export interface VegaState {
+  settings: VegaSettings;
+  /** Whether a key is saved for each service, and for "search". */
+  keys: Record<string, boolean>;
+  /** Whether a key is needed. False for a model on this Mac. */
+  needsKey: Record<string, boolean>;
+  /** Only the services that offer spoken conversation, and which one they have. */
+  live: Record<string, VegaLiveKind>;
+  shortcut: string;
+  /** On, with a main model picked, its service there, and its key if it needs one. */
+  ready: boolean;
+}
+
+export interface VegaTestResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface VegaModelsResult {
+  models: VegaModel[];
+}
+
+export interface VegaAddServiceInput {
+  name: string;
+  format: VegaFormat;
+  address: string;
+  key: string;
+}
+
+export interface VegaAddServiceResult extends VegaState {
+  added: string;
 }

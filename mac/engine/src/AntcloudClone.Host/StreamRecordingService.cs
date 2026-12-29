@@ -52,6 +52,9 @@ public sealed class StreamRecordingService : IRecordingService
     internal TimeSpan StartReplyTimeout { get; set; } = TimeSpan.FromSeconds(6);
     internal TimeSpan ScreenshotReplyTimeout { get; set; } = TimeSpan.FromSeconds(5);
     internal TimeSpan DisposeTimeout { get; set; } = TimeSpan.FromSeconds(10);
+    internal TimeSpan ReplayConfigureBudget { get; set; } = TimeSpan.FromSeconds(5);
+    internal TimeSpan ReplayRetryDelay { get; set; } = TimeSpan.FromMilliseconds(150);
+    internal TimeSpan ReplayReplyTimeout { get; set; } = TimeSpan.FromSeconds(3);
     internal string OutputDirectory => _outputDirectory;
 
     /// <summary>Free bytes where the videos go; null when that is unknown.</summary>
@@ -473,6 +476,96 @@ public sealed class StreamRecordingService : IRecordingService
         {
             await finished.ConfigureAwait(false);
         }
+    }
+
+    public async Task ConfigureReplayAsync(bool enabled, int seconds, CancellationToken ct = default)
+    {
+        var pid = _clientProcessId();
+        if (pid is null or <= 0)
+        {
+            return;
+        }
+
+        var command = JsonSerializer.Serialize(new
+        {
+            cmd = "replay.configure",
+            enabled,
+            seconds,
+            folder = _outputDirectory
+        });
+        var deadline = Stopwatch.StartNew();
+        while (!ct.IsCancellationRequested && deadline.Elapsed < ReplayConfigureBudget)
+        {
+            try
+            {
+                using var pipe = new NamedPipeClientStream(".", _pipeName(pid.Value), PipeDirection.InOut, PipeOptions.Asynchronous);
+                var connectMs = Math.Max(1, (int)ConnectTimeout.TotalMilliseconds);
+                await pipe.ConnectAsync(connectMs, ct).ConfigureAwait(false);
+                if (await SendReplayAsync(pipe, command, ct).ConfigureAwait(false))
+                {
+                    return;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Log("replay configure connect failed: " + ex.Message);
+            }
+
+            try
+            {
+                await Task.Delay(ReplayRetryDelay, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
+        Log("replay configure was not delivered");
+    }
+
+    private async Task<bool> SendReplayAsync(Stream pipe, string command, CancellationToken ct)
+    {
+        await WriteLineAsync(pipe, command, ct).ConfigureAwait(false);
+        await WriteLineAsync(pipe, "{\"cmd\":\"ping\"}", ct).ConfigureAwait(false);
+
+        using var reader = new StreamReader(
+            pipe, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(ReplayReplyTimeout);
+        while (!timeout.IsCancellationRequested)
+        {
+            string? line;
+            try
+            {
+                line = await reader.ReadLineAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            if (line is null)
+            {
+                break;
+            }
+
+            if (line.Contains("\"type\":\"pong\"", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public UiScreenshotResult Screenshot(string? format = null)
