@@ -11,7 +11,7 @@
 .off{animation:off 14s linear infinite}@keyframes off{0%,40%{opacity:1}43%,92%{opacity:0}95%,100%{opacity:1}}
 .wave{transform-origin:905px 226px;animation:wave 14s ease-out infinite;opacity:0}@keyframes wave{0%,40%{opacity:0;transform:scale(1)}41%{opacity:.75}56%,100%{opacity:0;transform:scale(1.32)}}
 .glow{animation:glow 14s ease-in-out infinite}@keyframes glow{0%,40%{opacity:.3}46%,92%{opacity:1}97%,100%{opacity:.3}}
-.mark{animation:rise 1.1s cubic-bezier(.2,.8,.2,1) both}@keyframes rise{from{opacity:0;transform:translateY(14px)}}
+
 .tw{animation:tw 4.8s steps(1) infinite}.tw2{animation-delay:-1.6s}.tw3{animation-delay:-3.2s}@keyframes tw{0%{opacity:.25}33%{opacity:.45}66%{opacity:.85}}
 .fly{opacity:0;animation:fly 14s ease-in infinite}@keyframes fly{0%,37%{opacity:0;transform:translateX(260px)}40%{opacity:.45}50%{opacity:.35}54%,100%{opacity:0;transform:translateX(-900px)}}
 .vega{animation:vega 14s cubic-bezier(.3,1.35,.5,1) infinite}@keyframes vega{0%,49%{transform:translateY(215px)}55%,91%{transform:none}96%,100%{transform:translateY(215px)}}
