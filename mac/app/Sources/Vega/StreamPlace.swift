@@ -33,8 +33,18 @@ import VegaKit
             NSWorkspace.didUnhideApplicationNotification,
         ]
         for name in names {
-            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.refresh() }
+            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let bundle = app?.bundleIdentifier
+                let pid = app?.processIdentifier ?? 0
+                Task { @MainActor in
+                    // The second display has the stream's bundle id, but it is not the window Vega follows.
+                    if bundle == StreamProcess.bundleIdentifier,
+                       StreamProcess.isSecondDisplay(pid: pid) || StreamProcess.wasSecondDisplay(pid: pid) {
+                        return
+                    }
+                    self?.refresh()
+                }
             })
         }
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -65,7 +75,7 @@ import VegaKit
     /// it is gone the timer stops and only the workspace notifications bring this back.
     func refresh() {
         guard !paused else { return }
-        let app = Self.findApp?() ?? NSRunningApplication.runningApplications(withBundleIdentifier: OpenStream.bundle).first { !$0.isTerminated }
+        let app = Self.findApp?() ?? StreamProcess.mainStream()
         if app != nil { startTimer() } else { stopTimer() }
         // Nothing to ask the window list when the stream does not run or has no window on the screen.
         let found: (frame: CGRect, picture: CGRect?)? = app.flatMap { running in

@@ -62,6 +62,7 @@ export function defaultVegaSettings(): VegaSettings {
     search: false,
     everyStep: false,
     remembers: true,
+    watchesLive: true,
     agent: "live",
     confirm: "click",
   };

@@ -50,6 +50,7 @@ public sealed class ClipboardSync : IDisposable
     private Task? _connectLoop;
     private Task? _pollLoop;
     private string _lastText = string.Empty;
+    private string _notedTooLarge = string.Empty;
     private DateTimeOffset _lastLinkLog = DateTimeOffset.MinValue;
 
     // The last text that went over the link, in either direction, and when it was
@@ -116,6 +117,7 @@ public sealed class ClipboardSync : IDisposable
             _generation++;
             generation = _generation;
             _lastText = string.Empty;
+            _notedTooLarge = string.Empty;
             _linkEndedAt = DateTimeOffset.MinValue;
             _lastLinkLog = DateTimeOffset.MinValue;
             _linkReady = NewLinkSignal();
@@ -138,6 +140,7 @@ public sealed class ClipboardSync : IDisposable
             _enabled = false;
             _generation++;
             _lastText = string.Empty;
+            _notedTooLarge = string.Empty;
             cts = _cts;
             _cts = null;
             connectLoop = _connectLoop;
@@ -294,16 +297,13 @@ public sealed class ClipboardSync : IDisposable
             }
 
             _lastText = text;
+            // A fresh copy: the note may be given again.
+            _notedTooLarge = string.Empty;
         }
 
         if (Encoding.UTF8.GetByteCount(text) > MaxFrameBytes)
         {
-            Log("PC clipboard not sent, over 1 MB (" + text.Length + " chars)");
-            if (_stream is not null)
-            {
-                _note?.Invoke("Too much text to copy to your PC");
-            }
-
+            NoteTooLarge(text);
             return;
         }
 
@@ -322,6 +322,25 @@ public sealed class ClipboardSync : IDisposable
                 CancellationToken.None,
                 TaskContinuationOptions.DenyChildAttach,
                 TaskScheduler.Default);
+        }
+    }
+
+    private void NoteTooLarge(string text)
+    {
+        lock (_gate)
+        {
+            if (string.Equals(text, _notedTooLarge, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _notedTooLarge = text;
+        }
+
+        Log("PC clipboard not sent, over 1 MB (" + text.Length + " chars)");
+        if (_stream is not null)
+        {
+            _note?.Invoke("Too much text to copy to your PC");
         }
     }
 
@@ -467,7 +486,14 @@ public sealed class ClipboardSync : IDisposable
 
                     if (!pcHasIt)
                     {
-                        Send(current, generation);
+                        if (Encoding.UTF8.GetByteCount(current) > MaxFrameBytes)
+                        {
+                            NoteTooLarge(current);
+                        }
+                        else
+                        {
+                            Send(current, generation);
+                        }
                     }
                 }
 

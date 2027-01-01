@@ -43,6 +43,8 @@ const (
 	pcKeyLockout    = time.Minute
 
 	pcPairQuiet = 30 * time.Second
+	pcPairWait  = 65 * time.Second // a little shorter than the Mac's 70 seconds
+	pcPairGrace = 500 * time.Millisecond
 	pcAppCache  = 10 * time.Minute
 	pcAppFresh  = 5 * time.Second
 
@@ -51,7 +53,15 @@ const (
 	pcControlsRead    = 1200 * time.Millisecond // then what was read so far is the answer
 	pcControlLimit    = 300
 	pcControlNameMax  = 80
+
+	pcTaskbarLimit = 60
+	pcTaskbarRead  = 450 * time.Millisecond // the taskbar never holds up the front window
+	// Short: after a click the icon's name must say what is true now ("Speakers: Muted").
+	pcTaskbarCache = 300 * time.Millisecond
 )
+
+// pcCan is what this helper can do beyond its first version.
+var pcCan = []string{"files", "fields", "taskbar", "news", "send_to_mac", "outbox"}
 
 // The only folders that can be listed or opened.
 var pcFolders = []string{"Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"}
@@ -187,6 +197,13 @@ type ControlView struct {
 	// Partial is true when not everything in the window was looked at.
 	Partial bool
 	Why     string // why there is nothing to see, as one of the pcWhy texts
+
+	// Taskbar is what the taskbar and its open tray overflow show. Key names
+	// the taskbar windows and their rectangles, so the same list can be reused.
+	Taskbar       []RawControl
+	TaskbarKey    string
+	TaskbarDone   bool // the taskbar was read; an empty list is a real answer
+	TaskbarCached bool // the helper skipped the taskbar because the key matched
 }
 
 const (
@@ -196,15 +213,22 @@ const (
 )
 
 // RawControl is one element from UI Automation, with its rectangle in physical
-// pixels. Its Name is only ever safe to show: the control's own name, or a
-// separate label for an edit field or combo box; never what stands in a field,
-// and empty for a password field.
+// pixels. Its Name is only ever safe to show: the control's own name, a
+// fallback taken from its help or description text or a readable AutomationId,
+// or a separate label for an edit field or combo box; never what stands in a
+// field, and empty for a password field.
 type RawControl struct {
 	Type                     int32
 	Name                     string
 	FromLabel                bool   // Name came from LabeledBy, not from the field itself
-	OwnName                  bool   // Name is the field's own, checked against its value
+	OwnName                  bool   // Name is safe for the field: its own or a fallback checked against its value
 	label                    string // test stand-in for the LabeledBy label's name
+	helpText                 string // test stand-in for cached HelpText
+	fullDescription          string // test stand-in for cached FullDescription
+	legacyName               string // test stand-in for cached LegacyIAccessible Name
+	legacyDescription        string // test stand-in for cached LegacyIAccessible Description
+	legacyHelp               string // test stand-in for cached LegacyIAccessible Help
+	automationId             string // test stand-in for cached AutomationId
 	value                    string // test stand-in for the cached ValueValue
 	valueOK                  bool   // test stand-in: the cached value could be read
 	valuePattern             bool   // test stand-in for IsValuePatternAvailable
@@ -222,27 +246,35 @@ type RawControl struct {
 // PC carries out the small fixed set of actions the Mac may ask for. Every
 // Windows call is a field so the tests need no Windows.
 type PC struct {
-	Ask        func(name string, alreadyPaired bool) bool
-	Apps       func() ([]App, error)
-	OpenApp    func(App) error
-	Windows    func() []Window
-	Show       func(Window) error
-	Place      func(Window, string) (string, error)
-	Version    int // 10 or 11, 0 when unknown
-	Folder     func(name string) (string, error)
-	Open       func(string) error
-	BinCount   func() (int, error)
-	EmptyBin   func() error
-	Recycle    func(path string) error
-	MoveFile   func(from, to string) error
-	RenameFile func(from, to string) error
-	Volume     func() (int, bool, error)
-	SetVolume  func(int) error
-	Mute       func(bool) error
-	Dark       func(bool) error
-	Controls   func(context.Context) (ControlView, error)
-	Fields     func(context.Context, FieldRequest) (FieldResult, error)
-	Games      *Library
+	Ask         func(name string, alreadyPaired bool) bool
+	AskCtx      func(ctx context.Context, name string, alreadyPaired bool) bool
+	Apps        func() ([]App, error)
+	OpenApp     func(App) error
+	Windows     func() []Window
+	Show        func(Window) error
+	Place       func(Window, string) (string, error)
+	Version     int // 10 or 11, 0 when unknown
+	Folder      func(name string) (string, error)
+	Open        func(string) error
+	BinCount    func() (int, error)
+	BinInfo     func() (int, int64, error)
+	BinSnapshot func() (string, error)
+	EmptyBin    func(snapshot string) error
+	binSnapCtx  func(context.Context) (string, error)
+	emptyBinCtx func(context.Context, string) error
+	Recycle     func(path string) error
+	MoveFile    func(from, to string) error
+	RenameFile  func(from, to string) error
+	Free        func(string) (uint64, error)
+	fileByID    func(job *pcShellJob, from, to, id string) error
+	Volume      func() (int, bool, error)
+	SetVolume   func(int) error
+	Mute        func(bool) error
+	Dark        func(bool) error
+	Controls    func(context.Context) (ControlView, error)
+	Fields      func(context.Context, FieldRequest) (FieldResult, error)
+	Games       *Library
+	NewsSource  newsSource
 
 	Dir  string
 	Logf func(string, ...any)
@@ -260,10 +292,19 @@ type PC struct {
 	later        func(func())     // tests do it at once
 	controlsWait time.Duration    // tests can shorten the 1500 ms limit
 	fieldsWait   time.Duration    // tests can shorten the 4 s limit
+	pairWait     time.Duration    // tests can shorten the pairing question
 
 	// One read of the controls at a time. It runs in a helper copy of this
 	// program that is killed when the time is up, so nothing stays behind.
 	controlsBusy bool
+
+	taskbarKey   string
+	taskbarItems []RawControl
+	taskbarAt    time.Time
+
+	newsMu      sync.Mutex
+	newsWatcher *newsFeed
+	measurement measureGate
 }
 
 // pcKeyTries remembers one caller's wrong keys.
@@ -274,30 +315,34 @@ type pcKeyTries struct {
 
 func newPC(dir string, logf func(string, ...any), library *Library) *PC {
 	return &PC{
-		Ask:        askPC,
-		Apps:       pcApps,
-		OpenApp:    openPCApp,
-		Windows:    pcWindowsDetailed,
-		Show:       showPCWindow,
-		Place:      placePCWindow,
-		Version:    pcVersion(),
-		Folder:     pcFolder,
-		Open:       pcOpen,
-		BinCount:   pcBinCount,
-		EmptyBin:   pcEmptyBin,
-		Recycle:    pcRecycle,
-		MoveFile:   pcMoveFile,
-		RenameFile: pcRenameFile,
-		Volume:     pcVolume,
-		SetVolume:  pcSetVolume,
-		Mute:       pcMute,
-		Dark:       pcDark,
-		Controls:   controlsFromHelper,
-		Fields:     fieldsFromHelper,
-		Games:      library,
-		Dir:        dir,
-		Logf:       logf,
-		later:      func(f func()) { go f() },
+		AskCtx:      askPC,
+		Apps:        pcApps,
+		OpenApp:     openPCApp,
+		Windows:     pcWindowsDetailed,
+		Show:        showPCWindow,
+		Place:       placePCWindow,
+		Version:     pcVersion(),
+		Folder:      pcFolder,
+		Open:        pcOpen,
+		BinInfo:     pcBinInfo,
+		binSnapCtx:  pcBinSnapshot,
+		emptyBinCtx: pcEmptyBin,
+		Recycle:     pcRecycle,
+		MoveFile:    pcMoveFile,
+		RenameFile:  pcRenameFile,
+		Free:        outboxDiskFree,
+		fileByID:    pcFileByID,
+		Volume:      pcVolume,
+		SetVolume:   pcSetVolume,
+		Mute:        pcMute,
+		Dark:        pcDark,
+		Controls:    controlsFromHelper,
+		Fields:      fieldsFromHelper,
+		Games:       library,
+		NewsSource:  pcNewsSource(),
+		Dir:         dir,
+		Logf:        logf,
+		later:       func(f func()) { go f() },
 	}
 }
 
@@ -326,7 +371,9 @@ func (p *PC) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /pc/pair", p.pair)
 	mux.HandleFunc("GET /pc/lists", p.withKey(p.lists))
 	mux.HandleFunc("GET /pc/controls", p.withKey(p.controls))
+	mux.HandleFunc("GET /pc/news", p.withKey(p.news))
 	mux.HandleFunc("POST /pc/do", p.withKey(p.do))
+	mux.HandleFunc("POST /pc/measure", p.withKey(p.measurement.start))
 }
 
 func pcWrite(w http.ResponseWriter, code int, v any) {
@@ -337,6 +384,10 @@ func pcWrite(w http.ResponseWriter, code int, v any) {
 
 func pcSay(w http.ResponseWriter, code int, say string) {
 	pcWrite(w, code, map[string]any{"say": say})
+}
+
+func pcDoneError(w http.ResponseWriter, code int, msg string) {
+	pcWrite(w, code, map[string]any{"error": msg, "done": false})
 }
 
 // readBody refuses anything over 4 KB and ignores the Content-Type.
@@ -481,7 +532,12 @@ func (p *PC) about(w http.ResponseWriter, r *http.Request) {
 		pcSay(w, http.StatusTooManyRequests, "Too many wrong keys; try again in a minute.")
 		return
 	}
-	out := map[string]any{"version": 1, "paired": paired, "yours": ok}
+	out := map[string]any{
+		"version": 2,
+		"paired":  paired,
+		"yours":   ok,
+		"can":     pcCan,
+	}
 	if ok {
 		// The first list takes Windows seconds: have it ready when it is asked for.
 		p.later(func() { _, _ = p.cachedApps() })
@@ -545,10 +601,13 @@ func (p *PC) pair(w http.ResponseWriter, r *http.Request) {
 	p.pairing = true
 	p.mu.Unlock()
 
-	yes := false
-	if p.Ask != nil {
-		yes = p.Ask(name, alreadyPaired)
+	wait := pcPairWait
+	if p.pairWait > 0 {
+		wait = p.pairWait
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), wait)
+	yes := p.askPair(ctx, name, alreadyPaired)
+	cancel()
 
 	p.mu.Lock()
 	p.pairing = false
@@ -579,6 +638,39 @@ func (p *PC) pair(w http.ResponseWriter, r *http.Request) {
 	pcWrite(w, http.StatusOK, map[string]any{"paired": true})
 }
 
+// askPair waits for the question, but not for ever. No answer is a no, and
+// the pairing slot is free once the question has closed.
+func (p *PC) askPair(ctx context.Context, name string, alreadyPaired bool) bool {
+	if p.AskCtx == nil && p.Ask == nil {
+		return false
+	}
+	done := make(chan bool, 1)
+	go func() {
+		yes := false
+		if p.AskCtx != nil {
+			yes = p.AskCtx(ctx, name, alreadyPaired)
+		} else {
+			yes = p.Ask(name, alreadyPaired)
+		}
+		done <- yes
+	}()
+	select {
+	case yes := <-done:
+		return yes
+	case <-ctx.Done():
+		// A real question closes itself when the context ends. Give it a
+		// moment to do so before the slot is let go.
+		grace := time.NewTimer(pcPairGrace)
+		defer grace.Stop()
+		select {
+		case yes := <-done:
+			return yes
+		case <-grace.C:
+			return false
+		}
+	}
+}
+
 // pcPairText is the yes/no question shown on the PC. When a Mac is already
 // paired it says so, and that this one takes its place.
 func pcPairText(name string, alreadyPaired bool) string {
@@ -586,7 +678,7 @@ func pcPairText(name string, alreadyPaired bool) string {
 	if alreadyPaired {
 		text += "A Mac is already paired with this PC. If you allow this one, it takes that Mac's place and the old key stops working.\n\n"
 	}
-	return text + "It can also see the titles of open windows, the names of the files in your folders, and the names of the buttons, fields and list entries in the window in front. It can fill in boxes, choose from lists and set ticks in the window in front, and never in a password box. It can search your six folders, rename or move a file between them, move a file to the Recycle Bin, and empty the Recycle Bin for good.\n\nIt cannot run commands or open a path you type. Allow it?"
+	return text + "It can also see the titles of open windows, the names of the files in your folders, and the names of the buttons, fields and list entries in the window in front. It can fill in boxes, choose from lists and set ticks in the window in front, and never in a password box. It can search your six folders, rename or move a file between them, send a copy of a file to your Mac, move a file to the Recycle Bin, and empty the Recycle Bin for good.\n\nIt cannot run commands or open a path you type. Allow it?"
 }
 
 func pcValidKey(k string) bool {
@@ -671,6 +763,18 @@ func pcControlKind(raw RawControl) (string, bool) {
 	return "", false
 }
 
+// pcControlNameFor is the name /controls shows for a control, and the name
+// field acts compare against.
+func pcControlNameFor(raw RawControl, kind string) string {
+	if raw.Password {
+		return ""
+	}
+	if (kind == "edit" || kind == "combo box") && !raw.FromLabel && !raw.OwnName {
+		return ""
+	}
+	return pcCutNameN(raw.Name, pcControlNameMax)
+}
+
 type pcScreen struct {
 	Width  int `json:"width"`
 	Height int `json:"height"`
@@ -694,6 +798,7 @@ type pcControlsAnswer struct {
 	Controls []pcControlEntry `json:"controls"`
 	Partial  bool             `json:"partial,omitempty"` // there may be more than these
 	Say      string           `json:"say,omitempty"`     // why there is nothing to press
+	Taskbar  []pcControlEntry `json:"taskbar,omitempty"`
 }
 
 // pcFraction turns a length in physical pixels into a 0..1 fraction of the
@@ -751,17 +856,12 @@ func pcBuildControls(view ControlView) pcControlsAnswer {
 		}
 		e := pcControlEntry{
 			Kind:    kind,
-			Name:    pcCutNameN(raw.Name, pcControlNameMax),
+			Name:    pcControlNameFor(raw, kind),
 			X:       pcFraction(cx / monW),
 			Y:       pcFraction(cy / monH),
 			W:       pcFraction((raw.Right - raw.Left) / monW),
 			H:       pcFraction((raw.Bottom - raw.Top) / monH),
 			Enabled: raw.Enabled,
-		}
-		// A field or a combo box may call what was typed its name; only a label
-		// or a name the reader checked against the value is safe to hand out.
-		if raw.Password || ((kind == "edit" || kind == "combo box") && !raw.FromLabel && !raw.OwnName) {
-			e.Name = ""
 		}
 		if raw.Toggle {
 			on := raw.ToggleOn
@@ -793,7 +893,116 @@ func pcBuildControls(view ControlView) pcControlsAnswer {
 		e.ID = len(ans.Controls) + 1
 		ans.Controls = append(ans.Controls, e)
 	}
+	ans.Taskbar = pcBuildTaskbar(view, len(ans.Controls))
 	return ans
+}
+
+// pcTaskbarKinds are the control kinds asked for and kept on the taskbar:
+// things one can press, not fields.
+var pcTaskbarKinds = []int32{uiaButton, uiaCheckBox, uiaRadioButton, uiaSlider, uiaTabItem,
+	uiaMenuItem, uiaListItem, uiaTreeItem, uiaHyperlink, uiaSplitButton}
+
+func pcTaskbarKind(kind string) bool {
+	switch kind {
+	case "button", "switch", "checkbox", "radio", "slider", "tab", "menu item",
+		"list item", "tree item", "link", "split button":
+		return true
+	}
+	return false
+}
+
+// pcBuildTaskbar shapes the taskbar controls like the front window's and
+// numbers them on after those, so no id appears twice.
+func pcBuildTaskbar(view ControlView, base int) []pcControlEntry {
+	if len(view.Taskbar) == 0 || view.Width <= 0 || view.Height <= 0 {
+		return nil
+	}
+	monW, monH := float64(view.Width), float64(view.Height)
+	type placed struct {
+		entry    pcControlEntry
+		cy, cx   float64
+		original int
+	}
+	found := make([]placed, 0, len(view.Taskbar))
+	for i, raw := range view.Taskbar {
+		kind, ok := pcControlKind(raw)
+		if !ok || !pcTaskbarKind(kind) || raw.Offscreen || pcVendor(raw.Name) {
+			continue
+		}
+		if raw.Right <= raw.Left || raw.Bottom <= raw.Top {
+			continue
+		}
+		cx := (raw.Left + raw.Right) / 2
+		cy := (raw.Top + raw.Bottom) / 2
+		if cx < 0 || cy < 0 || cx >= monW || cy >= monH {
+			continue
+		}
+		e := pcControlEntry{
+			Kind:    kind,
+			Name:    pcControlNameFor(raw, kind),
+			X:       pcFraction(cx / monW),
+			Y:       pcFraction(cy / monH),
+			W:       pcFraction((raw.Right - raw.Left) / monW),
+			H:       pcFraction((raw.Bottom - raw.Top) / monH),
+			Enabled: raw.Enabled,
+		}
+		if raw.Toggle {
+			on := raw.ToggleOn
+			e.On = &on
+		} else if raw.Selection {
+			on := raw.Selected
+			e.On = &on
+		}
+		found = append(found, placed{entry: e, cy: cy, cx: cx, original: i})
+	}
+	sort.SliceStable(found, func(i, j int) bool {
+		if found[i].cy != found[j].cy {
+			return found[i].cy < found[j].cy
+		}
+		if found[i].cx != found[j].cx {
+			return found[i].cx < found[j].cx
+		}
+		return found[i].original < found[j].original
+	})
+	if len(found) > pcTaskbarLimit {
+		found = found[:pcTaskbarLimit]
+	}
+	out := make([]pcControlEntry, 0, len(found))
+	for i := range found {
+		e := found[i].entry
+		e.ID = base + i + 1
+		out = append(out, e)
+	}
+	return out
+}
+
+// pcTaskbarHintKey carries the cached taskbar key to the helper process.
+type pcTaskbarHintKey struct{}
+
+const pcTaskbarHintEnv = "ANTCLOUD_LINK_TASKBAR_KEY"
+
+// pcFullscreenCovers is true when a window's visible frame covers the whole
+// main screen, as a game in full-screen mode does.
+func pcFullscreenCovers(r pcRect, w, h int) bool {
+	const tol int32 = 2
+	return r.left <= tol && r.top <= tol && r.right >= int32(w)-tol && r.bottom >= int32(h)-tol
+}
+
+func pcIsTaskbarClass(class string) bool {
+	switch strings.ToLower(class) {
+	case "shell_traywnd", "shell_secondarytraywnd",
+		"notifyiconoverflowwindow", "toplevelwindowforoverflowxamlisland":
+		return true
+	}
+	return false
+}
+
+func pcIsDesktopClass(class string) bool {
+	switch strings.ToLower(class) {
+	case "progman", "workerw":
+		return true
+	}
+	return pcIsTaskbarClass(class)
 }
 
 // pcControlsResult is what the hidden controls helper prints on stdout.
@@ -811,6 +1020,9 @@ var runControlsHelper = func(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	cmd := exec.CommandContext(ctx, exe, "-"+pcControlsMode)
+	if key, ok := ctx.Value(pcTaskbarHintKey{}).(string); ok && key != "" {
+		cmd.Env = append(os.Environ(), pcTaskbarHintEnv+"="+key)
+	}
 	hideControlsWindow(cmd)
 	return cmd.Output()
 }
@@ -868,6 +1080,9 @@ func (p *PC) controls(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), wait)
 	defer cancel()
+	if key, ok := p.taskbarCacheKey(); ok {
+		ctx = context.WithValue(ctx, pcTaskbarHintKey{}, key)
+	}
 	type result struct {
 		view ControlView
 		err  error
@@ -905,7 +1120,58 @@ func (p *PC) controls(w http.ResponseWriter, r *http.Request) {
 		pcSay(w, http.StatusInternalServerError, "Windows could not read the controls.")
 		return
 	}
-	pcWrite(w, http.StatusOK, pcBuildControls(res.view)) // and not a word of it in the log
+	view := p.useTaskbarCache(res.view)
+	pcWrite(w, http.StatusOK, pcBuildControls(view)) // and not a word of it in the log
+}
+
+// taskbarCacheKey gives the taskbar key of a recent good read, if any.
+func (p *PC) taskbarCacheKey() (string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.taskbarKey == "" || len(p.taskbarItems) == 0 || p.nowTime().Sub(p.taskbarAt) >= pcTaskbarCache {
+		return "", false
+	}
+	return p.taskbarKey, true
+}
+
+// useTaskbarCache keeps the last good taskbar list for a moment and reuses it
+// while the taskbar windows and their rectangles stay the same.
+func (p *PC) useTaskbarCache(view ControlView) ControlView {
+	if view.TaskbarKey == "" {
+		return view
+	}
+	now := p.nowTime()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	fresh := p.taskbarKey != "" && len(p.taskbarItems) > 0 && now.Sub(p.taskbarAt) < pcTaskbarCache
+	if view.TaskbarCached {
+		if fresh && p.taskbarKey == view.TaskbarKey {
+			view.Taskbar = append([]RawControl(nil), p.taskbarItems...)
+		} else {
+			view.Taskbar = nil
+		}
+		return view
+	}
+	if fresh && p.taskbarKey == view.TaskbarKey {
+		view.Taskbar = append([]RawControl(nil), p.taskbarItems...)
+		return view
+	}
+	if view.TaskbarDone {
+		p.taskbarKey = view.TaskbarKey
+		p.taskbarItems = append([]RawControl(nil), view.Taskbar...)
+		p.taskbarAt = now
+	}
+	return view
+}
+
+// Close stops the window news watcher when the helper closes.
+func (p *PC) Close() {
+	p.newsMu.Lock()
+	f := p.newsWatcher
+	p.newsMu.Unlock()
+	if f != nil {
+		f.Close()
+	}
 }
 
 // pcWindowEntry is one window in the window_states list. The older windows
@@ -948,7 +1214,7 @@ func (p *PC) lists(w http.ResponseWriter, r *http.Request) {
 		"windows":       windows,
 		"window_states": states,
 		"folders":       append([]string{}, pcFolders...),
-		"can":           []string{"files", "fields"},
+		"can":           pcCan,
 	}
 	if p.Version != 0 {
 		out["version"] = p.Version
@@ -1022,10 +1288,11 @@ func (p *PC) appCacheOld() bool {
 }
 
 // pcVendor hides the programs that keep the PC reachable: the link itself, the
-// second display and the streaming host.
+// second display, the streaming host and its auth helper.
 func pcVendor(name string) bool {
 	n := strings.ToLower(name)
-	return strings.Contains(n, "antcloud") || strings.Contains(n, "apollo") || strings.Contains(n, "sunshine")
+	return strings.Contains(n, "antcloud") || strings.Contains(n, "apollo") ||
+		strings.Contains(n, "sunshine") || strings.Contains(n, "vmauth")
 }
 
 // letters keeps lower-case letters and digits only, which is the one way names
@@ -1096,19 +1363,24 @@ func (p *PC) do(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Act     string   `json:"act"`
-		Name    string   `json:"name"`
-		Folder  string   `json:"folder"`
-		To      string   `json:"to"`
-		Where   string   `json:"where"`
-		Page    string   `json:"page"`
-		URL     string   `json:"url"`
-		Percent *float64 `json:"percent"`
-		On      *bool    `json:"on"`
-		X       *float64 `json:"x"`
-		Y       *float64 `json:"y"`
-		Window  string   `json:"window"`
-		Text    string   `json:"text"`
+		Act      string   `json:"act"`
+		Name     string   `json:"name"`
+		Folder   string   `json:"folder"`
+		To       string   `json:"to"`
+		ID       string   `json:"id"`
+		Kind     string   `json:"kind"`
+		Items    *int     `json:"items"`
+		Bytes    *int64   `json:"bytes"`
+		Snapshot string   `json:"snapshot"`
+		Where    string   `json:"where"`
+		Page     string   `json:"page"`
+		URL      string   `json:"url"`
+		Percent  *float64 `json:"percent"`
+		On       *bool    `json:"on"`
+		X        *float64 `json:"x"`
+		Y        *float64 `json:"y"`
+		Window   string   `json:"window"`
+		Text     string   `json:"text"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		pcSay(w, http.StatusBadRequest, "The request is not valid JSON.")
@@ -1135,15 +1407,17 @@ func (p *PC) do(w http.ResponseWriter, r *http.Request) {
 	case "find_file":
 		p.findFile(w, req.Name, req.Folder)
 	case "delete_file":
-		p.deleteFile(w, req.Name, req.Folder)
+		p.deleteFile(w, req.Name, req.Folder, req.ID)
 	case "rename_file":
-		p.renameFile(w, req.Name, req.Folder, req.To)
+		p.renameFile(w, req.Name, req.Folder, req.To, req.ID)
 	case "move_file":
-		p.moveFile(w, req.Name, req.Folder, req.To)
+		p.moveFile(w, req.Name, req.Folder, req.To, req.ID)
+	case "send_to_mac":
+		p.sendToMac(w, r.Context(), req.Name, req.Folder, req.ID)
 	case "bin_info":
-		p.binInfo(w)
+		p.binInfo(w, r.Context())
 	case "empty_bin":
-		p.emptyBin(w)
+		p.emptyBin(w, r.Context(), req.Items, req.Bytes, req.Snapshot)
 	case "open_bin":
 		p.openBin(w)
 	case "open_setting":
@@ -1157,11 +1431,13 @@ func (p *PC) do(w http.ResponseWriter, r *http.Request) {
 	case "dark_mode":
 		p.darkMode(w, req.On)
 	case "fill_field":
-		p.fillField(w, req.X, req.Y, req.Window, req.Text)
+		p.fillField(w, r.Context(), req.X, req.Y, req.Window, req.Name, req.Kind, req.Text)
 	case "pick_option":
-		p.pickOption(w, req.X, req.Y, req.Window, req.Text)
+		p.pickOption(w, r.Context(), req.X, req.Y, req.Window, req.Name, req.Kind, req.Text)
 	case "set_tick":
-		p.setTick(w, req.X, req.Y, req.Window, req.On)
+		p.setTick(w, r.Context(), req.X, req.Y, req.Window, req.Name, req.Kind, req.On)
+	case "press_control":
+		p.pressControl(w, r.Context(), req.X, req.Y, req.Window, req.Name, req.Kind)
 	default:
 		pcSay(w, http.StatusBadRequest, "I do not know that action.")
 	}

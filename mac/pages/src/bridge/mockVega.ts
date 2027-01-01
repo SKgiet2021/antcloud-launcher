@@ -396,6 +396,7 @@ export class MockVegaHost {
     if ("enabled" in patch) next.enabled = Boolean(patch.enabled);
     if ("search" in patch) next.search = Boolean(patch.search);
     if ("everyStep" in patch) next.everyStep = Boolean(patch.everyStep);
+    if ("watchesLive" in patch) next.watchesLive = Boolean(patch.watchesLive);
     if ("remembers" in patch) next.remembers = Boolean(patch.remembers);
     if ("agent" in patch) {
       if (patch.agent !== "live" && patch.agent !== "both") {

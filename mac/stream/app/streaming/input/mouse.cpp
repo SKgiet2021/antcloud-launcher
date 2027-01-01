@@ -19,11 +19,10 @@ bool SdlInputHandler::vegaMove(double x, double y, int streamWidth, int streamHe
     // The position event is relative to the stream's own size, not the window's.
     const short px = (short)qBound(0, (int)llround(x * streamWidth), streamWidth);
     const short py = (short)qBound(0, (int)llround(y * streamHeight), streamHeight);
-    LiSendMousePositionEvent(px, py, (short)streamWidth, (short)streamHeight);
-    return true;
+    return LiSendMousePositionEventOrdered(px, py, (short)streamWidth, (short)streamHeight) == 0;
 }
 
-bool SdlInputHandler::vegaButton(const QString& name, bool down)
+SdlInputHandler::VegaResult SdlInputHandler::vegaButton(const QString& name, bool down)
 {
     int button;
     if (name == QLatin1String("left")) {
@@ -42,20 +41,29 @@ bool SdlInputHandler::vegaButton(const QString& name, bool down)
         button = BUTTON_X2;
     }
     else {
-        return false;
+        return VegaResult::Invalid;
     }
 
     // No swapped buttons here: Vega names the PC's own button.
-    LiSendMouseButtonEvent(down ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, button);
     if (down) {
-        if (!m_VegaButtonsDown.contains(button)) {
-            m_VegaButtonsDown.append(button);
+        if (!pressMouseButton(button, MouseButtonHolderVega)) {
+            return VegaResult::Busy;
+        }
+        if (!m_VegaHeld.buttons.contains(button)) {
+            m_VegaHeld.buttons.append(button);
         }
     }
     else {
-        m_VegaButtonsDown.removeAll(button);
+        if (!m_VegaHeld.buttons.contains(button)) {
+            // Nothing of Vega's to let go; this must not end the owner's hold.
+            return VegaResult::Sent;
+        }
+        if (!releaseMouseButton(button, MouseButtonHolderVega)) {
+            return VegaResult::Busy;
+        }
+        m_VegaHeld.buttons.removeAll(button);
     }
-    return true;
+    return VegaResult::Sent;
 }
 
 bool SdlInputHandler::vegaScroll(int amount)
@@ -164,11 +172,19 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
             button = BUTTON_RIGHT;
     }
 
-    m_MouseButtonsDown[event->button] = event->state == SDL_PRESSED ? button : 0;
-    LiSendMouseButtonEvent(event->state == SDL_PRESSED ?
-                               BUTTON_ACTION_PRESS :
-                               BUTTON_ACTION_RELEASE,
-                           button);
+    if (event->state == SDL_PRESSED) {
+        if (pressMouseButton(button, MouseButtonHolderMouse)) {
+            m_MouseButtonsDown[event->button] = button;
+        }
+        else {
+            m_MouseButtonsDown[event->button] = 0;
+        }
+    }
+    else if (m_MouseButtonsDown[event->button] != 0) {
+        const int held = m_MouseButtonsDown[event->button];
+        m_MouseButtonsDown[event->button] = 0;
+        releaseMouseButton(held, MouseButtonHolderMouse);
+    }
 }
 
 void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)

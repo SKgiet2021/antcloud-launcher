@@ -18,6 +18,90 @@ public class SessionControllerRaceTests
     private static TaskCompletionSource Gate() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     [Fact]
+    public async Task Cancel_during_refresh_needs_no_answer_or_cooldown()
+    {
+        var t = await SignedInAsync();
+        t.Api.RefreshStarted = Gate();
+        t.Api.RefreshGate = Gate();
+        var start = t.Controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        await t.Api.RefreshStarted.Task.WaitAsync(Soon);
+        await t.Controller.StopAsync().WaitAsync(Soon);
+        t.Api.RefreshGate.SetResult();
+        await start.WaitAsync(Soon);
+        Assert.Equal(0, t.Socket.ConnectCalls);
+        Assert.Equal(SessionState.Idle, t.State);
+    }
+
+    [Fact]
+    public async Task Cancel_while_the_start_renews_the_sign_in_is_a_cancelled_start()
+    {
+        var t = await SignedInAsync();
+        t.Api.RefreshStarted = Gate();
+        t.Api.RefreshGate = Gate();
+        var start = t.Controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        await t.Api.RefreshStarted.Task.WaitAsync(Soon);
+
+        var result = await t.Controller.StopWithResultAsync().WaitAsync(Soon);
+        t.Api.RefreshGate.SetResult();
+        await start.WaitAsync(Soon);
+
+        Assert.False(result.Sent);
+        Assert.True(result.Cancelled);
+        Assert.Equal(SessionState.Idle, t.State);
+        Assert.Null(t.Controller.Snapshot.Error);
+        Assert.Equal(0, t.Socket.ConnectCalls);
+    }
+
+    [Fact]
+    public async Task Stop_before_the_connection_is_asked_for_is_a_cancelled_start()
+    {
+        var t = await SignedInAsync();
+        t.Socket.ConnectGate = Gate();
+        Task<StopResult>? stop = null;
+        t.Controller.SnapshotChanged += (_, s) =>
+        {
+            if (s.State == SessionState.Starting)
+            {
+                stop ??= t.Controller.StopWithResultAsync();
+            }
+        };
+
+        var start = t.Controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        await start.WaitAsync(Soon);
+
+        Assert.NotNull(stop);
+        var result = await stop!.WaitAsync(Soon);
+        Assert.False(result.Sent);
+        Assert.True(result.Cancelled);
+        Assert.Equal(SessionState.Idle, t.State);
+        Assert.Null(t.Controller.Snapshot.Error);
+        Assert.Equal(0, t.Socket.ConnectCalls);
+    }
+
+    [Fact]
+    public async Task Cancel_after_the_connection_was_asked_for_still_gives_a_cooldown()
+    {
+        var t = await SignedInAsync();
+        t.Socket.ConnectGate = Gate();
+        var start = t.Controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        await Wait.UntilAsync(() => t.Socket.HeldConnects == 1);
+        var closing = Gate();
+        t.Socket.DisconnectGate = closing;
+
+        var stop = t.Controller.StopWithResultAsync();
+        await Wait.UntilAsync(() => t.Socket.DisconnectCalls == 1);
+        t.Socket.ConnectGate.SetException(new OperationCanceledException("closed while it was being made"));
+        await start.WaitAsync(Soon);
+        closing.SetResult();
+        var result = await stop.WaitAsync(Soon);
+
+        Assert.False(result.Sent);
+        Assert.False(result.Cancelled);
+        Assert.Equal(SessionState.Cooldown, t.State);
+        Assert.Equal("stopNotSent", t.Controller.Snapshot.Error);
+    }
+
+    [Fact]
     public async Task Review_quitting_while_start_renews_sign_in_cannot_start_the_PC_later()
     {
         var t = await SignedInAsync();

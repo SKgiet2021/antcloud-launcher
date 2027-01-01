@@ -13,6 +13,12 @@
 #include <QElapsedTimer>
 #include <QTemporaryFile>
 #include <QRegularExpression>
+#include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <signal.h>
 
 // Don't let SDL hook our main function, since Qt is already
 // doing the same thing. This needs to be before any headers
@@ -44,6 +50,7 @@
 #endif
 
 #include "cli/listapps.h"
+#include "cli/seconddisplaycli.h"
 #include "cli/quitstream.h"
 #include "cli/startstream.h"
 #include "cli/pair.h"
@@ -54,6 +61,7 @@
 #include "gui/appmodel.h"
 #include "backend/autoupdatechecker.h"
 #include "backend/ipcmanager.h"
+#include "backend/seconddisplay.h"
 #include "backend/computermanager.h"
 #include "backend/systemproperties.h"
 #include "streaming/session.h"
@@ -309,6 +317,8 @@ LONG WINAPI UnhandledExceptionHandler(struct _EXCEPTION_POINTERS *ExceptionInfo)
 
 #endif
 
+static void requestCleanQuit();
+
 #ifdef Q_OS_DARWIN
 // True once this app wants to quit by itself or the launcher asked for it.
 static bool s_QuitExpected = false;
@@ -321,6 +331,10 @@ class QuitFilter : public QObject
     {
         if (event->type() != QEvent::Quit || object != QCoreApplication::instance() || s_QuitExpected) {
             return false;
+        }
+        if (SecondDisplay::isEnabled()) {
+            requestCleanQuit();
+            return true;
         }
         return Session::leaveFromOutside(macAcceptSystemQuit());
     }
@@ -342,6 +356,42 @@ static void requestCleanQuit()
 #endif
     QCoreApplication::quit();
 }
+
+#ifdef Q_OS_DARWIN
+// The launcher ends the second display with SIGTERM. The handler only sets a
+// flag; a timer wakes SDL so the stream closes like a normal quit.
+static std::atomic<bool> s_TerminateRequested{false};
+
+static void handleTerminateSignal(int)
+{
+    s_TerminateRequested.store(true, std::memory_order_relaxed);
+}
+
+static Uint32 terminateCheckCallback(Uint32, void*)
+{
+    if (s_TerminateRequested.exchange(false, std::memory_order_relaxed)) {
+        SDL_Event event {};
+        event.type = SDL_QUIT;
+        event.quit.timestamp = SDL_GetTicks();
+        SDL_PushEvent(&event);
+        if (QCoreApplication::instance() != nullptr) {
+            QMetaObject::invokeMethod(QCoreApplication::instance(), [] { requestCleanQuit(); },
+                                      Qt::QueuedConnection);
+        }
+    }
+    return 100;
+}
+
+static void installTerminateWatcher()
+{
+    struct sigaction action {};
+    action.sa_handler = handleTerminateSignal;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    sigaction(SIGTERM, &action, nullptr);
+    SDL_AddTimer(100, terminateCheckCallback, nullptr);
+}
+#endif
 
 #ifdef Q_OS_DARWIN
 static void watchParentProcess(pid_t parentPid)
@@ -400,7 +450,7 @@ static void watchParentProcess(pid_t parentPid)
 
     // A hidden stream must not survive a crashed launcher even if the clean
     // shutdown gets stuck. A recording needs up to 8 seconds to be completed.
-    for (unsigned int remaining = (MacRecorder::isActive() || MacReplay::isSaving()) ? 10 : 3; remaining > 0; ) {
+    for (unsigned int remaining = (MacRecorder::isBusy() || MacReplay::isSaving()) ? 10 : 3; remaining > 0; ) {
         remaining = (unsigned int)sleep(remaining);
     }
     _exit(0);
@@ -426,6 +476,14 @@ int main(int argc, char *argv[])
 {
     SDL_SetMainReady();
 
+    // Recognise the second display before settings or any path is opened.
+    for (int i = 1; i < argc; i++) {
+        if (qstrcmp(argv[i], "--second-display") == 0) {
+            SecondDisplay::setEnabled(true);
+            break;
+        }
+    }
+
     // Set the app version for the QCommandLineParser's showVersion() command
     QCoreApplication::setApplicationVersion(VERSION_STR);
 
@@ -437,7 +495,9 @@ int main(int argc, char *argv[])
     // shipped/vendor certificate and private key.
     QCoreApplication::setOrganizationName("Antcloud Clone");
     QCoreApplication::setOrganizationDomain("antcloud-clone.local");
-    QCoreApplication::setApplicationName("Antcloud");
+    QCoreApplication::setApplicationName(SecondDisplay::isEnabled() ?
+                                             SecondDisplay::applicationName() :
+                                             QStringLiteral("Antcloud"));
 
     if (QFile(QDir::currentPath() + "/portable.dat").exists()) {
         QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -450,6 +510,33 @@ int main(int argc, char *argv[])
     else {
         // Initialize paths for standard installation
         Path::initialize(false);
+    }
+
+    // Pair, list and quit for the second display are quiet commands: own
+    // settings, one line of JSON on stdout, no window.
+    QString cliAction;
+    for (int i = 1; i < argc; i++) {
+        const QByteArray arg(argv[i]);
+        if (arg.startsWith('-')) {
+            continue;
+        }
+        const QByteArray lower = arg.toLower();
+        if (lower == "quit" || lower == "stream" || lower == "pair" || lower == "list") {
+            cliAction = QString::fromLatin1(lower);
+            break;
+        }
+    }
+    if (SecondDisplay::isEnabled() &&
+            (cliAction == QLatin1String("pair") || cliAction == QLatin1String("list") ||
+             cliAction == QLatin1String("quit"))) {
+        QCoreApplication coreApp(argc, argv);
+        s_LoggerTime.start();
+        s_SuppressVerboseOutput = true;
+        qInstallMessageHandler(qtLogToDiskHandler);
+        const int code = SecondDisplayCli::runQuiet(cliAction, coreApp.arguments());
+        fflush(stdout);
+        fflush(stderr);
+        std::_Exit(code);
     }
 
     // Override the default QML cache directory with the one we chose
@@ -477,7 +564,9 @@ int main(int argc, char *argv[])
             !(S_ISFIFO(errInfo.st_mode) || S_ISSOCK(errInfo.st_mode) || S_ISREG(errInfo.st_mode)))
 #endif
     {
-        s_LoggerFile = new QFile(tempDir.filePath(QString("Antcloud-%1.log").arg(QDateTime::currentSecsSinceEpoch())));
+        const QString logPrefix = SecondDisplay::isEnabled() ?
+                    SecondDisplay::logPrefix() : QStringLiteral("Antcloud-");
+        s_LoggerFile = new QFile(tempDir.filePath(QString("%1%2.log").arg(logPrefix).arg(QDateTime::currentSecsSinceEpoch())));
         if (s_LoggerFile->open(QIODevice::WriteOnly | QIODevice::Text)) {
             QTextStream(stderr) << "Redirecting log output to " << s_LoggerFile->fileName() << Qt::endl;
             s_LoggerStream.setDevice(s_LoggerFile);
@@ -500,7 +589,9 @@ int main(int argc, char *argv[])
 
 #ifdef LOG_TO_FILE
     // Prune the oldest existing logs if there are more than 10
-    QStringList existingLogNames = tempDir.entryList(QStringList("Antcloud-*.log"), QDir::NoFilter, QDir::SortFlag::Time);
+    const QString logPattern = SecondDisplay::isEnabled() ?
+                SecondDisplay::logPrefix() + QStringLiteral("*.log") : QStringLiteral("Antcloud-*.log");
+    QStringList existingLogNames = tempDir.entryList(QStringList(logPattern), QDir::NoFilter, QDir::SortFlag::Time);
     for (int i = 10; i < existingLogNames.size(); i++) {
         qInfo() << "Removing old log file:" << existingLogNames.at(i);
         QFile(tempDir.filePath(existingLogNames.at(i))).remove();
@@ -681,8 +772,10 @@ int main(int argc, char *argv[])
     // Set our app name for SDL to use with PulseAudio and PipeWire. This matches what we
     // provide as our app name to libsoundio too. On SDL 2.0.18+, SDL_APP_NAME is also used
     // for screensaver inhibitor reporting.
-    SDL_SetHint("SDL_AUDIO_DEVICE_APP_NAME", "Antcloud");
-    SDL_SetHint("SDL_APP_NAME", "Antcloud");
+    const QByteArray sdlAppName = (SecondDisplay::isEnabled() ?
+                SecondDisplay::applicationName() : QStringLiteral("Antcloud")).toUtf8();
+    SDL_SetHint("SDL_AUDIO_DEVICE_APP_NAME", sdlAppName.constData());
+    SDL_SetHint("SDL_APP_NAME", sdlAppName.constData());
 
     // We handle capturing the mouse ourselves when it leaves the window, so we don't need
     // SDL doing it for us behind our backs.
@@ -710,7 +803,8 @@ int main(int argc, char *argv[])
 #ifdef Q_OS_DARWIN
     // The launcher knows from the start that nobody will watch this stream.
     // Qt must not bring the app to the front then.
-    const bool startHidden = qEnvironmentVariableIntValue("ANTCLOUD_START_HIDDEN") == 1;
+    const bool startHidden = !SecondDisplay::isEnabled() &&
+            qEnvironmentVariableIntValue("ANTCLOUD_START_HIDDEN") == 1;
     if (startHidden) {
         qputenv("QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM", "1");
     }
@@ -722,13 +816,20 @@ int main(int argc, char *argv[])
     if (startHidden) {
         Session::setStreamVisible(false);
     }
+    if (SecondDisplay::isEnabled()) {
+        installTerminateWatcher();
+    }
 #endif
 
-    IpcManager ipcManager;
-    ipcManager.start();
-    QObject::connect(&ipcManager, &IpcManager::quitRequested, &app, []() {
-        requestCleanQuit();
-    });
+    // The launcher's control socket belongs to the main stream only.
+    std::unique_ptr<IpcManager> ipcManager;
+    if (!SecondDisplay::isEnabled()) {
+        ipcManager.reset(new IpcManager());
+        ipcManager->start();
+        QObject::connect(ipcManager.get(), &IpcManager::quitRequested, &app, []() {
+            requestCleanQuit();
+        });
+    }
 #ifdef Q_OS_DARWIN
     startParentWatch();
 
@@ -879,6 +980,11 @@ int main(int argc, char *argv[])
     // Create the identity manager on the main thread
     IdentityManager::get();
 
+    // The second display streams in its own window only; no Qt window or dialogs.
+    if (SecondDisplay::isEnabled() && commandLineParserResult == GlobalCommandLineParser::StreamRequested) {
+        return SecondDisplayCli::runStream(app.arguments());
+    }
+
     // We require the Material theme
     QQuickStyle::setStyle("Material");
 
@@ -957,8 +1063,18 @@ int main(int argc, char *argv[])
     int err = app.exec();
 
     // Give worker tasks time to properly exit. Fixes PendingQuitTask
-    // sometimes freezing and blocking process exit.
-    QThreadPool::globalInstance()->waitForDone(30000);
+    // sometimes freezing and blocking process exit. The second display must
+    // be gone within three seconds when its launcher ends it.
+    if (SecondDisplay::isEnabled()) {
+        if (!QThreadPool::globalInstance()->waitForDone(2500)) {
+            fflush(stdout);
+            fflush(stderr);
+            std::_Exit(err);
+        }
+    }
+    else {
+        QThreadPool::globalInstance()->waitForDone(30000);
+    }
 
 #ifdef Q_OS_WIN32
     // Without an explicit flush, console redirection for the list command

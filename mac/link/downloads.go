@@ -118,21 +118,54 @@ func steamDownloadState(steam string) string {
 func steamLibraries(steam string) ([]string, string) {
 	folders := []string{steam}
 	data, err := os.ReadFile(filepath.Join(steam, "steamapps", "libraryfolders.vdf"))
-	if err == nil {
-		v, err := parseVDF(string(data))
-		if err != nil {
-			return nil, dlUnknown
-		}
-		for _, entry := range v.child("libraryfolders").kids {
-			if p := entry.child("path").text; p != "" {
-				folders = append(folders, filepath.FromSlash(p))
-			}
-		}
-	} else {
+	if err != nil {
 		// Steam always has this list. Without it a second drive could still be loading.
 		return folders, dlUnknown
 	}
-	return folders, dlNone
+	v, err := parseVDF(string(data))
+	if err != nil {
+		return folders, dlUnknown
+	}
+	root := v.child("libraryfolders")
+	if root == noVDF || len(root.kids) == 0 {
+		return folders, dlUnknown
+	}
+	state := dlNone
+	libraries := 0
+	for _, entry := range root.kids {
+		if !steamLibraryKey(entry.name) {
+			continue
+		}
+		libraries++
+		p := entry.child("path").text
+		if p == "" {
+			p = entry.text // the old format: "1" "D:\Games"
+		}
+		p = filepath.FromSlash(p)
+		if p == "" || !filepath.IsAbs(p) {
+			state = dlUnknown
+			continue
+		}
+		folders = append(folders, p)
+	}
+	if libraries == 0 {
+		state = dlUnknown
+	}
+	return folders, state
+}
+
+// steamLibraryKey is true for a library's key: digits only. Steam also writes
+// other keys into the list, such as contentstatsid and TimeNextStatsReport.
+func steamLibraryKey(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func steamLibraryState(folder string) string {

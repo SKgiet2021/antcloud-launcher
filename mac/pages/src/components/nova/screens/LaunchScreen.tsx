@@ -24,6 +24,7 @@ import {
 import type { ReactNode } from "react";
 import "../../../styles/screens/flow.css";
 import "../../../styles/screens/launch.css";
+import { failureText } from "@/lib/nova/failureText";
 import { nova, toast, useNova } from "@/lib/nova/useNova";
 import { PendingGame } from "../GameShelf";
 import { LeaveChoice } from "../LeaveChoice";
@@ -40,6 +41,7 @@ import {
 import { Odometer } from "../Odometer";
 import {
   forgetStartWish,
+  inQueue,
   requestStartOver,
   requestStop,
   startAgainPending,
@@ -101,7 +103,12 @@ function WaitingForPc({ left }: { left: number }) {
   const checks = useNova().queueAttempt ?? 0;
   return (
     <>
-      <WaitRing left={left} of={CHECK_EVERY_S} label="seconds to the next check" due="Checking now" />
+      <WaitRing
+        left={left}
+        of={CHECK_EVERY_S}
+        label={left === 1 ? "second to the next check" : "seconds to the next check"}
+        due="Checking now"
+      />
       <h1 className="flow-title wait-title">Every Antcloud PC is in use</h1>
       <p className="flow-sub" style={{ textAlign: "center" }}>
         Yours starts by itself as soon as one is free. You can look around the app meanwhile, just
@@ -120,7 +127,12 @@ function WaitingForPc({ left }: { left: number }) {
 function ClosingLastSession({ left }: { left: number }) {
   return (
     <>
-      <WaitRing left={left} of={LAST_SESSION_S} label="seconds at most" due="Almost done" />
+      <WaitRing
+        left={left}
+        of={LAST_SESSION_S}
+        label={left === 1 ? "second at most" : "seconds at most"}
+        due="Almost done"
+      />
       <h1 className="flow-title wait-title">Closing your last session first</h1>
       <p className="flow-sub" style={{ textAlign: "center" }}>
         It ended with a problem, and Antcloud is still holding it. After that your PC starts by
@@ -247,6 +259,16 @@ function PreflightPhase() {
       here.current = false;
     };
   }, []);
+
+  function cancel() {
+    const started = ignited.current;
+    ignited.current = true;
+    here.current = false;
+    if (started) {
+      void nova.stop().catch((e) => toast.error("Could not cancel", failureText(e, "Check your PC on Home.")));
+    }
+    nav("/");
+  }
 
   const nightBlocked = n.flags.nightPlan && !n.night.isOpen;
   const maintFull = n.flags.maintenance === "full";
@@ -453,7 +475,7 @@ function PreflightPhase() {
       )}
 
       <div className="boot-actions">
-        <Btn variant="quiet" className="btn-lg" onClick={() => nav("/")}>
+        <Btn variant="quiet" className="btn-lg" onClick={cancel}>
           Cancel
         </Btn>
         <Btn variant="ghost" onClick={() => nav("/stream-settings")}>
@@ -468,7 +490,7 @@ function PreflightPhase() {
 function IgnitionPhase() {
   const nav = useNavigate();
   const n = useNova();
-  const queued = n.queuePosition != null && n.queuePosition > 0;
+  const queued = inQueue(n.queuePosition);
   const waitingCapacity = n.queuePosition === -1;
   const nextCheck = useSecondsToNextCheck();
   const closingLast = n.snapshot.state === "Starting" && n.cooldownSecLeft != null;
@@ -656,10 +678,14 @@ export function recommendConnectionProfile(input: {
   return { preset: "Balanced", spec: PROFILE_SPEC.Balanced, reason };
 }
 
+/** Set to the session key whose suggestion was put aside with "Keep mine". */
+let profileDismissedFor: string | null | undefined;
+
 /** Ready-screen offer: one measured recommendation, never applied on its own. */
 function ReadyProfilePanel() {
   const n = useNova();
-  const [dismissed, setDismissed] = useState(false);
+  const sessionKey = n.snapshot.onSince ?? null;
+  const [, redraw] = useState(0);
   const [applying, setApplying] = useState(false);
   const [failed, setFailed] = useState(false);
   const alive = useRef(true);
@@ -673,7 +699,12 @@ function ReadyProfilePanel() {
   }, []);
 
   // Advice needs a measurement, and nobody who set their own values asked for it.
-  if (!n.settings.recommendProfile || dismissed || !rttKnown(n.machine.rttMs) || n.settings.preset === "Custom")
+  if (
+    !n.settings.recommendProfile ||
+    profileDismissedFor === sessionKey ||
+    !rttKnown(n.machine.rttMs) ||
+    n.settings.preset === "Custom"
+  )
     return null;
 
   const rec = recommendConnectionProfile({
@@ -737,7 +768,14 @@ function ReadyProfilePanel() {
               {applying ? "Applying…" : "Use these"}
             </Btn>
           )}
-          <Btn variant="ghost" className="btn-sm" onClick={() => setDismissed(true)}>
+          <Btn
+            variant="ghost"
+            className="btn-sm"
+            onClick={() => {
+              profileDismissedFor = sessionKey;
+              redraw((value) => value + 1);
+            }}
+          >
             Keep mine
           </Btn>
         </div>
@@ -793,7 +831,7 @@ function ReadyPhase() {
                 <Odometer value={Math.ceil(left)} />
               </div>
               <p className="lab" style={{ marginTop: 10 }}>
-                seconds left
+                {Math.ceil(left) === 1 ? "second left" : "seconds left"}
               </p>
             </>
           ) : (
@@ -813,6 +851,7 @@ function ReadyPhase() {
       {reconnect && (
         <p className="flow-warnline" style={{ textAlign: "center" }}>
           Connecting here may disconnect another device that is streaming it.
+          To stop it, connect first, or stop it on that device.
         </p>
       )}
 

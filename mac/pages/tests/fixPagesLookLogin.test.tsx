@@ -90,6 +90,8 @@ describe("sign-in errors and forgot password", () => {
     expect(friendlyAuthError(new Error("login failed. (HTTP 500): {}"), "x", "password")).toContain("having trouble");
     expect(friendlyAuthError(new Error("login failed. (HTTP 429): {}"), "x", "password")).toContain("Too many tries");
     expect(friendlyAuthError(new Error("login failed. (HTTP 418): {}"), "x", "password")).toBe("x");
+    expect(friendlyAuthError(new Error("login failed. (HTTP 504): timeout"), "x", "password")).toContain("having trouble");
+    expect(friendlyAuthError(new Error("offline"), "x", "password")).toBe("Antcloud is still starting. Try again in a moment.");
 
     mocks.forgotPassword.mockRejectedValueOnce(
       new Error("users/forgot-password failed. (HTTP 500): {server reply}"),

@@ -83,6 +83,7 @@ func main() {
 		link.Games = newLibrary(func(f string, a ...any) { link.Logf(f, a...) })
 		link.Games.PC = newPC(link.Dir, link.Games.Logf, link.Games)
 		link.Files = newFiles(func(f string, a ...any) { link.Logf(f, a...) })
+		link.Outbox = newOutbox(func(f string, a ...any) { link.Logf(f, a...) })
 		link.Downloads = newDownloads(func(f string, a ...any) { link.Logf(f, a...) })
 		link.Ready = streamRunning
 		link.Settle = 20 * time.Second

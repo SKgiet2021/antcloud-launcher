@@ -6,6 +6,7 @@ using System.Text.Json;
 using AntcloudClone.Core.Contracts;
 using AntcloudClone.Core.Models;
 using AntcloudClone.Core.Services;
+using AntcloudClone.Infrastructure.SecondDisplay;
 
 namespace AntcloudClone.Infrastructure.Client;
 
@@ -232,6 +233,12 @@ public sealed class QtClientLauncher : IClientLauncher
                     continue;
                 }
 
+                // The second display runs the same client binary, but it is never the main stream.
+                if (SecondDisplayProcesses.HasFlag(process.Id))
+                {
+                    continue;
+                }
+
                 var path = process.MainModule?.FileName;
                 if (string.IsNullOrWhiteSpace(path) ||
                     !string.Equals(Path.GetFullPath(path), Path.GetFullPath(ClientPath), StringComparison.OrdinalIgnoreCase))
@@ -280,6 +287,12 @@ public sealed class QtClientLauncher : IClientLauncher
             try
             {
                 if (process.Id == Environment.ProcessId || process.HasExited)
+                {
+                    continue;
+                }
+
+                // Leftover clean-up must never end the second display (it has its own clean-up).
+                if (SecondDisplayProcesses.HasFlag(process.Id))
                 {
                     continue;
                 }
@@ -819,14 +832,14 @@ public sealed class SystemClientProcess : IClientProcess
 
     public Task ShowNoteAsync(string text) => SendCommandAsync(new { cmd = "note", text });
 
-    public Task<bool> TypeTextAsync(string text) => SendCommandAsync(new { cmd = "type", text });
+    public Task<bool> TypeTextAsync(string text) => SendCommandAsync(new { cmd = "type", text }, refusedFails: true);
 
     public Task<bool> SetMouseFreeAsync(bool free) => SendCommandAsync(new { cmd = "mouse", free });
     public Task<bool> SetMiniStreamAsync(bool on) => SendCommandAsync(new { cmd = "mini", on });
     public Task<bool> SaveReplayAsync() => SendCommandAsync(new { cmd = "replay.save" });
 
     /// <summary>Best effort: a client that is starting or closing has no pipe.</summary>
-    private async Task<bool> SendCommandAsync(object command)
+    private async Task<bool> SendCommandAsync(object command, bool refusedFails = false)
     {
         try
         {
@@ -835,7 +848,7 @@ public sealed class SystemClientProcess : IClientProcess
                 return false;
             }
 
-            return await DeliverAsync(System.Text.Json.JsonSerializer.Serialize(command), CancellationToken.None);
+            return await DeliverAsync(System.Text.Json.JsonSerializer.Serialize(command), CancellationToken.None, refusedFails);
         }
         catch
         {
@@ -848,7 +861,7 @@ public sealed class SystemClientProcess : IClientProcess
     /// window reads in order, so its answer to the ping covers the command too.
     /// Hanging up right after sending can lose the command.
     /// </summary>
-    private async Task<bool> DeliverAsync(string command, CancellationToken ct)
+    private async Task<bool> DeliverAsync(string command, CancellationToken ct, bool refusedFails = false)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(DeliveryLimit);
@@ -859,16 +872,52 @@ public sealed class SystemClientProcess : IClientProcess
         await pipe.FlushAsync(limit.Token);
 
         using var reader = new StreamReader(pipe, Encoding.UTF8, false, 1024, leaveOpen: true);
+        var refused = false;
         while (await reader.ReadLineAsync(limit.Token) is { } line)
         {
+            if (refusedFails && IsTypeRefusal(line))
+            {
+                refused = true;
+            }
+
             if (line.Contains("\"pong\"", StringComparison.Ordinal))
             {
-                return true;
+                return !refused;
             }
+        }
+
+        if (refused)
+        {
+            return false;
         }
 
         // The window closed the line. That is the answer to a quit.
         return _process.HasExited;
+    }
+
+    private static bool IsTypeRefusal(string line)
+    {
+        if (!line.Contains("\"refused\"", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(line);
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object &&
+                   root.TryGetProperty("type", out var type) &&
+                   type.ValueKind == JsonValueKind.String &&
+                   string.Equals(type.GetString(), "refused", StringComparison.Ordinal) &&
+                   root.TryGetProperty("cmd", out var cmd) &&
+                   cmd.ValueKind == JsonValueKind.String &&
+                   string.Equals(cmd.GetString(), "type", StringComparison.Ordinal);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private static readonly TimeSpan DeliveryLimit = TimeSpan.FromSeconds(3);

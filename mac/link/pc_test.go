@@ -99,6 +99,7 @@ func newPCFixture(t *testing.T, calls *pcCalls) *pcFixture {
 			{Name: "Antcloud Agent", id: "vendor-1"},
 			{Name: "Apollo Helper", id: "vendor-2"},
 			{Name: "Sunshine Host", id: "vendor-3"},
+			{Name: "VMAuth Service", id: "vendor-4"},
 		}
 	}
 	if calls.windows == nil {
@@ -108,6 +109,7 @@ func newPCFixture(t *testing.T, calls *pcCalls) *pcFixture {
 			{Title: "Vega Pilot", handle: 43},
 			{Title: "Apollo", handle: 98},
 			{Title: "Sunshine", handle: 97},
+			{Title: "VMAuth", handle: 96},
 		}
 	}
 	if calls.games == nil {
@@ -295,9 +297,10 @@ func TestPCAboutKeyAndLists(t *testing.T) {
 	f := newPCFixture(t, &calls)
 
 	code, out := pcReq(f.h, "GET", "/pc/about", "", "")
-	if code != 200 || out["version"] != float64(1) || out["paired"] != false {
+	if code != 200 || out["version"] != float64(2) || out["paired"] != false {
 		t.Fatalf("about before pairing: %d %v", code, out)
 	}
+	pcCheckStrings(t, "can", pcStrings(out["can"]), "files", "fields", "taskbar", "news", "send_to_mac", "outbox")
 	if _, ok := out["windows"]; ok {
 		t.Fatal("about without key showed windows")
 	}
@@ -331,6 +334,8 @@ func TestPCAboutKeyAndLists(t *testing.T) {
 		{"GET", "/pc/lists", strings.Repeat("z", 40)},
 		{"GET", "/pc/controls", ""},
 		{"GET", "/pc/controls", strings.Repeat("z", 40)},
+		{"GET", "/pc/news", ""},
+		{"GET", "/pc/news", strings.Repeat("z", 40)},
 		{"POST", "/pc/do", ""},
 		{"POST", "/pc/do", strings.Repeat("z", 40)},
 	} {
@@ -517,6 +522,99 @@ func TestPCPairQuestions(t *testing.T) {
 	})
 }
 
+func TestPCPairQuestionTimeLimit(t *testing.T) {
+	t.Run("no answer is a no and frees the slot", func(t *testing.T) {
+		var calls pcCalls
+		f := newPCFixture(t, &calls)
+		now := time.Unix(1700000000, 0)
+		f.pc.now = func() time.Time { return now }
+		f.pc.pairWait = 40 * time.Millisecond
+		release := make(chan struct{})
+		started := make(chan struct{})
+		var once sync.Once
+		f.pc.Ask = func(string, bool) bool {
+			once.Do(func() { close(started) })
+			<-release
+			return true
+		}
+		defer close(release)
+		first := make(chan int, 1)
+		go func() {
+			code, _ := pcPairReq(f.h, pcTestKey, "Mac")
+			first <- code
+		}()
+		<-started
+		if code, _ := pcPairReq(f.h, strings.Repeat("Z9_", 12), "Second"); code != 409 {
+			t.Fatalf("second question while the first is open: %d, want 409", code)
+		}
+		select {
+		case code := <-first:
+			if code != 403 {
+				t.Fatalf("unanswered question: %d, want 403", code)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("the unanswered question never ended")
+		}
+		if _, err := os.Stat(filepath.Join(f.dir, "pc-key")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a key was saved after an unanswered question: %v", err)
+		}
+		// After the quiet time, the next pairing works.
+		now = now.Add(pcPairQuiet + time.Second)
+		f.pc.Ask = func(string, bool) bool { return true }
+		code, out := pcPairReq(f.h, strings.Repeat("Z9_", 12), "Second")
+		if code != 200 || out["paired"] != true {
+			t.Fatalf("next pairing: %d %v", code, out)
+		}
+	})
+
+	t.Run("a cancelled request closes its question", func(t *testing.T) {
+		var calls pcCalls
+		f := newPCFixture(t, &calls)
+		now := time.Unix(1700000000, 0)
+		f.pc.now = func() time.Time { return now }
+		started := make(chan struct{})
+		closed := make(chan struct{})
+		f.pc.AskCtx = func(ctx context.Context, _ string, _ bool) bool {
+			close(started)
+			<-ctx.Done()
+			close(closed)
+			return false
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			r := httptest.NewRequest("POST", "http://127.0.0.1:47812/pc/pair",
+				strings.NewReader(pcBody(map[string]any{"key": pcTestKey, "name": "Mac"}))).WithContext(ctx)
+			r.Header.Set(gamesHeader, "1")
+			f.h.ServeHTTP(httptest.NewRecorder(), r)
+		}()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the question never started")
+		}
+		cancel()
+		select {
+		case <-closed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the question did not see the cancel")
+		}
+		select {
+		case <-served:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the cancelled pairing did not finish")
+		}
+		now = now.Add(pcPairQuiet + time.Second)
+		f.pc.AskCtx = nil
+		f.pc.Ask = func(string, bool) bool { return true }
+		code, out := pcPairReq(f.h, pcTestKey, "Mac")
+		if code != 200 || out["paired"] != true {
+			t.Fatalf("pairing after a cancelled question: %d %v", code, out)
+		}
+	})
+}
+
 func TestPCActs(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -697,6 +795,19 @@ func TestPCActs(t *testing.T) {
 	}
 }
 
+func TestPCVendorNames(t *testing.T) {
+	for _, name := range []string{"Antcloud Link", "Apollo Helper", "Sunshine Host", "VMAuth", "vmauth service", `C:\Apps\VMAuth\run.exe`} {
+		if !pcVendor(name) {
+			t.Errorf("%q was not treated as a vendor program", name)
+		}
+	}
+	for _, name := range []string{"Steam", "Vega Pilot", "Notepad"} {
+		if pcVendor(name) {
+			t.Errorf("%q was treated as a vendor program", name)
+		}
+	}
+}
+
 func TestPCRefusesBadActs(t *testing.T) {
 	longURL := "https://example.com/" + strings.Repeat("a", 1981)
 	tests := []struct {
@@ -728,14 +839,17 @@ func TestPCRefusesBadActs(t *testing.T) {
 		{"vendor antcloud app", pcBody(map[string]any{"act": "open_app", "name": "Antcloud Agent"}), 404},
 		{"vendor apollo app", pcBody(map[string]any{"act": "open_app", "name": "Apollo Helper"}), 404},
 		{"vendor sunshine app", pcBody(map[string]any{"act": "open_app", "name": "Sunshine Host"}), 404},
+		{"vendor vmauth app", pcBody(map[string]any{"act": "open_app", "name": "VMAuth Service"}), 404},
 		{"vendor antcloud window", pcBody(map[string]any{"act": "show_window", "name": "Antcloud Link"}), 404},
 		{"vendor apollo window", pcBody(map[string]any{"act": "show_window", "name": "Apollo"}), 404},
+		{"vendor vmauth window", pcBody(map[string]any{"act": "show_window", "name": "VMAuth"}), 404},
 		{"place unknown where", pcBody(map[string]any{"act": "place_window", "name": "Vega Pilot", "where": "diagonal"}), 400},
 		{"place missing where", pcBody(map[string]any{"act": "place_window", "name": "Vega Pilot"}), 400},
 		{"place unknown window", pcBody(map[string]any{"act": "place_window", "name": "Nope", "where": "left"}), 404},
 		{"place vendor antcloud", pcBody(map[string]any{"act": "place_window", "name": "Antcloud Link", "where": "left"}), 404},
 		{"place vendor apollo", pcBody(map[string]any{"act": "place_window", "name": "Apollo", "where": "left"}), 404},
 		{"place vendor sunshine", pcBody(map[string]any{"act": "place_window", "name": "Sunshine", "where": "left"}), 404},
+		{"place vendor vmauth", pcBody(map[string]any{"act": "place_window", "name": "VMAuth", "where": "left"}), 404},
 		{"bad json", `{`, 400},
 		{"over 4 KB", `{"act":"mute","on":true,"pad":"` + strings.Repeat("x", 5000) + `"}`, 400},
 	}
@@ -1252,7 +1366,7 @@ func pcTestControls(t *testing.T, out map[string]any) []map[string]any {
 }
 
 func TestPCScreenControlsVendorWindow(t *testing.T) {
-	for _, title := range []string{"Antcloud Link", "Apollo", "Sunshine Host"} {
+	for _, title := range []string{"Antcloud Link", "Apollo", "Sunshine Host", "VMAuth"} {
 		view := ControlView{
 			Window: title,
 			Width:  800,

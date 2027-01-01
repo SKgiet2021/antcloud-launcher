@@ -2,6 +2,7 @@ import AntcloudKit
 import AppKit
 import Foundation
 import UserNotifications
+import VegaKit
 
 enum ServiceError: Error {
     case failed
@@ -46,7 +47,7 @@ final class AppKitShellService: ShellService {
 
 @MainActor
 final class AppKitWindowService: WindowService {
-    static let streamID = "com.antcloud-clone.stream"
+    static let streamID = StreamProcess.bundleIdentifier
 
     weak var windowController: AppWindowController?
 
@@ -75,19 +76,25 @@ final class AppKitWindowService: WindowService {
         letStreamComeForward()
         // Hidden on purpose, the stream has no Dock icon. It shows itself when the
         // engine says so; shown any earlier it flashes an old picture.
-        guard let stream = NSRunningApplication.runningApplications(withBundleIdentifier: Self.streamID).first,
+        guard let stream = StreamProcess.mainStream(),
               stream.activationPolicy == .regular
         else { return }
         stream.unhide()
-        if !stream.activate(from: .current, options: [.activateAllWindows]) {
+        if !stream.activate(from: .current, options: [.activateAllWindows]),
+           StreamProcess.canTargetBundle(for: stream) {
             Foreground.open(stream.bundleURL)
         }
     }
 
     /// The stream window comes forward by itself, now or in a few seconds. macOS
-    /// promises that only when the app in front gives way.
+    /// promises that only when the app in front gives way. Both stream windows
+    /// share the bundle id, so give way to the main one when it is known.
     func letStreamComeForward() {
-        NSApp.yieldActivation(toApplicationWithBundleIdentifier: Self.streamID)
+        if let stream = StreamProcess.mainStream() {
+            NSApp.yieldActivation(to: stream)
+        } else if StreamProcess.canTargetBundle(for: nil) {
+            NSApp.yieldActivation(toApplicationWithBundleIdentifier: Self.streamID)
+        }
     }
 
     /// A kept stream that is shown again covers the screen at once, but macOS
@@ -95,10 +102,15 @@ final class AppKitWindowService: WindowService {
     func makeSureStreamIsInFront() {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(300))
-            guard let stream = NSRunningApplication.runningApplications(withBundleIdentifier: Self.streamID).first,
+            guard let stream = StreamProcess.mainStream(),
                   stream.activationPolicy == .regular, !stream.isHidden, !stream.isActive
             else { return }
-            Foreground.open(stream.bundleURL)
+            if StreamProcess.canTargetBundle(for: stream) {
+                Foreground.open(stream.bundleURL)
+            } else {
+                NSApp.yieldActivation(to: stream)
+                _ = stream.activate(from: .current, options: [.activateAllWindows])
+            }
         }
     }
 }

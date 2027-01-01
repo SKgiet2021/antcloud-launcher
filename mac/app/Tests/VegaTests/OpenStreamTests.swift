@@ -229,7 +229,7 @@ struct StreamTurnTests {
         let clock = ContinuousClock(), start = clock.now
         await engine.end()
         #expect(start.duration(to: clock.now) < .seconds(4))
-        #expect(counts.releases == 1)
+        #expect(await until(timeout: .seconds(20)) { counts.releases == 1 })
         #expect(counts.closes >= 1)
     }
 

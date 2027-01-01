@@ -262,3 +262,260 @@ func settingsNamesArePutRight(_ asked: String, _ page: String) throws {
         #expect(!last.contains(Care.searchNote))
     }
 }
+
+// MARK: Contract: optional identity fields
+
+@Test func formAnswerReadsTheLookAgainError() throws {
+    let stale = try #require(FormAnswer(json: ["error": "The box there is another one now. Look again.", "done": false]))
+    #expect(stale.done == false && !stale.unsupported)
+    #expect(stale.say == "The box there is another one now. Look again.")
+    let bare = try #require(FormAnswer(json: ["error": "The box there is another one now. Look again."]))
+    #expect(bare.done == false && bare.say == "The box there is another one now. Look again.")
+    let unsupported = try #require(FormAnswer(json: ["done": false, "say": "Not supported.", "unsupported": true]))
+    #expect(unsupported.unsupported)
+}
+
+@Test func fileAnswerReadsIdentityAndBinBytes() throws {
+    let found = try #require(FileAnswer(json: [
+        "say": "Found 1 file.",
+        "files": [["folder": "Downloads", "name": "Report.docx", "dir": false, "id": "vol:1,id:7"]],
+        "count": 3,
+        "bytes": 4096,
+    ]))
+    #expect(found.files == [HelperFile(folder: "Downloads", name: "Report.docx", dir: false, id: "vol:1,id:7")])
+    #expect(found.count == 3 && found.bytes == 4096)
+
+    let delete = Command(act: "delete_file", name: "Report.docx", folder: "Downloads", id: "vol:1,id:7")
+    #expect(delete.json["id"] as? String == "vol:1,id:7")
+    let empty = Command(act: "empty_bin", items: 3, bytes: 4096)
+    #expect(empty.json["items"] as? Int == 3 && empty.json["bytes"] as? Int == 4096)
+    let plain = Command(act: "empty_bin")
+    #expect(plain.json["items"] == nil && plain.json["bytes"] == nil && plain.json["id"] == nil)
+
+    let oldFile = try JSONDecoder().decode(HelperFile.self, from: Data(#"{"folder":"Downloads","name":"Report.docx","dir":false}"#.utf8))
+    #expect(oldFile.id == nil)
+    let newFile = try JSONDecoder().decode(HelperFile.self, from: Data(#"{"folder":"Downloads","name":"Report.docx","dir":false,"id":"vol:1,id:7"}"#.utf8))
+    #expect(newFile.id == "vol:1,id:7")
+}
+
+private final class OldOnlyFormHelper: Helper, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _filled = false
+    var filled: Bool { lock.withLock { _filled } }
+    func lists() async throws -> HelperLists { HelperLists(can: ["fields"]) }
+    func run(_ command: Command) async throws -> String { "Done." }
+    func fillField(x: Double, y: Double, window: String, text: String) async throws -> FormAnswer {
+        lock.withLock { _filled = true }
+        return FormAnswer(say: "Filled.", done: true, match: true)
+    }
+}
+
+@Test func newControlFieldsStillUseAnOldHelper() async throws {
+    let holder = OldOnlyFormHelper()
+    let helper: any Helper = holder
+    let answer = try await helper.fillField(x: 0.2, y: 0.3, window: "Form", text: "Ali", name: "First name", kind: "edit")
+    #expect(answer.done == true)
+    #expect(holder.filled)
+}
+
+// MARK: Window news
+
+@Test func windowNewsReadsAnswerSkipsBadItemsAndCutsLongTitles() throws {
+    let json = """
+    {"mark":12,"opened":[
+      {"title":"  Save\\nAs  <x>  ","program":"notepad","dialog":true,"front":true},
+      {"title":""},
+      "bad",
+      {"program":"x"},
+      {"title":"Second","dialog":"yes","front":0}
+    ]}
+    """
+    let news = try #require(WindowNews(json: Data(json.utf8)))
+    #expect(news.mark == 12)
+    #expect(news.opened.count == 2)
+    #expect(news.opened[0].title == "Save As (x)")
+    #expect(news.opened[0].program == "notepad" && news.opened[0].dialog && news.opened[0].front)
+    #expect(news.opened[1].title == "Second" && !news.opened[1].dialog && !news.opened[1].front)
+    let long = String(repeating: "a", count: 200)
+    let cut = try #require(WindowNews(json: Data(#"{"mark":1,"opened":[{"title":"\#(long)"}]}"#.utf8)))
+    #expect(cut.opened[0].title.count == 120)
+    #expect(WindowNews(json: Data(#"{"opened":[]}"#.utf8)) == nil)
+    #expect(WindowNews(json: Data("no".utf8)) == nil)
+}
+
+private final class NewsStubState: @unchecked Sendable {
+    struct Route: Sendable { let status: Int; let body: Data; let delay: TimeInterval }
+    static let shared = NewsStubState()
+    private let lock = NSLock()
+    private var routes: [String: Route] = [:]
+    private var seen: [String: [URLRequest]] = [:]
+
+    func install(prefix: String, routes: [String: Route]) {
+        lock.withLock { for (key, route) in routes { self.routes[prefix + key] = route } }
+    }
+    func route(_ url: URL) -> Route? { lock.withLock { routes[url.path] } }
+    func record(_ request: URLRequest, prefix: String) {
+        lock.withLock { seen[prefix, default: []].append(request) }
+    }
+    func requests(prefix: String) -> [URLRequest] { lock.withLock { seen[prefix] ?? [] } }
+}
+
+private final class NewsStub: URLProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    private static func prefix(_ url: URL) -> String {
+        url.pathComponents.dropFirst().first.map { "/" + $0 } ?? ""
+    }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        NewsStubState.shared.record(request, prefix: Self.prefix(url))
+        guard let route = NewsStubState.shared.route(url) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let deliver: @Sendable () -> Void = { [weak self] in
+            guard let self, let client = self.client, !self.lock.withLock({ self.stopped }) else { return }
+            let response = HTTPURLResponse(url: url, statusCode: route.status, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client.urlProtocol(self, didLoad: route.body)
+            client.urlProtocolDidFinishLoading(self)
+        }
+        if route.delay > 0 {
+            DispatchQueue.global().asyncAfter(deadline: .now() + route.delay, execute: deliver)
+        } else {
+            deliver()
+        }
+    }
+
+    override func stopLoading() { lock.withLock { stopped = true } }
+}
+
+private func newsStub(_ prefix: String, can: [String], news: Data, delay: TimeInterval = 0) -> PCHelper {
+    let lists = try! JSONSerialization.data(withJSONObject: ["apps": [], "games": [], "windows": [], "folders": [], "can": can])
+    NewsStubState.shared.install(prefix: "/\(prefix)", routes: [
+        "/pc/lists": .init(status: 200, body: lists, delay: 0),
+        "/pc/news": .init(status: 200, body: news, delay: delay),
+    ])
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [NewsStub.self]
+    let base = URL(string: "http://stub.local/\(prefix)")!
+    return PCHelper(key: "test-key", base: base, configuration: config)
+}
+
+@Test func windowNewsUsesSinceAndOnlyAsksWhenTheHelperCan() async throws {
+    let prefix = UUID().uuidString
+    let helper = newsStub(prefix, can: ["news"], news: Data(#"{"mark":12,"opened":[{"title":"Save As","program":"notepad","dialog":true,"front":true}]}"#.utf8))
+    let news = try await helper.windowNews(since: 7)
+    #expect(news.mark == 12)
+    #expect(news.opened == [NewWindow(title: "Save As", program: "notepad", dialog: true, front: true)])
+    let asked = NewsStubState.shared.requests(prefix: "/\(prefix)")
+    #expect(asked.count == 2)
+    #expect(asked[0].url?.path.hasSuffix("/pc/lists") == true)
+    #expect(asked[1].url?.absoluteString == "http://stub.local/\(prefix)/pc/news?since=7")
+    #expect(asked[1].value(forHTTPHeaderField: "X-Antcloud-Key") == "test-key")
+    #expect(asked[1].value(forHTTPHeaderField: "X-Antcloud-Link") == "1")
+
+    let plainPrefix = UUID().uuidString
+    let plain = newsStub(plainPrefix, can: ["news"], news: Data(#"{"mark":1,"opened":[]}"#.utf8))
+    _ = try await plain.windowNews(since: nil)
+    #expect(NewsStubState.shared.requests(prefix: "/\(plainPrefix)").last?.url?.absoluteString == "http://stub.local/\(plainPrefix)/pc/news")
+
+    let oldPrefix = UUID().uuidString
+    let old = newsStub(oldPrefix, can: ["files"], news: Data())
+    do {
+        _ = try await old.windowNews(since: nil)
+        Issue.record("Old helper answered")
+    } catch PilotError.cant(let why) {
+        #expect(why == "This helper does not tell of new windows.")
+    }
+    #expect(NewsStubState.shared.requests(prefix: "/\(oldPrefix)").allSatisfy { $0.url?.path.hasSuffix("/pc/news") != true })
+}
+
+@Test func cancellingWindowNewsCancelsTheRequest() async throws {
+    let prefix = UUID().uuidString
+    let helper = newsStub(prefix, can: ["news"], news: Data(#"{"mark":1,"opened":[]}"#.utf8), delay: 2)
+    let task = Task { try await helper.windowNews(since: nil) }
+    try await Task.sleep(for: .milliseconds(120))
+    task.cancel()
+    let start = ContinuousClock.now
+    await #expect(throws: CancellationError.self) { _ = try await task.value }
+    #expect(ContinuousClock.now - start < .seconds(1))
+}
+
+struct PressControlRequestTests {
+    private let prefix = UUID().uuidString
+
+    private func reply(_ status: Int, _ json: String) {
+        NewsStubState.shared.install(prefix: "/\(prefix)", routes: [
+            "/pc/do": .init(status: status, body: Data(json.utf8), delay: 0)
+        ])
+    }
+
+    private func press(_ helper: any Helper) async throws -> FormAnswer {
+        try await helper.pressControl(x: 0.25, y: 0.4, window: "Form", name: "Save", kind: "splitbutton")
+    }
+
+    @Test func sendsTheControlAndKeepsAnUnconfirmedPress() async throws {
+        let helper = newsStub(prefix, can: ["fields"], news: Data())
+        reply(200, #"{"done":true,"match":false}"#)
+        let answer = try await press(helper)
+        #expect(answer == FormAnswer(done: true, match: false))
+        let request = try #require(NewsStubState.shared.requests(prefix: "/\(prefix)").first)
+        #expect(request.httpMethod == "POST" && request.url?.path.hasSuffix("/pc/do") == true)
+        #expect(request.value(forHTTPHeaderField: "X-Antcloud-Key") == "test-key")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        #expect(request.timeoutInterval > 4 && request.timeoutInterval < 25)
+        var body = request.httpBody ?? Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                body.append(buffer, count: count)
+            }
+        }
+        let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(json["act"] as? String == "press_control")
+        #expect(json["x"] as? Double == 0.25 && json["y"] as? Double == 0.4)
+        #expect(json["window"] as? String == "Form")
+        #expect(json["name"] as? String == "Save" && json["kind"] as? String == "splitbutton")
+    }
+
+    @Test func unknownActionIsAskedOnlyOncePerConnection() async throws {
+        let helper = newsStub(prefix, can: ["fields"], news: Data())
+        reply(400, #"{"say":"I do not know that action."}"#)
+        let copy = helper
+        for connection in [helper, copy] {
+            let answer = try await press(connection)
+            #expect(answer.unsupported && answer.done == false)
+        }
+        #expect(NewsStubState.shared.requests(prefix: "/\(prefix)").count == 1)
+        let fresh = newsStub(prefix, can: ["fields"], news: Data())
+        reply(200, #"{"done":true,"match":true}"#)
+        #expect(try await press(fresh).done == true)
+        #expect(NewsStubState.shared.requests(prefix: "/\(prefix)").count == 2)
+    }
+
+    @Test func refusalsArePerControlAndMissingRepliesAreNotRefusals() async throws {
+        #expect(try await press(OldOnlyFormHelper()).unsupported)
+        let helper = newsStub(prefix, can: ["fields"], news: Data())
+        reply(409, #"{"done":false,"unsupported":true}"#)
+        #expect(try await press(helper).unsupported)
+        reply(401, #"{"say":"A paired key is needed."}"#)
+        #expect(try await press(helper).unsupported)
+        reply(409, #"{"error":"That is not there any more. Look again.","done":false}"#)
+        let gone = try await press(helper)
+        #expect(gone.done == false && gone.say.contains("Look again."))
+        reply(502, "")
+        await #expect(throws: PilotError.self) { _ = try await press(helper) }
+        reply(200, #"{"match":false}"#)
+        await #expect(throws: PilotError.self) { _ = try await press(helper) }
+        #expect(NewsStubState.shared.requests(prefix: "/\(prefix)").count == 5)
+    }
+}

@@ -19,8 +19,8 @@ public sealed class HostStartScheduler : IDisposable
     private readonly IClock _clock;
     private readonly INovaEventSink _sink;
     private readonly Action<string, string> _log;
-    private readonly Func<CancellationToken, Task> _start;
-    private readonly Func<CancellationToken, Task> _stop;
+    private readonly Func<string?, CancellationToken, Task> _start;
+    private readonly Func<CancellationToken, Task<StopResult>> _stop;
     private readonly Func<CancellationToken, Task>? _keepOn;
     private readonly Func<CancellationToken, Task<DateTimeOffset>>? _serverTime;
     private readonly TimeZoneInfo? _zoneOverride;
@@ -29,11 +29,15 @@ public sealed class HostStartScheduler : IDisposable
     private readonly SemaphoreSlim _tickGate = new(1, 1);
     private Task? _loop;
     private bool _disposed;
-    private bool _ownerStartPending;
+    private long _ownerStartPending;
     private string? _waitingSignInKey;
+    private string? _planRefreshedKey;
     private DateTimeOffset? _lastTickAt;
     private string? _lastPublished;
     private long _decisionVersion;
+
+    /// <summary>True while files are still moving; a timer-started PC stays on until they finish.</summary>
+    public Func<bool>? Busy { get; set; }
 
     public HostStartScheduler(
         ISessionController controller,
@@ -43,7 +47,29 @@ public sealed class HostStartScheduler : IDisposable
         INovaEventSink sink,
         Action<string, string> log,
         Func<CancellationToken, Task> start,
-        Func<CancellationToken, Task> stop,
+        Func<CancellationToken, Task<StopResult>> stop,
+        TimeZoneInfo? timeZone = null,
+        Func<CancellationToken, Task>? keepOn = null,
+        Func<CancellationToken, Task<DateTimeOffset>>? serverTime = null)
+        : this(controller, store, shell, clock, sink, log, WithoutAccount(start), stop, timeZone, keepOn, serverTime)
+    {
+    }
+
+    private static Func<string?, CancellationToken, Task> WithoutAccount(Func<CancellationToken, Task> start)
+    {
+        ArgumentNullException.ThrowIfNull(start);
+        return (_, ct) => start(ct);
+    }
+
+    public HostStartScheduler(
+        ISessionController controller,
+        HostScheduleStore store,
+        INativeShell shell,
+        IClock clock,
+        INovaEventSink sink,
+        Action<string, string> log,
+        Func<string?, CancellationToken, Task> start,
+        Func<CancellationToken, Task<StopResult>> stop,
         TimeZoneInfo? timeZone = null,
         Func<CancellationToken, Task>? keepOn = null,
         Func<CancellationToken, Task<DateTimeOffset>>? serverTime = null)
@@ -103,8 +129,16 @@ public sealed class HostStartScheduler : IDisposable
         _cts.Cancel();
     }
 
+    // Only a signed-in account with another owner makes the saved schedule foreign.
+    private bool IsForeign()
+    {
+        var account = _controller.Plan?.AccountHash;
+        return account is not null && _store.Owner is { } owner && owner != account;
+    }
+
     public UiScheduleState GetState()
     {
+        if (IsForeign()) return new UiScheduleState();
         var (config, runtime) = _store.Snapshot();
         return BuildState(config, runtime, _clock.UtcNow, CurrentZone());
     }
@@ -119,7 +153,19 @@ public sealed class HostStartScheduler : IDisposable
         await ExecuteExclusiveAsync(async token =>
         {
             _waitingSignInKey = null;
-            _store.SetConfig(normalized);
+            if (IsForeign() && _controller.Plan?.AccountHash is { } newOwner)
+            {
+                _store.ReplaceSchedule(normalized, newOwner);
+            }
+            else if (_store.Owner is null && _controller.Plan?.AccountHash is { } account)
+            {
+                _store.SetConfigForOwner(normalized, account);
+            }
+            else
+            {
+                _store.SetConfig(normalized);
+            }
+
             await TickCoreAsync(token).ConfigureAwait(false);
             PublishIfChanged();
         }, ct).ConfigureAwait(false);
@@ -135,6 +181,11 @@ public sealed class HostStartScheduler : IDisposable
 
         await ExecuteExclusiveAsync(async token =>
         {
+            if (IsForeign())
+            {
+                throw new NovaBridgeException("scheduleStale", "This start has already begun or passed.");
+            }
+
             var (config, runtime) = _store.Snapshot();
             var now = _clock.UtcNow;
             var zone = CurrentZone();
@@ -170,19 +221,20 @@ public sealed class HostStartScheduler : IDisposable
     }
 
     /// <summary>An owner start was asked for at the same moment: one session, owned by the owner, no unused timer.</summary>
-    public void OwnerStarted()
+    public long OwnerStarted()
     {
         if (_disposed)
         {
-            return;
+            return 0;
         }
 
+        long start;
         lock (_stateGate)
         {
-            _ownerStartPending = true;
+            start = Interlocked.Increment(ref _decisionVersion);
+            _ownerStartPending = start;
         }
 
-        Interlocked.Increment(ref _decisionVersion);
         ClearActiveUnused();
         _ = Task.Run(async () =>
         {
@@ -198,6 +250,16 @@ public sealed class HostStartScheduler : IDisposable
                 _log("warn", "schedule tick: " + ex.Message);
             }
         });
+        return start;
+    }
+
+    // A cancelled start may never leave Idle.
+    public void OwnerStartFinished(long start)
+    {
+        lock (_stateGate)
+        {
+            if (_ownerStartPending == start) _ownerStartPending = 0;
+        }
     }
 
     /// <summary>The owner chose to stop or keep the PC by hand: the unused timer ends at once.</summary>
@@ -214,7 +276,7 @@ public sealed class HostStartScheduler : IDisposable
 
     /// <summary>When the PC the timer started turns off if nobody uses it. Null when that is not the case.</summary>
     public DateTimeOffset? UnusedOffAt =>
-        _store.Snapshot().Runtime.ActiveUnused?.OffAt is { } at &&
+        !IsForeign() && _store.Snapshot().Runtime.ActiveUnused?.OffAt is { } at &&
         DateTimeOffset.TryParse(at, CultureInfo.InvariantCulture, DateTimeStyles.None, out var offAt)
             ? offAt
             : null;
@@ -291,7 +353,7 @@ public sealed class HostStartScheduler : IDisposable
         {
             lock (_stateGate)
             {
-                _ownerStartPending = false;
+                _ownerStartPending = 0;
             }
         }
 
@@ -318,8 +380,12 @@ public sealed class HostStartScheduler : IDisposable
 
     private void ClearActiveUnused()
     {
-        var (_, runtime) = _store.Snapshot();
-        if (runtime.ActiveUnused is not null)
+        if (IsForeign())
+        {
+            return;
+        }
+
+        if (_store.Snapshot().Runtime.ActiveUnused is not null)
         {
             _store.SetActiveUnused(null);
         }
@@ -327,6 +393,19 @@ public sealed class HostStartScheduler : IDisposable
 
     private async Task TickCoreAsync(CancellationToken ct)
     {
+        // An old file without an owner belongs to the account that is signed in first.
+        if (_controller.Plan?.AccountHash is { } account && _store.NeedsOwner(account) &&
+            !_store.SetOwner(account))
+        {
+            _log("warn", "schedule owner could not be saved");
+        }
+
+        if (IsForeign())
+        {
+            PublishIfChanged();
+            return;
+        }
+
         var now = _clock.UtcNow;
         var lastTick = _lastTickAt;
         var decision = Interlocked.Read(ref _decisionVersion);
@@ -336,11 +415,13 @@ public sealed class HostStartScheduler : IDisposable
             var (config, runtime) = _store.Snapshot();
             var snapshot = _controller.Snapshot;
             var plan = _controller.Plan;
+            if (IsForeign()) return;
 
             if (runtime.ActiveUnused is { } active)
             {
                 await HandleActiveUnusedAsync(active, snapshot, now, decision, ct).ConfigureAwait(false);
                 (config, runtime) = _store.Snapshot();
+                if (runtime.ActiveUnused is { StopPending: true }) return;
             }
 
             var due = StartSchedulePolicy.FindDue(
@@ -348,6 +429,7 @@ public sealed class HostStartScheduler : IDisposable
             var serverNow = due is not null && plan?.IsNightPlan == true && snapshot.State == SessionState.Idle
                 ? await ServerNowAsync(ct).ConfigureAwait(false)
                 : null;
+            if (IsForeign()) return;
             var blocker = StartSchedulePolicy.EvaluateStart(now, zone, snapshot, plan, serverNow);
 
             if (_waitingSignInKey is { } waitKey &&
@@ -371,7 +453,9 @@ public sealed class HostStartScheduler : IDisposable
 
             if (due is not null)
             {
-                if (blocker == StartScheduleBlocker.SignInNeeded)
+                var claimedAccount = _controller.Plan?.AccountHash;
+                if (blocker == StartScheduleBlocker.SignInNeeded ||
+                    (_store.Owner is not null && claimedAccount is null))
                 {
                     // The page may still be loading the saved sign-in. Wait inside the grace time.
                     _waitingSignInKey = due.ReadyKey;
@@ -383,7 +467,7 @@ public sealed class HostStartScheduler : IDisposable
                 bool ownerPending;
                 lock (_stateGate)
                 {
-                    ownerPending = _ownerStartPending;
+                    ownerPending = _ownerStartPending != 0;
                 }
 
                 if (blocker == StartScheduleBlocker.None && ownerPending)
@@ -393,6 +477,49 @@ public sealed class HostStartScheduler : IDisposable
                     (config, runtime) = _store.Snapshot();
                     PublishIfChanged(config, runtime, now);
                     return;
+                }
+
+                if (_store.Owner is { } owner && claimedAccount != owner) return;
+
+                if (blocker == StartScheduleBlocker.NotEnoughTime &&
+                    !string.Equals(_planRefreshedKey, due.ReadyKey, StringComparison.Ordinal))
+                {
+                    _planRefreshedKey = due.ReadyKey;
+                    await _controller.RefreshPlanAsync(ct).ConfigureAwait(false);
+                    if (IsForeign()) return;
+                    snapshot = _controller.Snapshot;
+                    plan = _controller.Plan;
+                    claimedAccount = plan?.AccountHash;
+                    if (_store.Owner is { } refreshedOwner && claimedAccount != refreshedOwner) return;
+                    if (plan?.IsNightPlan == true && snapshot.State == SessionState.Idle && serverNow is null)
+                    {
+                        serverNow = await ServerNowAsync(ct).ConfigureAwait(false);
+                        if (IsForeign()) return;
+                        snapshot = _controller.Snapshot;
+                        plan = _controller.Plan;
+                        claimedAccount = plan?.AccountHash;
+                    }
+
+                    blocker = StartSchedulePolicy.EvaluateStart(now, zone, snapshot, plan, serverNow);
+                    if (blocker == StartScheduleBlocker.SignInNeeded ||
+                        (_store.Owner is not null && claimedAccount is null))
+                    {
+                        _waitingSignInKey = due.ReadyKey;
+                        return;
+                    }
+
+                    lock (_stateGate)
+                    {
+                        ownerPending = _ownerStartPending != 0;
+                    }
+
+                    if (blocker == StartScheduleBlocker.None && ownerPending)
+                    {
+                        _store.TryMarkHandled(due.ReadyKey);
+                        (config, runtime) = _store.Snapshot();
+                        PublishIfChanged(config, runtime, now);
+                        return;
+                    }
                 }
 
                 if (blocker == StartScheduleBlocker.None)
@@ -423,7 +550,18 @@ public sealed class HostStartScheduler : IDisposable
                         return;
                     }
 
-                    if (_controller.Snapshot.State != SessionState.Idle)
+                    var currentPlan = _controller.Plan;
+                    if (_store.Owner is not null && currentPlan?.AccountHash is null &&
+                        decision == Interlocked.Read(ref _decisionVersion))
+                    {
+                        _store.DeferClaim(due.ReadyKey);
+                        _waitingSignInKey = due.ReadyKey;
+                        return;
+                    }
+
+                    if (_controller.Snapshot.State != SessionState.Idle ||
+                        currentPlan is null || currentPlan.AccountHash != claimedAccount || IsForeign() ||
+                        decision != Interlocked.Read(ref _decisionVersion))
                     {
                         ReleaseClaim(due.ReadyKey);
                         return;
@@ -432,7 +570,7 @@ public sealed class HostStartScheduler : IDisposable
                     try
                     {
                         _log("info", "schedule start at " + due.StartAt.ToString("O", CultureInfo.InvariantCulture));
-                        await _start(ct).ConfigureAwait(false);
+                        await _start(claimedAccount, ct).ConfigureAwait(false);
                         var afterStart = _controller.Snapshot;
                         if (afterStart.State == SessionState.Ready && afterStart.ReconnectOffered)
                         {
@@ -452,6 +590,13 @@ public sealed class HostStartScheduler : IDisposable
                         ReleaseClaim(due.ReadyKey);
                     }
 
+                    return;
+                }
+
+                if (blocker == StartScheduleBlocker.SessionRunning &&
+                    snapshot.State is SessionState.Cooldown or SessionState.Error)
+                {
+                    // The PC is still closing. The next tick tries again inside the grace time.
                     return;
                 }
 
@@ -548,11 +693,38 @@ public sealed class HostStartScheduler : IDisposable
             return;
         }
 
+        if (active.StopPending)
+        {
+            // The cooldown ends on a timer, even if the PC is still on.
+            if (snapshot.State == SessionState.Idle && _controller.HasRecordedVm)
+            {
+                if (_store.Owner is { } owner && _controller.Plan?.AccountHash != owner) return;
+                await WarnStopFailedAsync(active, ct).ConfigureAwait(false);
+                if (decision != Interlocked.Read(ref _decisionVersion)) return;
+                await _controller.TryOfferReconnectAsync(ct).ConfigureAwait(false);
+                if (decision != Interlocked.Read(ref _decisionVersion)) return;
+                if (!_controller.HasRecordedVm) _store.SetActiveUnused(null);
+                return;
+            }
+
+            if (snapshot.State is SessionState.Cooldown or SessionState.LoggedOut || snapshot.ReconnectOffered)
+            {
+                await WarnStopFailedAsync(active, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (active.ReadyAt is not null && IsUnused(snapshot, active))
+            {
+                await StopUnusedAsync(active, decision, ct).ConfigureAwait(false);
+                return;
+            }
+        }
+
         if (active.ReadyAt is null)
         {
             if (snapshot.State is SessionState.Starting or SessionState.Booting)
             {
-                if (snapshot.State == SessionState.Starting && WaitedTooLong(active, now))
+                if (WaitingForPc(snapshot) && WaitedTooLong(active, now))
                 {
                     await GiveUpWaitingAsync(active, decision, ct).ConfigureAwait(false);
                 }
@@ -672,26 +844,7 @@ public sealed class HostStartScheduler : IDisposable
                 return;
             }
 
-            try
-            {
-                await _stop(ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _log("warn", "schedule unused stop failed: " + ex.Message);
-                return;
-            }
-
-            if (decision != Interlocked.Read(ref _decisionVersion))
-            {
-                return;
-            }
-
-            _store.SetActiveUnused(null);
+            await StopUnusedAsync(active, decision, ct).ConfigureAwait(false);
             return;
         }
 
@@ -738,31 +891,82 @@ public sealed class HostStartScheduler : IDisposable
             active.WantedAt, CultureInfo.InvariantCulture, DateTimeStyles.None, out var wanted) &&
         now >= wanted.AddMinutes(Math.Max(active.UnusedMinutes, StartSchedulePolicy.GraceMinutes));
 
+    // A numbered place is still a wait. The number goes away when boot begins.
+    private static bool WaitingForPc(SessionSnapshot snapshot) =>
+        snapshot.State == SessionState.Starting ||
+        snapshot is { State: SessionState.Booting, QueuePosition: > 0 };
+
     private async Task GiveUpWaitingAsync(ActiveUnusedSchedule active, long decision, CancellationToken ct)
     {
         if (decision != Interlocked.Read(ref _decisionVersion) ||
-            _controller.Snapshot.State != SessionState.Starting)
+            !WaitingForPc(_controller.Snapshot))
         {
             return;
         }
 
-        try
-        {
-            await _stop(ct).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
-        {
-            _log("warn", "schedule could not stop waiting: " + ex.Message);
-            return;
-        }
+        if (!await StopUnusedAsync(active, decision, ct).ConfigureAwait(false)) return;
 
         _log("info", "schedule stopped waiting for a free PC");
-        ReleaseClaim(active.OccurrenceReadyAt);
         await NotifyAsync(
             "scheduleSkipped",
             "No PC was free",
             "Every PC was taken at the time you picked, so Antcloud stopped waiting.",
             ct).ConfigureAwait(false);
+    }
+
+    private async Task<bool> StopUnusedAsync(ActiveUnusedSchedule active, long decision, CancellationToken ct)
+    {
+        // Checking link files can take time. Check the owner's decision last.
+        if (Busy?.Invoke() == true)
+        {
+            return false;
+        }
+
+        var current = _controller.Snapshot;
+        if (decision != Interlocked.Read(ref _decisionVersion) || current.ReconnectOffered ||
+            !(active.ReadyAt is null ? WaitingForPc(current) : IsUnused(current, active)))
+        {
+            return false;
+        }
+
+        StopResult result = default;
+        try
+        {
+            result = await _stop(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _log("warn", "schedule unused stop failed: " + ex.Message);
+        }
+
+        if (decision != Interlocked.Read(ref _decisionVersion)) return false;
+        if (result.Sent || result.Cancelled)
+        {
+            _store.SetActiveUnused(null);
+            return true;
+        }
+
+        if (!active.StopPending)
+        {
+            active.StopPending = true;
+            if (_store.UpdateActiveUnused(active) is null) return false;
+        }
+
+        await WarnStopFailedAsync(active, ct).ConfigureAwait(false);
+        return false;
+    }
+
+    private async Task WarnStopFailedAsync(ActiveUnusedSchedule active, CancellationToken ct)
+    {
+        if (!active.StopNoticeShown && await NotifyAsync(
+            "scheduleStopFailed",
+            "Your PC may still be on",
+            "Antcloud could not reach it to turn it off. Open Antcloud to check.",
+            ct).ConfigureAwait(false))
+        {
+            active.StopNoticeShown = true;
+            _store.UpdateActiveUnused(active);
+        }
     }
 
     private async Task<bool> NotifyAsync(string kind, string title, string body, CancellationToken ct)
@@ -796,7 +1000,7 @@ public sealed class HostStartScheduler : IDisposable
 
     private void PublishIfChanged(StartSchedule config, ScheduleRuntime runtime, DateTimeOffset now)
     {
-        var state = BuildState(config, runtime, now, CurrentZone());
+        var state = IsForeign() ? new UiScheduleState() : BuildState(config, runtime, now, CurrentZone());
         var json = JsonSerializer.Serialize(state, HostJson.Options);
         if (string.Equals(json, _lastPublished, StringComparison.Ordinal))
         {

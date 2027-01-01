@@ -8,6 +8,7 @@ import { ScreenShell, Btn, Ring } from "../ui";
 import { Odometer } from "../Odometer";
 import { goStart, startAgainPending, takeStartAgain } from "@/lib/nova/sessionActions";
 import { endedLabel, fmtDur, resetText, justEnded } from "@/lib/nova/format";
+import { STOP_NOT_SENT } from "@/lib/nova/failureText";
 
 const COOLDOWN_WINDOW = 90;
 
@@ -20,6 +21,7 @@ export function CooldownScreen() {
      no invented number). */
   const indeterminate = n.cooldownSecLeft == null && n.snapshot.state !== "Idle";
   const left = Math.ceil(n.cooldownSecLeft ?? 0);
+  const unsent = n.snapshot.error === "stopNotSent";
   const done = n.snapshot.state === "Idle";
   // "Start over" on a start that hung. AutoNav goes on once the old PC is gone.
   const [again, setAgain] = useState(startAgainPending);
@@ -37,16 +39,22 @@ export function CooldownScreen() {
                 {done ? "0" : indeterminate ? "—" : <Odometer value={left} />}
               </div>
               <p className="lab" style={{ marginTop: 10 }}>
-                {done ? "ready to start again" : indeterminate ? "waiting for Antcloud" : "seconds at most"}
+                {done
+                  ? "ready to start again"
+                  : indeterminate
+                    ? "waiting for Antcloud"
+                    : left === 1
+                      ? "second at most"
+                      : "seconds at most"}
               </p>
             </div>
           </Ring>
 
           <h1 className="flow-title" style={{ marginTop: 32 }}>
-            {done ? "Your PC is off" : "Your PC is shutting down"}
+            {done ? "Your PC is off" : unsent ? "Your PC may still be on" : "Your PC is shutting down"}
           </h1>
           <p className="cool-note">
-            {again
+            {unsent && !done ? STOP_NOT_SENT : again
               ? "Antcloud takes the PC that got stuck back first. Then a new start begins by itself."
               : "It saves your disk first. This takes about 90 seconds, then you can start it again."}
           </p>

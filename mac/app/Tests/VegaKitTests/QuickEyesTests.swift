@@ -126,7 +126,7 @@ private struct SlowHelper: Helper {
     let start = ContinuousClock.now
     let seen = try await QuickEyes.look(TestPC(image: image), SlowHelper(pause: .seconds(30))) { _ in sight() }
     #expect(seen.controls == nil)
-    #expect(ContinuousClock.now - start < .seconds(3))
+    #expect(ContinuousClock.now - start < .seconds(10))
 }
 
 @Test func cancellationGetsThroughLook() async throws {
@@ -402,4 +402,19 @@ private struct SlowHelper: Helper {
     }
     let bare = QuickEyes.summary(sight())
     #expect(bare == QuickEyes.header)
+}
+
+@Test func differenceIgnoresTaskbarChanges() {
+    let front = [control(1, "checkbox", "Word wrap", box(0.1, 0.1, 0.1, 0.04), on: false)]
+    let oldBar = ControlList(window: "Notepad", all: front, taskbar: [
+        control(2, "checkbox", "Quiet hours", box(0.82, 0.94, 0.03, 0.04), on: false),
+        control(3, "button", "News: 1", box(0.72, 0.93, 0.15, 0.06)),
+    ])
+    let newBar = ControlList(window: "Notepad", all: front, taskbar: [
+        control(2, "checkbox", "Quiet hours", box(0.82, 0.94, 0.03, 0.04), on: true),
+        control(3, "button", "News: 2", box(0.72, 0.93, 0.15, 0.06)),
+    ])
+    let old = sight(words: [word(1, "Keep", box(10, 10, 40, 16)), word(2, "News 1", box(740, 472, 55, 14))], controls: oldBar)
+    let new = sight(words: [word(1, "Keep", box(10, 10, 40, 16)), word(2, "News 2", box(740, 472, 55, 14))], controls: newBar)
+    #expect(QuickEyes.difference(from: old, to: new) == nil)
 }

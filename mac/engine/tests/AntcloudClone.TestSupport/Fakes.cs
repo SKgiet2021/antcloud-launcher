@@ -26,6 +26,10 @@ public sealed class FakeAntcloudApi : IAntcloudApi
     public TaskCompletionSource? RefreshGate { get; set; }
     public TaskCompletionSource? LoginStarted { get; set; }
     public TaskCompletionSource? LoginGate { get; set; }
+    public TaskCompletionSource? GetMeStarted { get; set; }
+    public TaskCompletionSource? GetMeGate { get; set; }
+    public Exception? GetMeException { get; set; }
+    public AccountUser? GetMeUser { get; set; }
     public TaskCompletionSource? CheckConnectionGate { get; set; }
     public Exception? CheckConnectionException { get; set; }
     public TaskCompletionSource? GetVmIpStarted { get; set; }
@@ -55,11 +59,22 @@ public sealed class FakeAntcloudApi : IAntcloudApi
         return RefreshResult;
     }
 
-    public Task<AccountUser> GetMeAsync(string accessToken, CancellationToken ct = default)
+    public async Task<AccountUser> GetMeAsync(string accessToken, CancellationToken ct = default)
     {
         GetMeCalls++;
         LastAccessToken = accessToken;
-        return Task.FromResult(User);
+        GetMeStarted?.TrySetResult();
+        if (GetMeGate is not null)
+        {
+            await GetMeGate.Task.WaitAsync(ct);
+        }
+
+        if (GetMeException is not null)
+        {
+            throw GetMeException;
+        }
+
+        return GetMeUser ?? User;
     }
 
     public async Task<LoginResult> LoginAsync(string email, string password, CancellationToken ct = default)

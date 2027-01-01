@@ -9,6 +9,7 @@ import { useNova } from "@/lib/nova/useNova";
 import { FileTray } from "../FileTray";
 import { dismissErrorToIdle, goStart, requestStop } from "@/lib/nova/sessionActions";
 import { endedLabel, fmtClock, fmtDate, fmtDay, fmtDur, fmtMMSS, fmtPlanTotal, fmtTime, resetText, justEnded, streamLine } from "@/lib/nova/format";
+import { STOP_NOT_SENT } from "@/lib/nova/failureText";
 import { BOOT_STEPS, type Segment } from "@/lib/nova/types";
 import { forgetGame } from "@/lib/nova/useGames";
 import { GameShelf } from "../GameShelf";
@@ -58,7 +59,7 @@ function quarter(k: number) {
   return `M ${n2(a.x)} ${n2(a.y)} A ${CORE} ${CORE} 0 0 1 ${n2(b.x)} ${n2(b.y)}`;
 }
 
-type MachineStatus = "off" | "booting" | "ready" | "running" | "held" | "stopping";
+type MachineStatus = "off" | "booting" | "connecting" | "ready" | "running" | "held" | "stopping";
 
 type DetailLabel = { key: string; side: "left" | "right"; y: number; h: number; r: number };
 type DetailPlacement = { x: number; y: number };
@@ -133,19 +134,21 @@ export function DashboardScreen() {
           ? "running"
           : n.snapshot.state === "KeepAlive"
             ? "held"
+            : n.snapshot.state === "Connecting"
+              ? "connecting"
             : n.snapshot.state === "Cooldown"
               ? "stopping"
               : "off";
 
   const on =
-    status === "booting" || status === "ready" || status === "running" || status === "held";
+    status === "booting" || status === "ready" || status === "running" || status === "held" || status === "connecting";
   const locked = status === "booting" || status === "stopping";
 
   /* Every home entry sweeps the needle and odometer from empty to the tank. */
   const { value: sweptRemaining, sweeping } = useGaugeSweep(n.remaining);
   const shown = Math.max(0, Math.ceil(sweptRemaining - 1e-6));
   const finalShown = Math.max(0, Math.ceil(n.remaining - 1e-6));
-  const lit = status === "running" || status === "held" || status === "ready" ? 4 : status === "booting" ? n.bootStep : 0;
+  const lit = status === "running" || status === "held" || status === "ready" || status === "connecting" ? 4 : status === "booting" ? n.bootStep : 0;
   const proj = n.projection;
 
   /* Arc labels are lovely until the spent minutes bunch into a few degrees.
@@ -342,7 +345,7 @@ export function DashboardScreen() {
         </button>
 
         <p className="fg-status" aria-live="polite">
-          <StatusLine
+          {n.snapshot.error === "stopNotSent" ? STOP_NOT_SENT : <StatusLine
             // Closing the app leaves the PC on for up to 90 seconds, and the host
             // cannot say so until Start is pressed.
             maybeOn={
@@ -358,7 +361,7 @@ export function DashboardScreen() {
             sessionSec={n.sessionSec}
             heldSec={n.heldSec}
             coolLabel={coolLabel}
-          />
+          />}
         </p>
 
         <ul id="fg-unfold" className="fg-unfold" aria-label="Pace and recent sessions">
@@ -446,7 +449,7 @@ export function DashboardScreen() {
             disabled={switchLocked}
             onClick={throwSwitch}
           >
-            {status === "booting" ? "Starting" : status === "stopping" ? "Shutting down" : on ? "Stop PC" : "Start PC"}
+            {status === "booting" ? "Starting" : status === "stopping" ? (n.snapshot.error === "stopNotSent" ? "May still be on" : "Shutting down") : on ? "Stop PC" : "Start PC"}
           </button>
           <span className="fg-caption-sub">
             {status === "off" &&
@@ -474,6 +477,12 @@ export function DashboardScreen() {
               <>
                 Turns itself off soon if you don&apos;t connect
                 <Link to="/launch">Connect</Link>
+              </>
+            )}
+            {status === "connecting" && (
+              <>
+                Your PC is on, the stream is opening
+                <Link to="/launch">Show</Link>
               </>
             )}
             {status === "running" && (
@@ -530,6 +539,7 @@ function StatusLine({
         <span className="mono">4</span>
       </>
     );
+  if (status === "connecting") return <span className="fg-on">Connecting</span>;
   if (status === "ready") return <span className="fg-on">PC is ready</span>;
   if (status === "running")
     return (

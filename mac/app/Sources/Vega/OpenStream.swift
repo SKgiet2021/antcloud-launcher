@@ -6,15 +6,15 @@ import VegaKit
 /// window list need no permission; the window's name would, so it is never read.
 @MainActor
 enum OpenStream {
-    static let bundle = "com.antcloud-clone.stream"
+    static let bundle = StreamProcess.bundleIdentifier
 
     /// For tests: replaces the lookup of the running stream app.
     static var findApp: (() -> NSRunningApplication?)?
 
-    /// Running, not terminated.
+    /// Running, not terminated, and never the second display.
     static var app: NSRunningApplication? {
         if let findApp { return findApp() }
-        return NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first { !$0.isTerminated }
+        return StreamProcess.mainStream()
     }
 
     static var running: Bool { app != nil }

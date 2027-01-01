@@ -152,7 +152,65 @@ import VegaKit
     }
 }
 
+@Suite struct VegaFrontAppTests {
+    private let streamBundle = "com.antcloud-clone.stream"
+
+    @Test func theMainStreamInFrontIsTheStream() {
+        #expect(VegaController.frontApp(frontBundle: streamBundle, frontPid: 42, streamPid: 42, ownPid: 1, secondDisplay: false) == .stream)
+        // The main stream itself, even if a question about its arguments ever said otherwise.
+        #expect(VegaController.frontApp(frontBundle: streamBundle, frontPid: 42, streamPid: 42, ownPid: 1, secondDisplay: true) == .stream)
+    }
+
+    @Test func theSecondDisplayInFrontIsTreatedLikeAWindowOfOurs() {
+        // Same bundle id and another pid: the second display. It is not the stream and not another app.
+        #expect(VegaController.frontApp(frontBundle: streamBundle, frontPid: 43, streamPid: 42, ownPid: 1, secondDisplay: true) == .antcloud)
+        // Also when the main stream's window is not on screen.
+        #expect(VegaController.frontApp(frontBundle: streamBundle, frontPid: 43, streamPid: nil, ownPid: 1, secondDisplay: true) == .antcloud)
+        // The bar stays over the main stream's window while it is on screen, and over Antcloud's own otherwise.
+        let stream = CGRect(x: 100, y: 100, width: 1280, height: 748), antcloud = CGRect(x: 0, y: 0, width: 900, height: 700)
+        #expect(VegaController.home(stream: stream, antcloud: antcloud, front: .antcloud) == stream)
+        #expect(VegaController.home(stream: nil, antcloud: antcloud, front: .antcloud) == antcloud)
+        #expect(VegaController.home(stream: nil, antcloud: nil, front: .antcloud) == nil)
+    }
+
+    @Test func antcloudItselfAndOtherApps() {
+        #expect(VegaController.frontApp(frontBundle: "com.antcloud-clone.app", frontPid: 1, streamPid: 42, ownPid: 1, secondDisplay: false) == .antcloud)
+        #expect(VegaController.frontApp(frontBundle: "com.apple.Safari", frontPid: 9, streamPid: 42, ownPid: 1, secondDisplay: false) == .other)
+        #expect(VegaController.frontApp(frontBundle: nil, frontPid: 42, streamPid: 42, ownPid: 1, secondDisplay: false) == .stream)
+        #expect(VegaController.frontApp(frontBundle: nil, frontPid: 9, streamPid: nil, ownPid: 1, secondDisplay: false) == .other)
+    }
+}
+
 // MARK: - Where the bar and the icon keep their place
+
+@Suite struct VegaSeatTests {
+    @Test func theFreeSeatMayBeClickedIntoButNeverTakesTheKeyboard() {
+        // The owner took the mouse or keyboard: typing is meant for the PC.
+        let shown = VegaController.seatMove(.free, hidden: false, shrunk: false)
+        #expect(shown == VegaController.SeatMove(mayType: true, keyWhenShown: false, show: false, fromIcon: false, handBack: false))
+        // The icon stays the icon, and a hidden bar stays hidden.
+        let icon = VegaController.seatMove(.free, hidden: true, shrunk: true)
+        #expect(icon == VegaController.SeatMove(mayType: true, keyWhenShown: false, show: false, fromIcon: false, handBack: false))
+        // The bar seat still opens keyed, growing out of the icon.
+        let bar = VegaController.seatMove(.bar, hidden: true, shrunk: true)
+        #expect(bar == VegaController.SeatMove(mayType: true, keyWhenShown: true, show: true, fromIcon: true, handBack: false))
+        // The shared seat gives the keyboard back only while the bar is on screen.
+        let shared = VegaController.seatMove(.shared, hidden: false, shrunk: false)
+        #expect(shared == VegaController.SeatMove(mayType: false, keyWhenShown: false, show: false, fromIcon: false, handBack: true))
+        #expect(!VegaController.seatMove(.shared, hidden: true, shrunk: false).handBack)
+        #expect(!VegaController.seatMove(.shared, hidden: false, shrunk: true).handBack)
+    }
+
+    @Test func aBarThatIsNotOnScreenKeepsNoNewPlace() {
+        let home = CGRect(x: 0, y: 0, width: 1000, height: 700)
+        let frame = CGRect(x: 50, y: 40, width: 660, height: 54)
+        // An icon-only bar whose panel is ordered out must not overwrite the place hide() saved.
+        #expect(VegaController.barPlace(panelVisible: false, placed: true, frame: frame, home: home) == nil)
+        #expect(VegaController.barPlace(panelVisible: true, placed: false, frame: frame, home: home) == nil)
+        #expect(VegaController.barPlace(panelVisible: true, placed: true, frame: frame, home: nil) == nil)
+        #expect(VegaController.barPlace(panelVisible: true, placed: true, frame: frame, home: home) == PanelAnchor.of(frame, in: home))
+    }
+}
 
 @Suite struct PanelAnchorTests {
     private let window = CGRect(x: 100, y: 50, width: 1920, height: 1080)

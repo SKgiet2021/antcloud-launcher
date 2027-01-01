@@ -1,8 +1,11 @@
 #include "macvisibility.h"
+#include "seconddisplay.h"
 
 #import <Cocoa/Cocoa.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <dispatch/dispatch.h>
 #include <objc/runtime.h>
+#include <unistd.h>
 
 static bool s_Hidden = false;
 
@@ -110,6 +113,9 @@ void macYieldToLauncher()
 
 void macPassVegaShortcut()
 {
+    if (SecondDisplay::isEnabled()) {
+        return;
+    }
     [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"com.antcloud-clone.vega-shortcut"
                                                                    object:nil
                                                                  userInfo:nil
@@ -173,4 +179,112 @@ void macSetAppVisible(bool visible)
         // AppKit must only be touched on the main thread.
         dispatch_sync_f(dispatch_get_main_queue(), &visible, applyAppVisibility);
     }
+}
+
+bool macSecondDisplayTargetDisplay(int* outX, int* outY)
+{
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(0, nullptr, &count) != kCGErrorSuccess || count == 0) {
+        return false;
+    }
+    if (count > 16) {
+        count = 16;
+    }
+    CGDirectDisplayID displays[16];
+    if (CGGetActiveDisplayList(count, displays, &count) != kCGErrorSuccess || count == 0) {
+        return false;
+    }
+
+    const CGDirectDisplayID mainDisplay = CGMainDisplayID();
+    CGDirectDisplayID target = 0;
+
+    if (count == 1) {
+        target = displays[0];
+    }
+    else {
+        // The main stream is another instance of this same app bundle.
+        CGDirectDisplayID streamDisplay = 0;
+        NSArray<NSRunningApplication*>* apps =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:[[NSBundle mainBundle] bundleIdentifier]];
+        const pid_t self = getpid();
+        CFArrayRef windowInfo = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+        if (windowInfo != nullptr) {
+            NSArray* windows = (NSArray*)windowInfo;
+            CGFloat bestArea = 0.0;
+            CGRect bestFrame = CGRectNull;
+            for (NSRunningApplication* app in apps) {
+                if (app.processIdentifier == self || app.isTerminated) {
+                    continue;
+                }
+                for (NSDictionary* window in windows) {
+                    NSNumber* owner = window[(id)kCGWindowOwnerPID];
+                    NSNumber* layer = window[(id)kCGWindowLayer];
+                    NSNumber* alpha = window[(id)kCGWindowAlpha];
+                    if (owner.intValue != app.processIdentifier || layer.intValue != 0 ||
+                            alpha.doubleValue <= 0.0) {
+                        continue;
+                    }
+                    CGRect frame = CGRectZero;
+                    if (!CGRectMakeWithDictionaryRepresentation(
+                                (CFDictionaryRef)window[(id)kCGWindowBounds], &frame)) {
+                        continue;
+                    }
+                    if (frame.size.width <= 300.0 || frame.size.height <= 200.0) {
+                        continue;
+                    }
+                    const CGFloat area = frame.size.width * frame.size.height;
+                    if (area > bestArea) {
+                        bestArea = area;
+                        bestFrame = frame;
+                    }
+                }
+            }
+            CFRelease(windowInfo);
+
+            if (bestArea > 0.0) {
+                CGFloat bestShared = 0.0;
+                for (uint32_t i = 0; i < count; i++) {
+                    const CGRect bounds = CGDisplayBounds(displays[i]);
+                    const CGRect both = CGRectIntersection(bounds, bestFrame);
+                    const CGFloat shared = CGRectIsNull(both) ? 0.0 : both.size.width * both.size.height;
+                    if (shared > bestShared) {
+                        bestShared = shared;
+                        streamDisplay = displays[i];
+                    }
+                }
+            }
+        }
+
+        if (streamDisplay == mainDisplay) {
+            for (uint32_t i = 0; i < count && target == 0; i++) {
+                if (displays[i] != mainDisplay) {
+                    target = displays[i];
+                }
+            }
+        }
+        else if (streamDisplay != 0) {
+            target = mainDisplay;
+        }
+        else {
+            // A full-screen main stream lives in its own Space and is not in the
+            // window list: take a display that is not the main one.
+            for (uint32_t i = 0; i < count && target == 0; i++) {
+                if (displays[i] != mainDisplay) {
+                    target = displays[i];
+                }
+            }
+        }
+        if (target == 0) {
+            target = mainDisplay;
+        }
+    }
+
+    const CGPoint origin = CGDisplayBounds(target).origin;
+    if (outX != nullptr) {
+        *outX = (int)origin.x;
+    }
+    if (outY != nullptr) {
+        *outY = (int)origin.y;
+    }
+    return true;
 }

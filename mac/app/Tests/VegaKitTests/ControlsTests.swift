@@ -31,6 +31,11 @@ private struct SilentHelper: Helper {
       {"id":5,"kind":"text","name":"Hello\\nworld","x":0.1,"y":0.1,"w":0.2,"h":0.1,"enabled":false},
       {"id":6,"x":0.1,"y":0.1,"w":0.2,"h":0.1},
       {"id":7,"kind":"button","name":"Bad","x":"nope","y":0.1,"w":0.2,"h":0.1}
+    ],"taskbar":[
+      {"id":10,"kind":"button","name":"Speakers: Muted","x":0.85,"y":0.97,"w":0.03,"h":0.04},
+      "bad",
+      {"id":11,"kind":"button","name":"","x":1.3,"y":0.97,"w":0.03,"h":0.04},
+      {"id":12,"kind":"button","name":"Notepad - 1 running window","x":0.2,"y":0.97,"w":0.04,"h":0.04,"enabled":false}
     ]}
     """
     let got = try ControlList.read(Data(json.utf8))
@@ -42,8 +47,17 @@ private struct SilentHelper: Helper {
     #expect(got.all[0].on == true && got.all[0].enabled)
     #expect(got.all[1].on == nil && got.all[1].enabled && got.all[1].name == "")
     #expect(got.all[2].name == "Hello world" && !got.all[2].enabled && got.all[2].on == nil)
+    #expect(got.taskbar.map(\.id) == [10, 12])
+    #expect(got.taskbar[0].name == "Speakers: Muted" && abs(got.taskbar[0].middle.x - 0.85) < 1e-9)
+    #expect(!got.taskbar[1].enabled)
     let onlyBad = try ControlList.read(Data(#"{"window":"W","controls":[42,{"id":1}]}"#.utf8))
-    #expect(onlyBad.all.isEmpty)
+    #expect(onlyBad.all.isEmpty && onlyBad.taskbar.isEmpty)
+    let manyBar: [[String: Any]] = (0..<80).map { ["id": $0 + 1, "kind": "button", "name": "T\($0)", "x": 0.5, "y": 0.97, "w": 0.02, "h": 0.04] }
+    let capped = try ControlList.read(JSONSerialization.data(withJSONObject: ["window": "W", "controls": [], "taskbar": manyBar]))
+    #expect(capped.taskbar.count == 60 && capped.taskbar.last?.id == 60)
+    // An old helper sends no taskbar field at all.
+    let old = try ControlList.read(Data(#"{"window":"W","controls":[]}"#.utf8))
+    #expect(old.taskbar.isEmpty)
 }
 
 @Test func readerCutsNamesToOneLineAndEightyAndAtMostThreeHundred() throws {

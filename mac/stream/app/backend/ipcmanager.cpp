@@ -1,4 +1,5 @@
 #include "ipcmanager.h"
+#include "backend/seconddisplay.h"
 #include "streaming/session.h"
 #ifdef Q_OS_DARWIN
 #include "streaming/macrecorder.h"
@@ -10,6 +11,10 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QPointer>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <utility>
 #include <QtDebug>
 
 #ifdef Q_OS_DARWIN
@@ -22,13 +27,21 @@
 #include <unistd.h>
 #endif
 
+// The launcher accepts 10 MiB of text before JSON escaping.
+static constexpr qint64 MaxCommandBytes = 64 * 1024 * 1024;
+static constexpr qint64 MaxReplyBytes = 128 * 1024 * 1024;
+
+static std::mutex s_ReporterLock;
 static IpcManager* s_Instance = nullptr;
 
 IpcManager::IpcManager(QObject* parent)
     : QObject(parent),
       m_Server(new QLocalServer(this))
 {
-    s_Instance = this;
+    {
+        std::lock_guard<std::mutex> lock(s_ReporterLock);
+        s_Instance = this;
+    }
     connect(m_Server, &QLocalServer::newConnection, this, &IpcManager::onNewConnection);
 
 #ifdef Q_OS_DARWIN
@@ -37,11 +50,11 @@ IpcManager::IpcManager(QObject* parent)
         if (message.value(QStringLiteral("type")).toString() == QLatin1String("recording")) {
             Session::recheckDecoding();
         }
-        if (s_Instance != nullptr) {
-            QMetaObject::invokeMethod(s_Instance, [message]() {
-                if (s_Instance != nullptr) {
-                    s_Instance->broadcast(message);
-                }
+        // A screenshot may still be finishing when the manager goes away.
+        std::lock_guard<std::mutex> lock(s_ReporterLock);
+        if (auto* manager = s_Instance) {
+            QMetaObject::invokeMethod(manager, [manager, message]() {
+                manager->broadcast(message);
             }, Qt::QueuedConnection);
         }
     });
@@ -50,14 +63,17 @@ IpcManager::IpcManager(QObject* parent)
 
 IpcManager::~IpcManager()
 {
+    {
+        std::lock_guard<std::mutex> lock(s_ReporterLock);
+        if (s_Instance == this) {
+            s_Instance = nullptr;
+        }
+    }
 #ifdef Q_OS_DARWIN
     MacRecorder::setReporter(nullptr);
     m_VegaActive = false;
     m_VegaClient = nullptr;
 #endif
-    if (s_Instance == this) {
-        s_Instance = nullptr;
-    }
     m_Server->close();
 }
 
@@ -68,6 +84,11 @@ IpcManager* IpcManager::instance()
 
 void IpcManager::start()
 {
+    if (SecondDisplay::isEnabled()) {
+        // The launcher looks for the main stream under this name only.
+        return;
+    }
+
     // One pipe per process: Windows lets several processes share a pipe name,
     // and a command meant for the second display could reach the main stream.
     const QString name = QStringLiteral("antcloud-ipc-%1").arg(QCoreApplication::applicationPid());
@@ -146,25 +167,46 @@ void IpcManager::onClientData()
 
 void IpcManager::readCommands(QLocalSocket* client)
 {
-    if (!m_Buffers.contains(client)) {
+    if (!m_Buffers.contains(client) || !client->bytesAvailable()) {
         return;
     }
 
     // Taken out before any is carried out: answering one can end the connection,
     // and its buffer with it.
+    const QByteArray chunk = client->readAll();
+    if (!m_Buffers.contains(client)) {
+        return;
+    }
     QByteArray& buffer = m_Buffers[client];
-    buffer.append(client->readAll());
-    QList<QByteArray> lines = buffer.split('\n');
-    buffer = lines.takeLast();
+    QList<QByteArray> lines;
+    int start = 0;
+    for (;;) {
+        const int newline = chunk.indexOf('\n', start);
+        const int length = (newline < 0 ? chunk.size() : newline) - start;
+        if (length > MaxCommandBytes - buffer.size()) {
+            dropClient(client);
+            return;
+        }
+        buffer.append(chunk.constData() + start, length);
+        if (newline < 0) {
+            break;
+        }
+        lines.append(std::move(buffer));
+        buffer = QByteArray();
+        start = newline + 1;
+    }
     // Accept a complete JSON document without a trailing newline. A brace alone
     // does not make it complete: text to be typed may contain braces, and it
     // arrives in pieces when it is long.
-    if (buffer.trimmed().endsWith('}') && !QJsonDocument::fromJson(buffer).isNull()) {
+    if (chunk.contains('}') && buffer.trimmed().endsWith('}') && !QJsonDocument::fromJson(buffer).isNull()) {
         lines.append(buffer);
         buffer.clear();
     }
 
     for (const QByteArray& raw : std::as_const(lines)) {
+        if (!m_Buffers.contains(client)) {
+            return;
+        }
         const QByteArray line = raw.trimmed();
         if (line.isEmpty()) {
             continue;
@@ -206,9 +248,18 @@ void IpcManager::readCommands(QLocalSocket* client)
             Session::setStreamVisible(visible);
         }
         else if (command == QLatin1String("type")) {
-            // The text itself is never logged.
-            qInfo() << "IpcManager: type";
-            Session::postText(object.value(QStringLiteral("text")).toString());
+            if (Session::isMiniStream()) {
+                // The small stream only shows the PC and would throw the text away.
+                QJsonObject refused;
+                refused.insert(QStringLiteral("type"), QStringLiteral("refused"));
+                refused.insert(QStringLiteral("cmd"), QStringLiteral("type"));
+                send(refused, client);
+            }
+            else {
+                // The text itself is never logged.
+                qInfo() << "IpcManager: type";
+                Session::postText(object.value(QStringLiteral("text")).toString());
+            }
         }
         else if (command == QLatin1String("mini")) {
             const QJsonValue on = object.value(QStringLiteral("on"));
@@ -220,7 +271,7 @@ void IpcManager::readCommands(QLocalSocket* client)
             qInfo().noquote() << "IpcManager:" << command;
         }
         else if (command.startsWith(QLatin1String("vega."))) {
-            handleVega(command, object, client);
+            handleVega(command, object, client, line.size());
         }
 #endif
         else if (command == QLatin1String("note")) {
@@ -281,7 +332,37 @@ bool IpcManager::handleRecording(const QString& command, const QJsonObject& obje
 #endif
 
 #ifdef Q_OS_DARWIN
-bool IpcManager::handleVega(const QString& command, const QJsonObject& object, QLocalSocket* client)
+namespace {
+// Count work through delivery, even if a client goes away and reconnects.
+std::atomic<qint64> pendingBytes{0};
+std::atomic<int> pendingLooks{0};
+
+struct VegaRequest {
+    QPointer<QLocalSocket> client;
+    QString id;
+    qint64 bytes;
+    bool picture;
+
+    VegaRequest(QLocalSocket* socket, const QString& name, qint64 size, bool look)
+        : client(socket), id(name), bytes(size), picture(look)
+    {
+        pendingBytes += bytes;
+        if (picture) {
+            ++pendingLooks;
+        }
+    }
+
+    ~VegaRequest()
+    {
+        pendingBytes -= bytes;
+        if (picture) {
+            --pendingLooks;
+        }
+    }
+};
+}
+
+bool IpcManager::handleVega(const QString& command, const QJsonObject& object, QLocalSocket* client, qint64 bytes)
 {
     const QJsonValue idValue = object.value(QStringLiteral("id"));
     if (!idValue.isString()) {
@@ -289,6 +370,13 @@ bool IpcManager::handleVega(const QString& command, const QJsonObject& object, Q
         return true;
     }
     const QString id = idValue.toString();
+    // Charge small requests for the queue entries and callbacks they keep.
+    const qint64 cost = qMax<qint64>(bytes, 64 * 1024);
+    const bool picture = command == QLatin1String("vega.look");
+    if (cost > MaxCommandBytes - pendingBytes.load()) {
+        dropClient(client);
+        return true;
+    }
     const auto touch = [this]() {
         m_VegaLastCommand = std::chrono::steady_clock::now();
     };
@@ -305,8 +393,8 @@ bool IpcManager::handleVega(const QString& command, const QJsonObject& object, Q
             return true;
         }
         if (!m_VegaActive) {
-            // Beginning again within a run tells about the person's hand only once.
-            m_VegaHandSent = false;
+            // A new run tells about the person's hand right away.
+            m_VegaLastHand = {};
         }
         m_VegaActive = true;
         m_VegaClient = client;
@@ -325,40 +413,50 @@ bool IpcManager::handleVega(const QString& command, const QJsonObject& object, Q
     }
     touch();
 
+    if (picture && pendingLooks.load() >= 4) {
+        sendVegaReply(client, id, false, QJsonObject(), QStringLiteral("The stream is busy."));
+        return true;
+    }
+
+    const auto request = std::make_shared<VegaRequest>(client, id, cost, picture);
     if (command == QLatin1String("vega.end")) {
-        // Answer after the release reached the PC. The SDL thread runs it in
+        // Answer once the releases are queued. The SDL thread runs it in
         // order with any input commands still waiting there.
         m_VegaActive = false;
         m_VegaClient = nullptr;
-        m_VegaHandSent = false;
+        m_VegaLastHand = {};
         Session::setVegaDecoding(false);
-        const auto done = [client, id]() {
-            deliverVegaReply(client, id, true, QJsonObject(), QString());
+        const auto done = [request]() {
+            deliverVegaReply(request->client, request->id, true, QJsonObject(), QString());
         };
         if (!Session::postVegaRelease(done)) {
-            done();
+            sendVegaReply(client, id, false, QJsonObject(), QStringLiteral("The stream ended."));
         }
         return true;
     }
 
-    if (command == QLatin1String("vega.look")) {
+    if (picture) {
         qInfo().noquote() << QStringLiteral("IpcManager: vega.look");
         const int maxWidth = object.value(QStringLiteral("maxWidth")).isDouble()
                 ? object.value(QStringLiteral("maxWidth")).toInt(1920) : 1920;
         const double quality = object.value(QStringLiteral("quality")).isDouble()
                 ? object.value(QStringLiteral("quality")).toDouble(0.9) : 0.9;
-        const auto answer = [client, id](const QString& jpegBase64, int width, int height,
+        const auto answer = [request](const QString& jpegBase64, int width, int height,
                                          int64_t ageMs, const QString& error) {
+            QJsonObject extra;
             if (error.isEmpty()) {
-                QJsonObject extra;
                 extra.insert(QStringLiteral("jpeg"), jpegBase64);
                 extra.insert(QStringLiteral("width"), width);
                 extra.insert(QStringLiteral("height"), height);
                 extra.insert(QStringLiteral("age"), static_cast<qint64>(ageMs));
-                deliverVegaReplyOnMain(client, id, true, extra, QString());
             }
-            else {
-                deliverVegaReplyOnMain(client, id, false, QJsonObject(), error);
+            // Qt owns the reply until delivery or shutdown. SDL only wakes it.
+            std::lock_guard<std::mutex> lock(s_ReporterLock);
+            if (auto* manager = s_Instance) {
+                QMetaObject::invokeMethod(manager, [request, extra, error]() {
+                    deliverVegaReply(request->client, request->id, error.isEmpty(), extra, error);
+                }, Qt::QueuedConnection);
+                Session::wakeForVegaReply();
             }
         };
         // In line with the other events: decoding that vega.begin woke up has then
@@ -379,8 +477,8 @@ bool IpcManager::handleVega(const QString& command, const QJsonObject& object, Q
         // Only the command name is logged; vega.text carries the person's text.
         qInfo().noquote() << QStringLiteral("IpcManager:") << command;
         const bool queued = Session::postVegaInput(object,
-                                                   [client, id](bool ok, const QString& error) {
-            deliverVegaReply(client, id, ok, QJsonObject(), error);
+                                                   [request](bool ok, const QString& error) {
+            deliverVegaReply(request->client, request->id, ok, QJsonObject(), error);
         });
         if (!queued) {
             sendVegaReply(client, id, false, QJsonObject(), QStringLiteral("The stream is not running."));
@@ -417,31 +515,18 @@ void IpcManager::deliverVegaReply(QLocalSocket* client, const QString& id, bool 
     }
 }
 
-void IpcManager::deliverVegaReplyOnMain(QLocalSocket* client, const QString& id, bool ok,
-                                        const QJsonObject& extra, const QString& error)
-{
-    if (IpcManager::instance() == nullptr) {
-        return;
-    }
-    // The look result arrives on the recorder's queue, but the socket belongs
-    // to the stream's own thread. Hop there through an SDL user event.
-    const auto work = [client, id, ok, extra, error]() {
-        IpcManager::deliverVegaReply(client, id, ok, extra, error);
-    };
-    if (!Session::runOnStreamThread(work)) {
-        IpcManager* manager = IpcManager::instance();
-        if (manager != nullptr) {
-            QMetaObject::invokeMethod(manager, work, Qt::QueuedConnection);
-        }
-    }
-}
-
 void IpcManager::noteVegaHand()
 {
-    if (!m_VegaActive || m_VegaHandSent || m_VegaClient == nullptr) {
+    if (!m_VegaActive || m_VegaClient == nullptr) {
         return;
     }
-    m_VegaHandSent = true;
+    // The launcher may ignore one note during an approval, so allow another.
+    const auto now = std::chrono::steady_clock::now();
+    if (m_VegaLastHand.time_since_epoch().count() != 0 &&
+            now - m_VegaLastHand < std::chrono::milliseconds(250)) {
+        return;
+    }
+    m_VegaLastHand = now;
     QJsonObject message;
     message.insert(QStringLiteral("type"), QStringLiteral("vega.hand"));
     send(message, m_VegaClient);
@@ -467,7 +552,7 @@ void IpcManager::vegaStreamEnded()
     QPointer<QLocalSocket> client = m_VegaClient;
     m_VegaActive = false;
     m_VegaClient = nullptr;
-    m_VegaHandSent = false;
+    m_VegaLastHand = {};
     // The input handler is about to go away, so there is nobody to check the
     // decoding state again.
     Session::setVegaDecoding(false, false);
@@ -482,11 +567,24 @@ void IpcManager::endVegaRun()
 {
     m_VegaActive = false;
     m_VegaClient = nullptr;
-    m_VegaHandSent = false;
+    m_VegaLastHand = {};
     Session::setVegaDecoding(false);
     Session::postVegaRelease(nullptr);
 }
 #endif
+
+void IpcManager::dropClient(QLocalSocket* client)
+{
+    // abort() can call onClientDisconnected() before it returns.
+    m_Buffers.remove(client);
+#ifdef Q_OS_DARWIN
+    if (m_VegaActive && m_VegaClient == client) {
+        endVegaRun();
+    }
+#endif
+    client->abort();
+    client->deleteLater();
+}
 
 void IpcManager::onClientDisconnected()
 {
@@ -507,11 +605,15 @@ void IpcManager::onClientDisconnected()
 
 void IpcManager::send(const QJsonObject& object, QLocalSocket* client)
 {
-    if (client == nullptr || client->state() != QLocalSocket::ConnectedState) {
+    if (!m_Buffers.contains(client) || client->state() != QLocalSocket::ConnectedState) {
         return;
     }
 
     QByteArray line = QJsonDocument(object).toJson(QJsonDocument::Compact) + '\n';
+    if (line.size() > MaxReplyBytes - client->bytesToWrite()) {
+        dropClient(client);
+        return;
+    }
 #ifdef Q_OS_DARWIN
     // The launcher may have sent a command and hung up already. When Qt finds
     // that out by writing, it closes the socket and drops the command unread.
@@ -530,7 +632,10 @@ void IpcManager::send(const QJsonObject& object, QLocalSocket* client)
         }
     }
 #endif
-    client->write(line);
+    if (client->write(line) != line.size()) {
+        dropClient(client);
+        return;
+    }
     client->flush();
 }
 
@@ -543,7 +648,7 @@ void IpcManager::broadcast(const QJsonObject& object)
 
 void IpcManager::notifyState(const QString& state, const QJsonObject& extra)
 {
-    if (s_Instance == nullptr) {
+    if (s_Instance == nullptr || SecondDisplay::isEnabled()) {
         return;
     }
 
@@ -555,7 +660,7 @@ void IpcManager::notifyState(const QString& state, const QJsonObject& extra)
 
 void IpcManager::post(const QString& type, const QJsonObject& extra)
 {
-    if (s_Instance == nullptr) {
+    if (s_Instance == nullptr || SecondDisplay::isEnabled()) {
         return;
     }
 

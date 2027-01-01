@@ -181,6 +181,7 @@ function onlyChangedParts(patch: VegaSettingsPatch): VegaSettingsPatch {
     "search",
     "everyStep",
     "remembers",
+    "watchesLive",
     "agent",
     "confirm",
   ];
@@ -208,6 +209,8 @@ export function useVega(): VegaApi {
   const modelsRef = useRef<Record<string, ServiceModels>>({});
   const modelRequestRef = useRef<Record<string, number>>({});
   const attemptedRef = useRef(new Set<string>());
+  const activeStateCalls = useRef(0);
+  const stateCallsOverlapped = useRef(false);
 
   useEffect(() => {
     alive.current = true;
@@ -246,6 +249,28 @@ export function useVega(): VegaApi {
     },
     [recompute],
   );
+
+  /** A state-changing call answered while another one ran may carry a state from
+   *  before the other's change; once the last one ends, read the state again. */
+  const beginStateCall = useCallback(() => {
+    activeStateCalls.current += 1;
+    if (activeStateCalls.current > 1) stateCallsOverlapped.current = true;
+  }, []);
+
+  const endStateCall = useCallback(() => {
+    activeStateCalls.current -= 1;
+    if (activeStateCalls.current > 0 || !stateCallsOverlapped.current) return;
+    stateCallsOverlapped.current = false;
+    const seq = ++seqRef.current;
+    void vegaGet().then(
+      (next) => {
+        if (alive.current) adopt(seq, next);
+      },
+      () => {
+        /* the answers already taken stay */
+      },
+    );
+  }, [adopt]);
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -310,85 +335,116 @@ export function useVega(): VegaApi {
       const seq = ++seqRef.current;
       pendingRef.current = [...pendingRef.current, { seq, patch }];
       recompute();
+      beginStateCall();
       try {
         const answer = await vegaSet(patch);
-        adopt(seq, answer);
+        const adopted = adopt(seq, answer);
+        // A host can accept the patch but ignore a switch it doesn't know.
+        if (adopted && patch.watchesLive !== undefined && (answer.settings.watchesLive !== false) !== patch.watchesLive) {
+          throw new Error(patch.watchesLive
+            ? "Live screen watching is still off."
+            : "Vega can still watch the screen during a talk.");
+        }
         return answer;
       } catch (reason) {
         pendingRef.current = pendingRef.current.filter((item) => item.seq !== seq);
         recompute();
         throw reason;
+      } finally {
+        endStateCall();
       }
     },
-    [adopt, recompute],
+    [adopt, beginStateCall, endStateCall, recompute],
   );
 
   const addService = useCallback(
     async (input: VegaAddServiceInput, onSaved?: () => void) => {
       const seq = ++seqRef.current;
-      const reply = await vegaAddService(input);
+      beginStateCall();
+      let reply: VegaAddServiceResult;
+      try {
+        reply = await vegaAddService(input);
+        const { added: _added, ...answer } = reply;
+        adopt(seq, answer);
+        onSaved?.();
+      } finally {
+        endStateCall();
+      }
       const { added, ...answer } = reply;
-      adopt(seq, answer);
-      onSaved?.();
       attemptedRef.current.add(added);
       const loaded = await loadModels(added);
       return { state: stateRef.current ?? answer, added, models: loaded };
     },
-    [adopt, loadModels],
+    [adopt, beginStateCall, endStateCall, loadModels],
   );
 
   const removeService = useCallback(
     async (service: string): Promise<VegaState> => {
       const seq = ++seqRef.current;
-      const reply = await vegaRemoveService(service);
-      modelRequestRef.current[service] = (modelRequestRef.current[service] ?? 0) + 1;
-      attemptedRef.current.delete(service);
-      setModels((previous) => {
-        if (!(service in previous)) return previous;
-        const next = { ...previous };
-        delete next[service];
-        return next;
-      });
-      adopt(seq, reply);
-      return reply;
-    },
-    [adopt, setModels],
-  );
-
-  const setKey = useCallback(
-    async (service: string, key: string, onSaved?: () => void): Promise<VegaState> => {
-      const seq = ++seqRef.current;
-      const reply = await vegaSetKey(service, key);
-      adopt(seq, reply);
-      onSaved?.();
-      if (service !== "search") {
-        attemptedRef.current.add(service);
-        await loadModels(service);
-      }
-      return reply;
-    },
-    [adopt, loadModels],
-  );
-
-  const removeKey = useCallback(
-    async (service: string): Promise<VegaState> => {
-      const seq = ++seqRef.current;
-      const reply = await vegaRemoveKey(service);
-      adopt(seq, reply);
-      if (service !== "search") {
+      beginStateCall();
+      try {
+        const reply = await vegaRemoveService(service);
         modelRequestRef.current[service] = (modelRequestRef.current[service] ?? 0) + 1;
+        attemptedRef.current.delete(service);
         setModels((previous) => {
           if (!(service in previous)) return previous;
           const next = { ...previous };
           delete next[service];
           return next;
         });
-        const found = reply.settings.services.find((item) => item.id === service);
-        if (found && reply.needsKey[service]) attemptedRef.current.delete(service);
+        adopt(seq, reply);
+        return reply;
+      } finally {
+        endStateCall();
       }
-      return reply;
     },
-    [adopt, setModels],
+    [adopt, beginStateCall, endStateCall, setModels],
+  );
+
+  const setKey = useCallback(
+    async (service: string, key: string, onSaved?: () => void): Promise<VegaState> => {
+      const seq = ++seqRef.current;
+      beginStateCall();
+      try {
+        const reply = await vegaSetKey(service, key);
+        adopt(seq, reply);
+        onSaved?.();
+        if (service !== "search") {
+          attemptedRef.current.add(service);
+          void loadModels(service);
+        }
+        return reply;
+      } finally {
+        endStateCall();
+      }
+    },
+    [adopt, beginStateCall, endStateCall, loadModels],
+  );
+
+  const removeKey = useCallback(
+    async (service: string): Promise<VegaState> => {
+      const seq = ++seqRef.current;
+      beginStateCall();
+      try {
+        const reply = await vegaRemoveKey(service);
+        adopt(seq, reply);
+        if (service !== "search") {
+          modelRequestRef.current[service] = (modelRequestRef.current[service] ?? 0) + 1;
+          setModels((previous) => {
+            if (!(service in previous)) return previous;
+            const next = { ...previous };
+            delete next[service];
+            return next;
+          });
+          const found = reply.settings.services.find((item) => item.id === service);
+          if (found && reply.needsKey[service]) attemptedRef.current.delete(service);
+        }
+        return reply;
+      } finally {
+        endStateCall();
+      }
+    },
+    [adopt, beginStateCall, endStateCall, setModels],
   );
 
   const refreshModels = useCallback(
@@ -403,13 +459,23 @@ export function useVega(): VegaApi {
 
   const show = useCallback(async () => {
     const seq = ++seqRef.current;
-    adopt(seq, await vegaShow());
-  }, [adopt]);
+    beginStateCall();
+    try {
+      adopt(seq, await vegaShow());
+    } finally {
+      endStateCall();
+    }
+  }, [adopt, beginStateCall, endStateCall]);
 
   const forget = useCallback(async () => {
     const seq = ++seqRef.current;
-    adopt(seq, await vegaForget());
-  }, [adopt]);
+    beginStateCall();
+    try {
+      adopt(seq, await vegaForget());
+    } finally {
+      endStateCall();
+    }
+  }, [adopt, beginStateCall, endStateCall]);
 
   // One fetch per service when the page opens, and only when its key is there.
   useEffect(() => {

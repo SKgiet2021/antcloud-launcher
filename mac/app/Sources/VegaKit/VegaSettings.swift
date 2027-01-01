@@ -115,10 +115,12 @@ public struct VegaSettings: Codable, Equatable, Sendable {
     public var remembers: Bool
     public var agent: VegaAgentChoice
     public var confirm: VegaConfirm
+    /// Vega watches the PC's screen while a talk is open and gets a fresh picture when it changes by itself.
+    public var watchesLive: Bool
 
     public init(enabled: Bool = false, services: [VegaService] = [], brain: ModelPick = .init(), hearing: HearingChoice = .init(),
                 speaking: SpeakingChoice = .init(), live: LiveChoice = .init(), search: Bool = false, everyStep: Bool = false,
-                remembers: Bool = true, agent: VegaAgentChoice = .live, confirm: VegaConfirm = .click) {
+                remembers: Bool = true, agent: VegaAgentChoice = .live, confirm: VegaConfirm = .click, watchesLive: Bool = true) {
         self.enabled = enabled
         self.services = services
         self.brain = brain
@@ -130,6 +132,7 @@ public struct VegaSettings: Codable, Equatable, Sendable {
         self.remembers = remembers
         self.agent = agent
         self.confirm = confirm
+        self.watchesLive = watchesLive
     }
 
     /// Settings saved by an older version may lack a part. It then has its first value.
@@ -146,6 +149,7 @@ public struct VegaSettings: Codable, Equatable, Sendable {
         remembers = (try? box.decodeIfPresent(Bool.self, forKey: .remembers)) ?? first.remembers
         agent = (try? box.decodeIfPresent(VegaAgentChoice.self, forKey: .agent)) ?? first.agent
         confirm = (try? box.decodeIfPresent(VegaConfirm.self, forKey: .confirm)) ?? first.confirm
+        watchesLive = (try? box.decodeIfPresent(Bool.self, forKey: .watchesLive)) ?? first.watchesLive
     }
 
     public func service(_ id: String) -> VegaService? { services.first { $0.id == id } }

@@ -43,15 +43,14 @@ public sealed partial class SessionController
                 await _api.GetVmIpAsync(_accessToken!, ct);
                 gone = 0;
             }
-            catch (AntcloudApiException ex) when (ex.StatusCode is 200 or 500)
+            catch (AntcloudApiException ex) when (ex.VmAbsent)
             {
-                // 500 is how the vendor answers for a VM that is off; 200 is an answer
-                // without an address. One alone can also be a hiccup.
                 gone++;
             }
             catch (Exception) when (!ct.IsCancellationRequested)
             {
                 // No connection or an expired login says nothing about the VM.
+                gone = 0;
             }
 
             // Not under a connect that has just begun. Should it fail, the next look takes the offer back.
@@ -128,6 +127,17 @@ public sealed partial class SessionController
     /// </summary>
     public async Task<bool> TryOfferReconnectAsync(CancellationToken ct = default)
     {
+        bool renew;
+        lock (_gate)
+        {
+            renew = _snapshot.State == SessionState.Idle && !string.IsNullOrWhiteSpace(_accessToken);
+        }
+
+        if (renew)
+        {
+            await EnsureFreshAccessTokenAsync(ct);
+        }
+
         var offered = await OfferReconnectAsync(ct);
         if (!offered)
         {
@@ -194,7 +204,24 @@ public sealed partial class SessionController
                 return false;
             }
 
-            var apiVmIp = await _api.GetVmIpAsync(token!, probeToken);
+            string apiVmIp;
+            try
+            {
+                apiVmIp = await _api.GetVmIpAsync(token!, probeToken);
+            }
+            catch (AntcloudApiException ex) when (ex.VmAbsent)
+            {
+                // A PC still booting has no address yet.
+                if (!probeToken.IsCancellationRequested && recorded is { Starting: false } &&
+                    IsReconnectCandidate(token, plan) &&
+                    _heldSessions.Load() == recorded)
+                {
+                    _heldSessions.Clear();
+                }
+
+                return false;
+            }
+
             ct.ThrowIfCancellationRequested();
             var resolved = await _addressResolver.ResolveAsync(apiVmIp, probeToken);
             ct.ThrowIfCancellationRequested();

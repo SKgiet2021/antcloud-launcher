@@ -12,6 +12,21 @@ public class SessionControllerSignInTests
     private static TaskCompletionSource Gate() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     [Fact]
+    public async Task A_scheduled_owner_needs_a_positive_match_before_connecting()
+    {
+        var t = new SessionSetup();
+        var plan = await t.Controller.LoginWithRefreshAsync();
+        Assert.Null(plan.AccountHash);
+        await t.Controller.StartAsync(new StartSessionOptions
+        {
+            Settings = SessionSetup.Settings,
+            ScheduledAccountHash = "acct-a"
+        });
+        Assert.Equal(0, t.Socket.ConnectCalls);
+        Assert.Equal(SessionState.Idle, t.State);
+    }
+
+    [Fact]
     public async Task A_late_saved_sign_in_does_not_replace_the_one_by_hand()
     {
         var tokens = new FakeTokenStore { Token = "old-refresh" };

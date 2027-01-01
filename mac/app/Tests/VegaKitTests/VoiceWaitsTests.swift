@@ -268,6 +268,7 @@ struct VoiceWaitsTests {
         try await until { conv.said.contains("Shall I") }
         line.push(.turnDone)
         try await Task.sleep(for: .milliseconds(1700))
+        try await microphoneSpeech(conv, line)
         line.push(.heard("yes"))
         try await until { ends == [.yes] }
 
@@ -303,6 +304,7 @@ struct VoiceWaitsTests {
         line.push(.sound(Data([1, 1])))
         line.push(.said("Shall I delete notes.txt?"))
         try await until { stub.played == [Data([1, 1])] && conv.said == "Shall I delete notes.txt?" }
+        conv.voicePlayed()
         line.push(.turnDone)
 
         // Words that are no yes never mute her: they may be noise or her own echo.
@@ -312,6 +314,7 @@ struct VoiceWaitsTests {
         line.push(.sound(Data([2, 2])))
         line.push(.said("Sorry?"))
         try await until { stub.played == [Data([1, 1]), Data([2, 2])] }
+        conv.voicePlayed()
         line.push(.turnDone)
 
         try await until({ line.told.count >= 2 }, timeout: .seconds(12))
@@ -357,6 +360,7 @@ struct VoiceWaitsTests {
             let (conv, task) = try await connected(line, stub)
             var ends: [SpokenApproval.End] = []
             try await asked(line, conv) { ends.append($0) }
+            try await microphoneSpeech(conv, line)
             line.push(.heard("yes"))
             try await until { ends == [.yes] }
             conv.deskStopped("You stopped it.")
@@ -371,6 +375,7 @@ struct VoiceWaitsTests {
             let (conv, task) = try await connected(line, stub)
             var ends: [SpokenApproval.End] = []
             try await asked(line, conv) { ends.append($0) }
+            try await microphoneSpeech(conv, line)
             line.push(.heard("yes"))
             try await until { ends == [.yes] }
             conv.finished("Deleted notes.txt.", good: true)
@@ -400,6 +405,7 @@ struct VoiceWaitsTests {
         try await until { conv.said.contains("Shall I") }
         line.push(.turnDone)
         try await Task.sleep(for: .milliseconds(1700))
+        try await microphoneSpeech(conv, line)
         line.push(.heard("yes"))
         try await until { ends == [.yes] }
         // The voice does not speak after the result.
@@ -434,6 +440,7 @@ struct VoiceWaitsTests {
         try await until { conv.said.contains("Shall I") }
         line.push(.turnDone)
         try await Task.sleep(for: .milliseconds(1700))
+        try await microphoneSpeech(conv, line)
         line.push(.heard("yes"))
         try await until { ends == [.yes] }
         line.push(.turnDone)
@@ -453,6 +460,7 @@ struct VoiceWaitsTests {
         let (conv, task) = try await connected(line, stub)
         var ends: [SpokenApproval.End] = []
         try await asked(line, conv) { ends.append($0) }
+        try await microphoneSpeech(conv, line)
         line.push(.heard("yes"))
         try await until { ends == [.yes] }
         line.push(.sound(Data([1, 1])))

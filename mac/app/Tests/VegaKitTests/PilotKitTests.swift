@@ -485,6 +485,8 @@ private let startBrave = #"{"say":"Open Brave","do":"press","keys":"win","then":
 private let ready = #"{"do":"done","say":"Ready"}"#
 private func patient(_ pc: PaperPC, _ brain: Script) async throws -> Ending {
     var limits = Pilot.Limits(); limits.settle = 0.3; limits.patience = 0.3; limits.steps = 12
+    // All tests run at once: a step may take a minute then.
+    limits.startsOnce = 600
     return try await Pilot(pc: pc, brain: brain, limits: limits).run("test", on: { _ in }, approve: { _, _ in true }, answer: { _ in nil })
 }
 

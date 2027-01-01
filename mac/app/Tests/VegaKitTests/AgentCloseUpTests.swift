@@ -269,15 +269,16 @@ private func closeParse(_ data: Data) -> [String: Any]? {
 
 private func closeParts(_ data: Data) -> [[String: Any]]? {
     let root = closeParse(data)
-    let response = ((root?["toolResponse"] as? [String: Any])?["functionResponses"] as? [[String: Any]])?.first
-    return response?["parts"] as? [[String: Any]]
+    let turn = ((root?["clientContent"] as? [String: Any])?["turns"] as? [[String: Any]])?.first
+    guard let parts = turn?["parts"] as? [[String: Any]] else { return nil }
+    return Array(parts.dropFirst())
 }
 
 @Test func wireAnswerWritesWholeFirstThenCloseUpAndOnePartWithoutCloseUp() throws {
     let picture = Data([0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9])
     let close = Data([0xFF, 0xD8, 4, 5, 6, 7, 0xFF, 0xD9])
-    let both = LiveWire.answer(id: "c1", name: "act", result: "Clicked.", when: "WHEN_IDLE", picture: picture, closeUp: close)
-    let parts = try #require(closeParts(both))
+    let both = LiveWire.resultTurn(result: "Clicked.", when: "WHEN_IDLE", picture: picture, closeUp: close)
+    let parts = try #require(both.flatMap(closeParts))
     #expect(parts.count == 2)
     let first = try #require(parts[0]["inlineData"] as? [String: Any])
     let second = try #require(parts[1]["inlineData"] as? [String: Any])
@@ -286,14 +287,16 @@ private func closeParts(_ data: Data) -> [[String: Any]]? {
     #expect(first["data"] as? String == picture.base64EncodedString())
     #expect(second["data"] as? String == close.base64EncodedString())
 
-    let one = LiveWire.answer(id: "c2", name: "act", result: "Clicked.", when: "WHEN_IDLE", picture: picture, closeUp: nil)
-    #expect(one == LiveWire.answer(id: "c2", name: "act", result: "Clicked.", when: "WHEN_IDLE", picture: picture))
-    let only = try #require(closeParts(one))
+    let one = LiveWire.resultTurn(result: "Clicked.", when: "WHEN_IDLE", picture: picture, closeUp: nil)
+    #expect(one == LiveWire.resultTurn(result: "Clicked.", when: "WHEN_IDLE", picture: picture))
+    let only = try #require(one.flatMap(closeParts))
     #expect(only.count == 1)
     #expect((only[0]["inlineData"] as? [String: Any])?["data"] as? String == picture.base64EncodedString())
 
     let none = LiveWire.answer(id: "c3", name: "plan", result: "Done.")
-    #expect(closeParts(none) == nil)
+    let response = try #require(((closeParse(none)?["toolResponse"] as? [String: Any])?["functionResponses"] as? [[String: Any]])?.first)
+    #expect(response["parts"] == nil)
+    #expect(LiveWire.resultTurn(result: "Done.", when: "WHEN_IDLE", picture: nil) == nil)
 }
 
 // MARK: - Desk
@@ -353,7 +356,7 @@ private func closeParts(_ data: Data) -> [[String: Any]]? {
     try await closeUntil { box.sent.count == 1 }
     #expect(box.sent[0].picture == Data([1]))
     #expect(box.sent[0].closeUp == Data([11]))
-    let front = "Picture 1 is the whole screen with numbers. Picture 2 is a close-up of the front window, without numbers: read small text, fields and ticks there."
+    let front = "Picture 1 is the whole screen. Picture 2 is a close-up of the front window: read small text, fields and ticks there."
     #expect(box.sent[0].result.contains(front))
 
     let step = AgentStep(see: "the screen", point: 1, act: .click(mark: 2, double: false, right: false))
@@ -361,7 +364,7 @@ private func closeParts(_ data: Data) -> [[String: Any]]? {
     try await closeUntil { box.sent.count == 2 }
     #expect(box.sent[1].picture == Data([3]))
     #expect(box.sent[1].closeUp == Data([13]))
-    let place = "Picture 1 is the whole screen with numbers. Picture 2 is a close-up of the place you just used, without numbers: read small text, fields and ticks there."
+    let place = "Picture 1 is the whole screen. Picture 2 is a close-up of the place you just used: read small text, fields and ticks there."
     #expect(box.sent[1].result.components(separatedBy: place).count == 2)
     #expect(!place.contains("\n"))
 
@@ -553,7 +556,8 @@ private func closeResponses(_ messages: [CloseUpServer.Message], skipping skip: 
 
     let sent = closeResponses(server.messages(on: 1), skipping: 1)
     #expect(sent.compactMap { $0["id"] as? String } == ["a1", "a2"])
-    let parts = try #require(sent[0]["parts"] as? [[String: Any]])
+    #expect(sent[0]["parts"] == nil)
+    let parts = try #require(closeParts(Data(server.messages(on: 1)[2].text.utf8)))
     #expect(parts.count == 2)
     #expect((parts[0]["inlineData"] as? [String: Any])?["data"] as? String == picture.base64EncodedString())
     #expect((parts[1]["inlineData"] as? [String: Any])?["data"] as? String == close.base64EncodedString())
@@ -595,7 +599,10 @@ private func closeResponses(_ messages: [CloseUpServer.Message], skipping skip: 
     #expect(sent.compactMap { $0["id"] as? String } == ["a1", "a2", "a3"])
     #expect(sent[0]["parts"] == nil)
     #expect(sent[1]["parts"] == nil)
-    let parts = try #require(sent[2]["parts"] as? [[String: Any]])
+    #expect(sent[2]["parts"] == nil)
+    try await closePoll { server.messages(on: 1).count >= 5 }
+    #expect(server.messages(on: 1).count == 5)
+    let parts = try #require(closeParts(Data(server.messages(on: 1)[4].text.utf8)))
     #expect(parts.count == 2)
     #expect((parts[0]["inlineData"] as? [String: Any])?["data"] as? String == newPicture.base64EncodedString())
     #expect((parts[1]["inlineData"] as? [String: Any])?["data"] as? String == newClose.base64EncodedString())

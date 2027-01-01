@@ -5,6 +5,8 @@ import {
   BridgeEvents,
   BridgeMethods,
   type EnvironmentSnapshot,
+  type FromPcStatus,
+  type GpuStatus,
   type HostSnapshotWire,
   type LogLineWire,
   type NovaBridge,
@@ -25,6 +27,16 @@ import {
      bridge.ts guards that.
    ———————————————————————————————————————————————————————————————————————————— */
 
+interface MockSecondDisplay {
+  running: boolean;
+  state: "idle" | "notReady" | "needsPairing" | "pairing" | "starting" | "running" | "stopping";
+  pin: string | null;
+  reason: null;
+  error: string | null;
+  pid: number | null;
+  address: string | null;
+}
+
 interface ParsedEvent {
   type: NovaEvent["type"];
   minutes?: number;
@@ -36,6 +48,32 @@ export class MockHostBridge implements NovaBridge {
   private unsubMock: () => void;
   private unsubEvents: () => void;
   private vega = new MockVegaHost();
+  private secondDisplay: MockSecondDisplay = {
+    running: false,
+    state: "idle",
+    pin: null,
+    reason: null,
+    error: null,
+    pid: null,
+    address: null,
+  };
+  /** One file already in Downloads > From PC, so the demo tray has a story. */
+  private fromPc: FromPcStatus = {
+    helper: "ok",
+    folder: "To Mac",
+    skipped: 0,
+    items: [
+      {
+        id: "pc-1",
+        name: "packing list.pdf",
+        totalBytes: 18432,
+        receivedBytes: 18432,
+        state: "done",
+        savedName: "packing list.pdf",
+        error: null,
+      },
+    ],
+  };
 
   constructor(private readonly mock: MockSessionController) {
     this.prev = mock.state;
@@ -128,6 +166,36 @@ export class MockHostBridge implements NovaBridge {
           ok: true,
           message: "Staged — press Ctrl+Alt+Shift+V inside the VM.",
         }) as Promise<T>;
+      case BridgeMethods.fromPcList:
+        return Promise.resolve(structuredClone(this.fromPc)) as Promise<T>;
+      case BridgeMethods.fromPcCancel: {
+        const id = (payload as { id?: string } | undefined)?.id;
+        const item = this.fromPc.items.find((i) => i.id === id);
+        if (item && (item.state === "queued" || item.state === "receiving")) {
+          item.state = "cancelled";
+          item.error = null;
+          this.emit(BridgeEvents.fromPcChanged, structuredClone(this.fromPc));
+        }
+        return Promise.resolve(structuredClone(this.fromPc)) as Promise<T>;
+      }
+      case BridgeMethods.fromPcRetry: {
+        const id = (payload as { id?: string } | undefined)?.id;
+        const item = this.fromPc.items.find((i) => i.id === id);
+        if (item) {
+          item.state = "queued";
+          item.receivedBytes = 0;
+          item.savedName = null;
+          item.error = null;
+          this.emit(BridgeEvents.fromPcChanged, structuredClone(this.fromPc));
+        }
+        return Promise.resolve(structuredClone(this.fromPc)) as Promise<T>;
+      }
+      case BridgeMethods.fromPcShow:
+        return Promise.resolve({ ok: true }) as Promise<T>;
+      case BridgeMethods.gpuStatus:
+        return Promise.resolve(this.gpuStatus()) as Promise<T>;
+      case BridgeMethods.gpuOpen:
+        return Promise.resolve({ ok: true }) as Promise<T>;
       case BridgeMethods.sessionMiniStream:
         await m.setMiniStream(Boolean((payload as { on?: boolean } | undefined)?.on));
         return null as T;
@@ -162,6 +230,47 @@ export class MockHostBridge implements NovaBridge {
       case BridgeMethods.vegaShow:
       case BridgeMethods.vegaForget:
         return this.vega.invoke<T>(method, payload);
+      case BridgeMethods.secondDisplayStatus:
+        return Promise.resolve(structuredClone(this.secondDisplay)) as Promise<T>;
+      case BridgeMethods.secondDisplayStart:
+        if (this.secondDisplay.state === "idle" || this.secondDisplay.state === "notReady") {
+          this.secondDisplay = {
+            ...this.secondDisplay,
+            running: true,
+            state: "running",
+            pin: null,
+            reason: null,
+            error: null,
+            address: "127.0.0.1",
+          };
+          this.emit(BridgeEvents.secondDisplayChanged, structuredClone(this.secondDisplay));
+        }
+        return Promise.resolve(structuredClone(this.secondDisplay)) as Promise<T>;
+      case BridgeMethods.secondDisplayStop:
+        this.secondDisplay = {
+          ...this.secondDisplay,
+          running: false,
+          state: "idle",
+          pin: null,
+          reason: null,
+          error: null,
+          pid: null,
+          address: null,
+        };
+        this.emit(BridgeEvents.secondDisplayChanged, structuredClone(this.secondDisplay));
+        return Promise.resolve(structuredClone(this.secondDisplay)) as Promise<T>;
+      case BridgeMethods.secondDisplayPair:
+        if (!this.secondDisplay.running && this.secondDisplay.state !== "pairing") {
+          this.secondDisplay = {
+            ...this.secondDisplay,
+            state: "pairing",
+            pin: "0427",
+            reason: null,
+            error: null,
+          };
+          this.emit(BridgeEvents.secondDisplayChanged, structuredClone(this.secondDisplay));
+        }
+        return Promise.resolve(structuredClone(this.secondDisplay)) as Promise<T>;
       default:
         return Promise.reject(new Error(`Unknown bridge method: ${method}`));
     }
@@ -183,8 +292,40 @@ export class MockHostBridge implements NovaBridge {
     this.handlers.get(event)?.forEach((h) => h(payload));
   }
 
-  private environment(): EnvironmentSnapshot {
-    const s = this.mock.state;
+  /** Sample data for the demo: off unless the demo settings share the card. */
+  private gpuStatus(): GpuStatus {
+    if (!this.mock.state.settings.gpuShare) {
+      return { on: false, state: "off", busy: false, gpus: [], programs: [] };
+    }
+    return {
+      on: true,
+      state: "ready",
+      busy: false,
+      gpus: [{ name: "NVIDIA RTX A4000", memoryMB: 16384, usedMB: 512, busyPercent: 2 }],
+      programs: [
+        {
+          id: "ollama",
+          name: "Ollama",
+          running: true,
+          web: false,
+          models: ["llama3.2:3b", "qwen2.5:7b"],
+          address: "http://127.0.0.1:11434",
+          error: null,
+        },
+        {
+          id: "comfyui",
+          name: "ComfyUI",
+          running: true,
+          web: true,
+          models: [],
+          address: "http://127.0.0.1:8188",
+          error: null,
+        },
+      ],
+    };
+  }
+
+  private environment(): EnvironmentSnapshot {    const s = this.mock.state;
     return {
       machine: {
         name: s.machine.name,
@@ -237,6 +378,9 @@ export class MockHostBridge implements NovaBridge {
 
     if (JSON.stringify(prev.settings) !== JSON.stringify(cur.settings))
       this.emit(BridgeEvents.settingsChanged, { ...cur.settings });
+
+    if (prev.settings.gpuShare !== cur.settings.gpuShare)
+      this.emit(BridgeEvents.gpuChanged, this.gpuStatus());
 
     if (JSON.stringify(prev.schedule) !== JSON.stringify(cur.schedule))
       this.emit(BridgeEvents.scheduleChanged, { ...cur.schedule, days: [...cur.schedule.days] });

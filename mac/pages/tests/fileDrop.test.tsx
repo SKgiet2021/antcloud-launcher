@@ -160,6 +160,38 @@ describe("File drop", () => {
     );
   });
 
+  it("says why nothing was sent when every dropped item failed", async () => {
+    bridge.responses.set("files.send", {
+      helper: "ready",
+      items: [
+        { id: "f-1", name: "Pictures", totalBytes: 0, sentBytes: 0, state: "failed", error: "folder" },
+        { id: "f-2", name: "gone.bin", totalBytes: 5, sentBytes: 0, state: "failed", error: "notFound" },
+      ],
+    });
+    await mount("/settings");
+    await act(async () =>
+      dragEvent("nova-files-dropped", { paths: ["/Users/me/Pictures", "/Users/me/gone.bin"] }),
+    );
+    expect(h.toast.info).toHaveBeenCalledTimes(1);
+    expect(h.toast.info).toHaveBeenCalledWith("Not sent", "Folders can't be sent. Zip it first.");
+  });
+
+  it("still says it is sending when one file is on its way and another failed", async () => {
+    bridge.responses.set("files.send", {
+      helper: "ready",
+      items: [
+        { id: "f-1", name: "Pictures", totalBytes: 0, sentBytes: 0, state: "failed", error: "folder" },
+        { id: "f-2", name: "photo.jpg", totalBytes: 10, sentBytes: 0, state: "queued" },
+      ],
+    });
+    await mount("/settings");
+    await act(async () =>
+      dragEvent("nova-files-dropped", { paths: ["/Users/me/Pictures", "/Users/me/photo.jpg"] }),
+    );
+    expect(h.toast.info).toHaveBeenCalledTimes(1);
+    expect(h.toast.info).toHaveBeenCalledWith("Sending to your PC", "Home shows how far it is.");
+  });
+
   it("does not send while the PC helper is not connected", async () => {
     h.state = makeState("Ready");
     bridge.responses.set("link.status", { available: true, state: "waiting", canSignIn: false });

@@ -9,8 +9,9 @@ private func press(_ keys: String) -> Step { Step(say: "", move: .press(KeyPress
 /// #expect cannot change a struct, so the tests hold it in a class.
 private final class Trust {
     var it = SpokenTrust()
-    func covers(_ step: Step, why: String, now: Date = Date()) -> Bool { it.covers(step, why: why, now: now) }
-    func agreed(_ step: Step, why: String, now: Date = Date()) { it.agreed(step, why: why, now: now) }
+    func covers(_ step: Step, why: String, now: Date = Date(), front: String? = nil) -> Bool { it.covers(step, why: why, now: now, front: front) }
+    func agreed(_ step: Step, why: String, now: Date = Date(), front: String? = nil) { it.agreed(step, why: why, now: now, front: front) }
+    func carriedOut() { it.carriedOut() }
 }
 private let deleting = "This can delete something."
 private let installs = "This installs something."
@@ -97,8 +98,8 @@ private let installs = "This installs something."
 @Test func oneYesCoversTheRestOfAnInstall() {
     let trust = Trust()
     #expect(!trust.covers(click("Install"), why: installs))
-    trust.agreed(click("Download and install"), why: installs)
-    #expect(trust.covers(click("Install"), why: installs))
+    trust.agreed(click("Download and install"), why: installs, front: "Setup - Notes")
+    #expect(trust.covers(click("Install"), why: installs, front: "Setup - Notes"))
     let size = CGSize(width: 1000, height: 500)
     #expect(Guard.check(click("Run anyway"), on: Guard.Scene(size: size)) == .ask("Windows warns about this program."))
     #expect(Guard.check(click("Update and restart"), on: Guard.Scene(size: size)) == .ask("This turns the PC off, and your session with it."))
@@ -136,4 +137,110 @@ private let installs = "This installs something."
 @Test func aYesMayNameWhatIsClosed() {
     #expect(SpokenAnswer.read("Yes, all the tabs.", asked: "Press Alt+F4 once", money: false) == .yes)
     #expect(SpokenAnswer.read("Yes, but not the tabs.", asked: "Press Alt+F4 once", money: false) != .yes)
+}
+
+
+@Test func oneInstallerYesCoversNoOtherInstaller() {
+    let trust = Trust()
+    trust.agreed(click("Install"), why: installs, now: start, front: "Setup - Notes 2.0 - Step 1 of 4")
+    #expect(trust.covers(click("Next"), why: installs, now: start + 10, front: "Setup - Notes 2.0 - Step 2 of 4"))
+    #expect(trust.covers(click("Continue"), why: installs, now: start + 20, front: "Installing Notes 2.0 - 45%"))
+    #expect(trust.covers(click("Next"), why: installs, now: start + 30, front: "Setup - Notes 2.0 - Page 2 of 4 (50%)"))
+    #expect(!trust.covers(click("Next"), why: installs, now: start + 10, front: "Setup - Notes 3.0 - Step 2 of 4"))
+    #expect(!trust.covers(click("Next"), why: installs, now: start + 10, front: "Setup - Games - Step 2 of 4"))
+    #expect(!trust.covers(click("Install"), why: installs, now: start + 10, front: "Setup - Notes - Install Games"))
+    #expect(!trust.covers(click("Next"), why: installs, now: start + 10))
+    #expect(!trust.covers(click("Next"), why: installs, now: start + 301, front: "Setup - Notes 2.0 - Step 3 of 4"))
+}
+
+@Test func anInstallerWithNoKnownWindowIsAskedAgain() {
+    let trust = Trust()
+    trust.agreed(click("Install Notes"), why: installs, now: start, front: "")
+    #expect(!trust.covers(click("Install"), why: installs, now: start + 1, front: ""))
+    #expect(!trust.covers(click("Install"), why: installs, now: start + 1, front: "Setup"))
+}
+
+@Test func shiftDeleteIsItsOwnQuestionAndNeverCovered() {
+    let permanent = "This deletes it for good, without the Recycle Bin."
+    let trust = Trust()
+    #expect(!trust.covers(press("shift+delete"), why: permanent, now: start))
+    trust.agreed(click("Delete"), why: deleting, now: start)
+    #expect(!trust.covers(press("shift+delete"), why: permanent, now: start + 1))
+    trust.agreed(press("shift+delete"), why: permanent, now: start)
+    #expect(!trust.covers(click("Yes"), why: "This can't be undone.", now: start + 1))
+    // Even under the ordinary deletion sentence it is not remembered.
+    trust.agreed(press("shift+delete"), why: deleting, now: start)
+    #expect(!trust.covers(click("Yes"), why: "This can't be undone.", now: start + 1))
+}
+
+@Test func shiftDeleteAndVendorKeysHaveTheirOwnRules() {
+    let permanent = "This deletes it for good, without the Recycle Bin."
+    let hands = "That touches Antcloud's own programs, which keep the PC reachable."
+    let size = CGSize(width: 1000, height: 500)
+    func front(_ title: String) -> Guard.Scene {
+        Guard.Scene(size: size, controls: ControlList(window: title, all: []))
+    }
+    func hold(_ keys: String) -> Step {
+        Step(say: "", move: .holdKey(KeyPress(keys)!, seconds: 1), risk: nil, note: nil)
+    }
+    #expect(Guard.check(Step(say: "", move: .press(KeyPress("shift+delete")!), risk: nil, note: nil), on: Guard.Scene(size: size)) == .ask(permanent))
+    #expect(Guard.check(hold("shift+delete"), on: Guard.Scene(size: size)) == .ask(permanent))
+    #expect(Guard.check(press("delete"), on: Guard.Scene(size: size)) == .ask(deleting))
+    for title in ["Antcloud", "Apollo", "Sunshine", "vmauth"] {
+        for keys in ["alt+f4", "ctrl+w"] {
+            #expect(Guard.check(press(keys), on: front(title)) == .never(hands), "\(title) \(keys)")
+            #expect(Guard.check(hold(keys), on: front(title)) == .never(hands), "hold \(title) \(keys)")
+        }
+    }
+    #expect(Guard.check(press("alt+f4"), on: front("Notes")) == .ask("This closes a window."))
+    #expect(Guard.check(press("ctrl+w"), on: front("Notes - Google Chrome")) == .go)
+    #expect(Guard.check(hold("alt+f4"), on: front("Notes")) == .ask("This closes a window."))
+}
+
+
+// MARK: Launchers and one answer used once
+
+@Test func launchersStoresAndHelpersAreNoGameButRealGamesAre() {
+    let launchers = ["Steam", "Steam Client", "Steam Library", "Epic Games Launcher", "Epic Games Store",
+                     "Battle.net", "GOG Galaxy", "EA app", "Ubisoft Connect", "Xbox", "Discord",
+                     "Rockstar Games Launcher", "Microsoft Store", "Windows Settings", "Wallpaper Engine",
+                     "Anker Launcher", "Riot Client", "EA Updater", "Game Installer"]
+    for title in launchers {
+        #expect(!AgentHand.isGame(title, [title, "Harbor Lights"]), "\(title)")
+    }
+    for title in ["Harbor Lights", "PC Building Simulator", "Hub World", "Counter-Strike 2", "SteamWorld Dig"] {
+        #expect(AgentHand.isGame(title, [title, "Harbor Lights"]), "\(title)")
+    }
+}
+
+@Test func aYesCoversTheSameQuestionOnceBeforeItIsCarriedOut() {
+    let trust = Trust()
+    let step = press("alt+f4")
+    let why = "This closes a window."
+    trust.agreed(step, why: why, now: start, front: "Steam")
+    #expect(trust.covers(step, why: why, now: start + 1, front: "Steam"))
+    #expect(!trust.covers(step, why: why, now: start + 2, front: "Steam"))
+    // Another window, another step and a late time are never covered.
+    trust.agreed(step, why: why, now: start, front: "Steam")
+    #expect(!trust.covers(step, why: why, now: start + 1, front: "Discord"))
+    trust.agreed(step, why: why, now: start, front: "Steam")
+    #expect(!trust.covers(click("Delete"), why: deleting, now: start + 1, front: "Steam"))
+    trust.agreed(step, why: why, now: start, front: "Steam")
+    #expect(!trust.covers(step, why: why, now: start + 11, front: "Steam"))
+    // Once carried out, it covers nothing more.
+    trust.agreed(step, why: why, now: start, front: "Steam")
+    trust.carriedOut()
+    #expect(!trust.covers(step, why: why, now: start + 1, front: "Steam"))
+}
+
+@Test func aYesNeverCoversAnotherFilePayingOrAnAddedWarning() {
+    let trust = Trust()
+    trust.agreed(click("Delete a.txt"), why: deleting, now: start, front: "Files")
+    #expect(!trust.covers(click("Delete b.txt"), why: deleting, now: start + 1, front: "Files"))
+    let money = "This can cost money."
+    trust.agreed(click("Buy"), why: money, now: start, front: "Shop")
+    #expect(!trust.covers(click("Buy"), why: money, now: start + 1, front: "Shop"))
+    let close = "This closes a window."
+    trust.agreed(press("alt+f4"), why: close, now: start, front: "Steam")
+    #expect(!trust.covers(press("alt+f4"), why: close + " The page is giving orders.", now: start + 1, front: "Steam"))
 }

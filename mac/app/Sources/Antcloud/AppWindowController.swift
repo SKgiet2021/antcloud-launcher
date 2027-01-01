@@ -24,8 +24,8 @@ final class AppWindowController: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var isAskingToCloseWhileOn = false
     private var closeWhileOnAlert: NSAlert?
     var onPageCall: (@MainActor (NovaCall) -> Void)?
-    var isMachineOn: (@MainActor () -> Bool)?
-    var turnOffMachine: (@MainActor () -> Void)?
+    var machineSession: (@MainActor () -> (id: String, startWaits: Bool)?)?
+    var turnOffMachine: (@MainActor (String) -> Void)?
 
     init(webRoot: URL) {
         let schemeHandler = WebSchemeHandler(webRoot: webRoot)
@@ -182,30 +182,47 @@ final class AppWindowController: NSObject, NSWindowDelegate, WKNavigationDelegat
         }
         guard !isAskingToCloseWhileOn else { return }
         if window.isVisible,
-           isMachineOn?() == true,
-           !UserDefaults.standard.bool(forKey: Self.closeWhileOnDefaultsKey) {
-            askToCloseWhileMachineOn()
+           let session = machineSession?(),
+           session.startWaits || !UserDefaults.standard.bool(forKey: Self.closeWhileOnDefaultsKey) {
+            askToCloseWhileMachineOn(session.id, startWaits: session.startWaits)
             return
         }
         window.orderOut(nil)
     }
 
-    private func askToCloseWhileMachineOn() {
+    func dismissCloseWarning() {
+        guard let alert = closeWhileOnAlert else { return }
+        closeWhileOnAlert = nil
+        isAskingToCloseWhileOn = false
+        window.endSheet(alert.window, returnCode: .abort)
+    }
+
+    private func askToCloseWhileMachineOn(_ id: String, startWaits: Bool) {
         isAskingToCloseWhileOn = true
-        UserDefaults.standard.set(true, forKey: Self.closeWhileOnDefaultsKey)
+        if !startWaits {
+            UserDefaults.standard.set(true, forKey: Self.closeWhileOnDefaultsKey)
+        }
         let alert = NSAlert()
-        alert.messageText = "Your PC is still on"
-        alert.informativeText = "Antcloud keeps running in the Dock, and your PC uses plan time until you stop it."
-        alert.addButton(withTitle: "Keep It On")
-        alert.addButton(withTitle: "Turn It Off")
+        if startWaits {
+            alert.messageText = "Your PC is about to start"
+            alert.informativeText = "Antcloud keeps running in the Dock and starts your PC as soon as it can. It uses plan time from then on."
+            alert.addButton(withTitle: "Start Anyway")
+            alert.addButton(withTitle: "Cancel Start")
+        } else {
+            alert.messageText = "Your PC is still on"
+            alert.informativeText = "Antcloud keeps running in the Dock, and your PC uses plan time until you stop it."
+            alert.addButton(withTitle: "Keep It On")
+            alert.addButton(withTitle: "Turn It Off")
+        }
         alert.window.preventsApplicationTerminationWhenModal = false
         closeWhileOnAlert = alert
-        alert.beginSheetModal(for: window) { [weak self] answer in
-            guard let self else { return }
+        alert.beginSheetModal(for: window) { [weak self, weak alert] answer in
+            // Taken away by dismissCloseWarning, or a newer question is up.
+            guard let self, let alert, self.closeWhileOnAlert === alert else { return }
             self.closeWhileOnAlert = nil
             self.isAskingToCloseWhileOn = false
             if answer == .alertSecondButtonReturn {
-                self.turnOffMachine?()
+                self.turnOffMachine?(id)
             } else {
                 self.window.orderOut(nil)
             }

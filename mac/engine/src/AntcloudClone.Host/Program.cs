@@ -8,8 +8,10 @@ using AntcloudClone.Infrastructure.Client;
 using AntcloudClone.Infrastructure.Downloads;
 using AntcloudClone.Infrastructure.Files;
 using AntcloudClone.Infrastructure.Games;
+using AntcloudClone.Infrastructure.Gpu;
 using AntcloudClone.Infrastructure.Host;
 using AntcloudClone.Infrastructure.Mic;
+using AntcloudClone.Infrastructure.SecondDisplay;
 using AntcloudClone.Infrastructure.Socket;
 using AntcloudClone.Infrastructure.Storage;
 using AntcloudClone.Infrastructure.Tailscale;
@@ -144,6 +146,14 @@ internal static class Program
         var files = new FileSendService(
             new HttpFileLink(() => link.Status),
             message => logs.Add("info", "files: " + message));
+        var fetches = new FileFetchService(
+            new HttpOutboxLink(() => link.Status),
+            message => logs.Add("info", "fromPc: " + message));
+        var gpu = new GpuShareService(
+            new HttpGpuLink(() => link.Status, startedAt: () => link.HelperStartedAt),
+            message => logs.Add("info", "gpu: " + message));
+        gpu.SetEnabled(settings.Current.GpuShare);
+        controller.Busy = () => files.Busy || fetches.Busy || gpu.Busy;
         var downloads = new DownloadGuardService(
             new HttpDownloadLink(() => link.Status),
             controller,
@@ -177,21 +187,31 @@ internal static class Program
             new SystemClock(),
             engine,
             (level, message) => logs.Add(level, "schedule: " + message),
-            async ct =>
+            async (account, ct) =>
             {
                 games.Cancel();
                 await controller.StartAsync(new StartSessionOptions
                 {
                     Settings = settings.ToCore(),
+                    ScheduledAccountHash = account,
                     KeepAlive = false
                 }, ct).ConfigureAwait(false);
             },
-            ct => controller.StopAsync(ct),
+            ct => controller.StopWithResultAsync(ct),
             keepOn: ct => controller.Snapshot.State == SessionState.Ready
                 ? controller.EnableKeepAliveAsync(settings.ToCore(), ct)
                 : Task.CompletedTask,
             serverTime: api.GetRealtimeAsync);
+        scheduler.Busy = () => files.Busy || fetches.Busy || gpu.Busy;
 
+        MacSecondDisplay? secondDisplay = clientPath is null
+            ? null
+            : new MacSecondDisplay(
+                clientPath,
+                sessionState: () => controller.Snapshot.State,
+                linkConnected: () => link.Status.State == AntcloudLinkStatus.Connected,
+                log: (level, message) => logs.Add(level, "second display: " + message));
+        secondDisplay?.CleanupLeftovers();
         bridge = new NovaBridgeService(
             controller,
             settings,
@@ -202,14 +222,16 @@ internal static class Program
             new SystemClock(),
             engine,
             recording: recording,
-            secondDisplay: null,
+            secondDisplay: secondDisplay,
             link: link,
             mic: mic,
             games: games,
             clipboardAccess: () => pasteboard.ClipboardAccess,
             scheduler: scheduler,
             files: files,
-            downloads: downloads);
+            downloads: downloads,
+            fetches: fetches,
+            gpu: gpu);
         scheduler.Start();
         inbox.Start();
 
@@ -219,7 +241,7 @@ internal static class Program
             await Task.WhenAny(run, engine.InputClosed, shutdown.Task).ConfigureAwait(false);
             cancellation.Cancel();
 
-            var stopping = Task.Run(() => ShutdownInOrder(controller, bridge, recording, mic, games, clipboard, link, inbox));
+            var stopping = Task.Run(() => ShutdownInOrder(controller, bridge, recording, mic, games, clipboard, link, inbox, fetches, gpu, secondDisplay));
             var limit = Task.Delay(ShutdownLimit);
             if (await Task.WhenAny(stopping, limit).ConfigureAwait(false) != stopping)
             {
@@ -265,7 +287,10 @@ internal static class Program
         GameService games,
         ClipboardSync clipboard,
         AntcloudLinkHost link,
-        StreamInbox inbox)
+        StreamInbox inbox,
+        FileFetchService fetches,
+        GpuShareService gpu,
+        MacSecondDisplay? secondDisplay = null)
     {
         // First, so that a running video is completed while its stream still runs.
         try
@@ -298,6 +323,34 @@ internal static class Program
         try
         {
             inbox.Dispose();
+        }
+        catch
+        {
+            // Best effort on shutdown.
+        }
+
+        try
+        {
+            fetches.Dispose();
+        }
+        catch
+        {
+            // Best effort on shutdown.
+        }
+
+        // Clean the second display up without holding the PC off for more than 3 s.
+        try
+        {
+            secondDisplay?.Shutdown(TimeSpan.FromSeconds(3));
+        }
+        catch
+        {
+            // Best effort on shutdown.
+        }
+
+        try
+        {
+            gpu.Dispose();
         }
         catch
         {

@@ -123,6 +123,78 @@ public sealed class PerGameSettingsTests : IDisposable
     }
 
     [Fact]
+    public async Task Game_settings_stay_when_the_stream_is_hidden_and_connected_again()
+    {
+        var (bridge, games, controller, settings, _) = await Create();
+        var normal = settings.Current;
+        normal.Resolution = "P1440";
+        normal.Fps = 120;
+        normal.BitrateKbps = 30000;
+        settings.Set(normal);
+
+        controller.Snapshot = new SessionSnapshot { State = SessionState.Streaming };
+        games.OnState(SessionState.Streaming);
+        games.SetSettings(Cs.Id, new GameOverrides
+        {
+            Resolution = ResolutionTier.P720,
+            Fps = 90,
+            BitrateKbps = 25000,
+            Mouse = GameMouseMode.Locked
+        });
+        games.Play(Cs.Id);
+        await Until(() => games.Current.Active?.Id == Cs.Id && games.Current.Pending is null);
+
+        await bridge.InvokeAsync("session.hideStream", null);
+        Assert.NotNull(controller.LastSwitchSettings);
+        Assert.Equal(ResolutionTier.P720, controller.LastSwitchSettings!.Resolution);
+        Assert.Equal(90, controller.LastSwitchSettings.Fps);
+        Assert.Equal(25000, controller.LastSwitchSettings.BitrateKbps);
+
+        controller.LastSwitchSettings = null;
+        await bridge.InvokeAsync("keepAlive.toggle", null);
+        Assert.NotNull(controller.LastSwitchSettings);
+        Assert.Equal(ResolutionTier.P720, controller.LastSwitchSettings!.Resolution);
+        Assert.Equal(90, controller.LastSwitchSettings.Fps);
+
+        await bridge.InvokeAsync("session.connect", Payload(new { settings = normal }));
+        Assert.NotNull(controller.LastConnectSettings);
+        Assert.Equal(ResolutionTier.P720, controller.LastConnectSettings!.Resolution);
+        Assert.Equal(90, controller.LastConnectSettings.Fps);
+        Assert.Equal(25000, controller.LastConnectSettings.BitrateKbps);
+    }
+
+    [Fact]
+    public async Task A_game_opened_later_replaces_the_settings_of_the_active_one()
+    {
+        var (bridge, games, controller, settings, _) = await Create();
+        var normal = settings.Current;
+        normal.Fps = 60;
+        settings.Set(normal);
+
+        controller.Snapshot = new SessionSnapshot { State = SessionState.Streaming };
+        games.OnState(SessionState.Streaming);
+        games.SetSettings(Cs.Id, new GameOverrides { Fps = 90 });
+        games.SetSettings(Dota.Id, new GameOverrides { Fps = 120 });
+
+        games.Play(Cs.Id);
+        await Until(() => games.Current.Active?.Id == Cs.Id && games.Current.Pending is null);
+        await bridge.InvokeAsync("session.connect", Payload(new { settings = normal }));
+        Assert.Equal(90, controller.LastConnectSettings!.Fps);
+
+        games.OnState(SessionState.KeepAlive);
+        controller.LastConnectSettings = null;
+        games.Play(Dota.Id);
+        await Until(() => controller.LastConnectSettings is not null);
+        Assert.Equal(120, controller.LastConnectSettings!.Fps);
+
+        games.OnState(SessionState.Streaming);
+        await Until(() => games.Current.Active?.Id == Dota.Id && games.Current.Pending is null);
+        controller.LastConnectSettings = null;
+        await bridge.InvokeAsync("session.connect", Payload(new { settings = normal }));
+        Assert.Equal(120, controller.LastConnectSettings!.Fps);
+    }
+
+    [Fact]
     public async Task Changing_the_active_games_mouse_applies_now_while_picture_never_sends_ipc()
     {
         var (bridge, games, controller, _, _) = await Create();
@@ -241,7 +313,8 @@ public sealed class PerGameSettingsTests : IDisposable
         public event EventHandler<string>? Diagnostic { add { } remove { } }
 
         public StartSessionOptions? LastStartOptions { get; private set; }
-        public StreamSettings? LastConnectSettings { get; private set; }
+        public StreamSettings? LastConnectSettings { get; set; }
+        public StreamSettings? LastSwitchSettings { get; set; }
         public List<bool> MouseCalls { get; } = new();
         public bool MouseResult { get; set; } = true;
 
@@ -266,7 +339,11 @@ public sealed class PerGameSettingsTests : IDisposable
         }
 
         public Task EnableKeepAliveAsync(StreamSettings settings, CancellationToken ct = default) => Task.CompletedTask;
-        public Task SwitchToKeepAliveAsync(StreamSettings settings, CancellationToken ct = default) => Task.CompletedTask;
+        public Task SwitchToKeepAliveAsync(StreamSettings settings, CancellationToken ct = default)
+        {
+            LastSwitchSettings = settings;
+            return Task.CompletedTask;
+        }
         public void SetKeepAliveIntent(bool enabled) { }
         public void DismissError() { }
         public void EndCooldown() { }

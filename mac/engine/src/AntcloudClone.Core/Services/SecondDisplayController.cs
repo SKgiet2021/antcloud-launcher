@@ -9,7 +9,7 @@ namespace AntcloudClone.Core.Services;
 /// process/window, and ending it must stop the Apollo app (not just pause it)
 /// so the virtual monitor detaches.
 /// </summary>
-public sealed class SecondDisplayController : IDisposable
+public sealed class SecondDisplayController : IDisposable, ISecondDisplay
 {
     private readonly ITailscaleLocator _locator;
     private readonly IMoonlightHostStore _hostStore;
@@ -291,13 +291,15 @@ public sealed class SecondDisplayController : IDisposable
 
         // The user closed the window or the client crashed: stop the app so it
         // does not stay Paused and hold the virtual display open.
+        var detached = true;
         try
         {
-            await _apollo.StopAppAsync(target, _options.HttpsPort, CancellationToken.None);
+            detached = await _apollo.StopAppAsync(target, _options.HttpsPort, CancellationToken.None);
         }
         catch
         {
             // Best effort; the status below still reports the exit.
+            detached = false;
         }
 
         lock (_gate)
@@ -311,7 +313,9 @@ public sealed class SecondDisplayController : IDisposable
                 {
                     Running = false,
                     Address = address,
-                    Error = "The second display window closed."
+                    Error = detached
+                        ? "The second display window closed."
+                        : "The second display closed, but the PC did not confirm removing its screen."
                 };
             }
         }

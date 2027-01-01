@@ -51,10 +51,13 @@ public class SecondDisplayControllerTests
         {
             Stops++;
             _stopped.TrySetResult();
-            return Task.FromResult(StopResult);
+            return StopThrows
+                ? Task.FromException<bool>(new InvalidOperationException("no"))
+                : Task.FromResult(StopResult);
         }
 
         public bool StopResult { get; set; } = true;
+        public bool StopThrows { get; set; }
     }
 
     private static SecondDisplayController Create(
@@ -177,6 +180,26 @@ public class SecondDisplayControllerTests
 
         Assert.False(status.Running);
         Assert.NotNull(status.Error);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Client_exit_says_so_when_the_pc_did_not_remove_the_screen(bool throws)
+    {
+        var controller = Create(out _, out _, out var launcher, out var apollo);
+        await controller.StartAsync(StreamSettings.Default);
+        apollo.StopResult = false;
+        apollo.StopThrows = throws;
+
+        launcher.Process.Exit();
+
+        var completed = await Task.WhenAny(apollo.Stopped, Task.Delay(TimeSpan.FromSeconds(2)));
+        Assert.Same(apollo.Stopped, completed);
+        await Wait.UntilAsync(() => !controller.Status.Running);
+        Assert.Equal(
+            "The second display closed, but the PC did not confirm removing its screen.",
+            controller.Status.Error);
     }
 
     [Fact]

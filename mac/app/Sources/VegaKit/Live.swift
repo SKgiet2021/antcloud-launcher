@@ -27,6 +27,7 @@ public struct LiveTool: Sendable {
 public enum LiveEvent: Sendable, Equatable {
     case ready
     case heard(String)
+    case transcript(itemId: String, piece: String, final: String?)
     case said(String)
     case sound(Data)
     case interrupted
@@ -223,6 +224,13 @@ enum LiveWire {
             "sessionResumption": resumption,
         ]
         var message = setup
+        if model == LiveWire.model || model == "gemini-4-live" {
+            message["realtimeInputConfig"] = ["automaticActivityDetection": [
+                "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                "prefixPaddingMs": 300,
+                "silenceDurationMs": 500,
+            ]]
+        }
         if compress {
             message["contextWindowCompression"] = [
                 "triggerTokens": "24000",
@@ -237,36 +245,66 @@ enum LiveWire {
         encode(["realtimeInput": ["audio": ["data": pcm.base64EncodedString(), "mimeType": "audio/pcm;rate=16000"]]])
     }
 
+    /// A clean picture of the screen, as the voice sees what is on it right now.
+    static func picture(_ jpeg: Data) -> Data {
+        encode(["realtimeInput": ["video": ["data": jpeg.base64EncodedString(), "mimeType": "image/jpeg"]]])
+    }
+
+    /// One message that shows the voice a full look of the screen with its numbered list and starts no answer:
+    /// tried against the real service, she stays silent and knows the new numbers.
+    static func screen(picture: Data, list: String) -> Data {
+        let words = "[From the app, not the owner] The screen changed. This is the screen now, older numbers are void. Say nothing and do nothing because of this."
+        let clean = list.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = clean.isEmpty ? words : words + "\n" + list
+        let turn: [String: Any] = [
+            "role": "user",
+            "parts": [
+                ["text": text],
+                ["inlineData": ["mimeType": "image/jpeg", "data": picture.base64EncodedString()]],
+            ],
+        ]
+        return encode(["clientContent": ["turns": [turn], "turnComplete": false]])
+    }
+
     static func text(_ text: String) -> Data {
         encode(["realtimeInput": ["text": text]])
     }
 
-    static func answer(id: String, name: String, result: String, when: String = "WHEN_IDLE", picture: Data? = nil, closeUp: Data? = nil) -> Data {
+    static func answer(id: String, name: String, result: String, when: String = "WHEN_IDLE") -> Data {
         let asked = when.uppercased()
         let scheduling = ["WHEN_IDLE", "SILENT", "INTERRUPT"].contains(asked) ? asked : "WHEN_IDLE"
-        var response: [String: Any] = [
+        let response: [String: Any] = [
             "id": id, "name": name, "response": ["result": result], "scheduling": scheduling,
         ]
-        var parts: [[String: Any]] = []
-        if let picture {
-            parts.append(["inlineData": ["mimeType": "image/jpeg", "data": picture.base64EncodedString()]])
-        }
-        if let closeUp {
-            parts.append(["inlineData": ["mimeType": "image/jpeg", "data": closeUp.base64EncodedString()]])
-        }
-        if !parts.isEmpty { response["parts"] = parts }
         return encode(["toolResponse": ["functionResponses": [response]]])
     }
 
+    // Gemini shrinks pictures inside function responses. A separate user turn keeps the numbers readable.
+    static func resultTurn(result: String, when: String, picture: Data?, closeUp: Data? = nil) -> Data? {
+        guard picture != nil || closeUp != nil else { return nil }
+        let caption = picture == nil ? "Close-up of the screen." :
+            (closeUp == nil ? "The numbered screen." : "The numbered screen, then a close-up.")
+        var parts: [[String: Any]] = [["text": "[From the app, not the owner] " + result + "\n" + caption]]
+        for jpeg in [picture, closeUp].compactMap({ $0 }) {
+            parts.append(["inlineData": ["mimeType": "image/jpeg", "data": jpeg.base64EncodedString()]])
+        }
+        let turn: [String: Any] = ["role": "user", "parts": parts]
+        return encode(["clientContent": ["turns": [turn], "turnComplete": when.uppercased() != "SILENT"]])
+    }
+
+    typealias Frame = (events: [LiveEvent], handle: String?, leaving: Bool, generating: Bool?)
+
     /// Read one server frame. Events come in a fixed order: words and sound before interrupted,
     /// then turnDone. Interrupted drops the sound of its own message. Handle is the newest one.
-    static func read(_ data: Data) throws -> (events: [LiveEvent], handle: String?, leaving: Bool) {
+    static func read(_ data: Data) throws -> Frame {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw PilotError.brain("Google's voice sent a message I can't read.")
         }
         var events: [LiveEvent] = []
         var handle: String?
         var leaving = false
+        var generating: Bool?
+        var turnDone = false
 
         if root["setupComplete"] != nil { events.append(.ready) }
 
@@ -280,6 +318,10 @@ enum LiveWire {
             let interrupted = content["interrupted"] as? Bool ?? false
             if !interrupted, let turn = content["modelTurn"] as? [String: Any], let parts = turn["parts"] as? [[String: Any]] {
                 for part in parts {
+                    if content["outputTranscription"] == nil, part["thought"] as? Bool != true,
+                       let text = part["text"] as? String, !text.isEmpty {
+                        events.append(.said(text))
+                    }
                     guard let inline = part["inlineData"] as? [String: Any],
                           let mime = inline["mimeType"] as? String, mime.hasPrefix("audio/pcm"),
                           let encoded = inline["data"] as? String,
@@ -289,10 +331,16 @@ enum LiveWire {
                 }
             }
             if interrupted { events.append(.interrupted) }
-            if content["turnComplete"] as? Bool == true { events.append(.turnDone) }
+            turnDone = content["turnComplete"] as? Bool == true
+            if interrupted || turnDone || content["generationComplete"] as? Bool == true {
+                generating = false
+            } else if content["modelTurn"] != nil || content["outputTranscription"] != nil {
+                generating = true
+            }
         }
 
         if let toolCall = root["toolCall"] as? [String: Any], let calls = toolCall["functionCalls"] as? [[String: Any]] {
+            if !calls.isEmpty, generating == nil { generating = true }
             for item in calls {
                 var arguments: [String: String] = [:]
                 if let raw = item["args"] as? [String: Any] {
@@ -302,6 +350,7 @@ enum LiveWire {
             }
         }
 
+        if turnDone { events.append(.turnDone) }
         if let cancel = root["toolCallCancellation"] as? [String: Any], let ids = cancel["ids"] as? [String] {
             events.append(.cancelled(ids))
         }
@@ -312,7 +361,7 @@ enum LiveWire {
             handle = newHandle
         }
         if root["goAway"] != nil { leaving = true }
-        return (events, handle, leaving)
+        return (events, handle, leaving, generating)
     }
 
     /// Any argument that is not a string becomes text the model and the Mac can read.
@@ -338,6 +387,11 @@ final class LiveSocketDelegate: NSObject, URLSessionWebSocketDelegate, @unchecke
     private var closes: [Int: (code: Int, reason: String)] = [:]
 
     func status(for task: URLSessionTask) -> Int? { lock.withLock { statuses[task.taskIdentifier] } }
+    /// The status of a refused connection. 101 only says that it was open: a later loss is judged by its own reason.
+    func refusal(for task: URLSessionTask) -> Int? {
+        let code = status(for: task) ?? (task.response as? HTTPURLResponse)?.statusCode
+        return code == 101 ? nil : code
+    }
     func close(for task: URLSessionTask) -> (code: Int, reason: String)? { lock.withLock { closes[task.taskIdentifier] } }
     func forget(_ task: URLSessionTask) {
         lock.withLock {
@@ -381,10 +435,162 @@ public actor LiveTalk {
     private static let pingEvery: Duration = .seconds(20)
     private static let pongWait: Duration = .seconds(10)
     private static let backoff: [Duration] = [.milliseconds(500), .seconds(1), .seconds(2)]
+    /// A picture that could not go out at once is dropped when it is older than this.
+    private static let pictureLife: Duration = .seconds(2)
 
-    private struct Outbound: Sendable {
+    struct Outbound: Sendable {
+        struct Answer: Sendable {
+            let id: String
+            let name: String
+            let result: String
+            let when: String
+        }
+
         let data: Data
         let reliable: Bool
+        var picture = false
+        var answer: Answer?
+        var followUp: Data?
+        var deadline: ContinuousClock.Instant?
+
+        static func response(id: String, name: String, result: String, when: String, picture: Data? = nil, closeUp: Data? = nil,
+                             now: ContinuousClock.Instant = .now) -> Self {
+            let turn = LiveWire.resultTurn(result: result, when: when, picture: picture, closeUp: closeUp)
+            let data = LiveWire.answer(id: id, name: name, result: turn == nil ? result : "Done; the result and the picture follow.",
+                                       when: turn == nil ? when : "SILENT")
+            return Self(data: data, reliable: true, answer: Answer(id: id, name: name, result: result, when: when),
+                        followUp: turn, deadline: turn == nil ? nil : now + .milliseconds(1500))
+        }
+
+        /// After the response went out only its turn is left. It must not be sent twice when the line drops in between.
+        func onlyTurn(_ turn: Data) -> Self {
+            Self(data: turn, reliable: true, answer: answer)
+        }
+
+        func droppingPicture() -> Self {
+            guard let answer, followUp != nil else { return self }
+            return .response(id: answer.id, name: answer.name, result: answer.result, when: answer.when)
+        }
+    }
+
+    struct Outbox {
+        /// A noisy room counts as speech without end: after this an answer goes out all the same.
+        static let longestHold: Duration = .milliseconds(4500)
+        var items: [Outbound] = []
+        var sending: Outbound?
+        var waiting: [Outbound] = []
+        var generating = false
+        private var deliveredCalls: Set<String> = []
+        var ownerUntil: ContinuousClock.Instant?
+        var wordsUntil: ContinuousClock.Instant?
+        private var audioInTurn = false
+        /// She is saying something. A call alone leaves `generating` on until its answer is there, and nothing waits for that.
+        var speaking = false
+        private var pictureInterrupted = false
+
+        mutating func sendingPicture() {
+            pictureInterrupted = audioInTurn
+        }
+
+        mutating func receive(_ frame: LiveWire.Frame, at now: ContinuousClock.Instant) -> [LiveEvent] {
+            if let active = frame.generating { generating = active }
+            // A replay on a resumed line must never press the same control twice.
+            var events = frame.events.filter { event in
+                guard case .call(let id, _, _) = event, !id.isEmpty else { return true }
+                return deliveredCalls.insert(id).inserted
+            }
+            for event in frame.events {
+                switch event {
+                case .heard(let text) where text.contains(where: \.isLetter):
+                    // Words come late, often after the call they led to: a longer wait would hold up that call's answer.
+                    wordsUntil = now + .milliseconds(800)
+                    pictureInterrupted = false
+                case .interrupted:
+                    // Our picture can end generation. Let the loudspeaker finish the sound it already has.
+                    if pictureInterrupted, quietAt(now) <= now {
+                        events.removeAll { $0 == .interrupted }
+                        if !events.contains(.turnDone) { events.append(.turnDone) }
+                    }
+                    audioInTurn = false
+                    speaking = false
+                    pictureInterrupted = false
+                case .turnDone:
+                    audioInTurn = false
+                    speaking = false
+                    pictureInterrupted = false
+                    wordsUntil = nil
+                case .sound:
+                    audioInTurn = true
+                    speaking = true
+                    wordsUntil = nil
+                case .said:
+                    speaking = true
+                    wordsUntil = nil
+                case .call:
+                    wordsUntil = nil
+                default: break
+                }
+            }
+            return events
+        }
+
+        private func quietAt(_ now: ContinuousClock.Instant) -> ContinuousClock.Instant {
+            max(ownerUntil ?? now, wordsUntil ?? now)
+        }
+
+        mutating func takeNext(at now: ContinuousClock.Instant) -> Outbound? {
+            guard let index = items.firstIndex(where: { item in
+                guard let deadline = item.deadline else { return true }
+                return (!(generating && speaking) || deadline <= now) && quietAt(now) <= now || deadline + Self.longestHold <= now
+            }) else { return nil }
+            sending = items.remove(at: index)
+            return sending
+        }
+
+        func nextWake(at now: ContinuousClock.Instant) -> ContinuousClock.Instant? {
+            guard let deadline = items.first?.deadline else { return nil }
+            let next = min(max(generating && speaking ? deadline : now, quietAt(now)), deadline + Self.longestHold)
+            return next > now ? next : nil
+        }
+
+        mutating func dropAnswers(_ ids: Set<String>) {
+            func withdrawn(_ item: Outbound) -> Bool { item.answer.map { ids.contains($0.id) } ?? false }
+            deliveredCalls.subtract(ids)
+            items.removeAll(where: withdrawn)
+            waiting.removeAll(where: withdrawn)
+            if let sending, withdrawn(sending) { self.sending = nil }
+        }
+
+        mutating func keepNewestPicture() {
+            guard let newest = waiting.lastIndex(where: { $0.followUp != nil }) else { return }
+            for index in 0..<newest where waiting[index].followUp != nil {
+                waiting[index] = waiting[index].droppingPicture()
+            }
+        }
+
+        mutating func keepUnsent() {
+            if let sending, sending.reliable { waiting.append(sending) }
+            waiting.append(contentsOf: items.filter(\.reliable))
+            waiting = Array(waiting.prefix(LiveTalk.maxWaiting))
+            keepNewestPicture()
+            items.removeAll()
+            sending = nil
+            generating = false
+            speaking = false
+            audioInTurn = false
+            pictureInterrupted = false
+            wordsUntil = nil
+        }
+
+        mutating func orphanOldCalls(_ orphaned: inout Set<String>) {
+            orphaned.formUnion(deliveredCalls)
+            deliveredCalls.removeAll()
+            for index in waiting.indices {
+                guard let answer = waiting[index].answer, orphaned.remove(answer.id) != nil else { continue }
+                let report = LiveTalk.reportText(name: answer.name, result: answer.result)
+                waiting[index] = Outbound(data: LiveWire.text(report), reliable: true)
+            }
+        }
     }
 
     private struct Failure: Sendable {
@@ -426,16 +632,19 @@ public actor LiveTalk {
     private var setupTimedOut = false
     /// Connections in a row that ended right after they began.
     private var brief = 0
-    private var outbox: [Outbound] = []
-    private var sending: Outbound?
-    private var waiting: [Data] = []
+    private var outbox = Outbox()
+    private var pictureTimer: Task<Void, Never>?
+    private var wakeAt: ContinuousClock.Instant?
+    /// The newest clean picture that came while the session was not ready yet.
+    private var pendingPicture: (jpeg: Data, at: ContinuousClock.Instant)?
+    /// The newest silent screen look that came while the session was not ready yet.
+    private var pendingScreen: (picture: Data, list: String, at: ContinuousClock.Instant)?
     private var pump: Task<Void, Never>?
     private var wake: AsyncStream<Void>.Continuation?
     /// Calls Google withdrew; late answers to them must not go out.
     private var cancelled: Set<String> = []
     /// Calls Google made on a session and that were not withdrawn. A reconnect without a handle starts a new
     /// session that never made them, so their answers go as a report instead of a function response.
-    private var deliveredCalls: Set<String> = []
     private var orphanedCalls: Set<String> = []
     /// The connection tries to resume the same session with a handle from Google.
     private var resumedSession = false
@@ -492,6 +701,38 @@ public actor LiveTalk {
         append(Outbound(data: LiveWire.sound(sound), reliable: false))
     }
 
+    public func send(sound: Data, speaking: Bool) async {
+        outbox.ownerUntil = speaking ? .now + .milliseconds(500) : nil
+        send(sound: sound)
+    }
+
+    /// Shows the voice a clean picture of the screen right now. Sent at once when the session is ready;
+    /// never kept for a reconnect, and at most the newest one waits, only while younger than 2 s.
+    public func show(_ jpeg: Data) async {
+        guard !closed, !jpeg.isEmpty else { return }
+        // A newer clean picture makes any silent look waiting to go out stale.
+        pendingScreen = nil
+        guard ready, socket != nil else {
+            pendingPicture = (jpeg, .now)
+            return
+        }
+        pendingPicture = nil
+        append(Outbound(data: LiveWire.picture(jpeg), reliable: false, picture: true))
+    }
+
+    /// The one way a full look goes out silently: one clientContent message that carries the numbered list and the
+    /// picture, so she reads them without answering. Never call it while she speaks, thinks over the owner's words,
+    /// or a tool answer is open: it would cut her off.
+    public func showScreen(picture: Data, list: String) async {
+        guard !closed, !picture.isEmpty else { return }
+        guard ready, socket != nil else {
+            pendingScreen = (picture, list, .now)
+            return
+        }
+        pendingScreen = nil
+        append(Outbound(data: LiveWire.screen(picture: picture, list: list), reliable: false), always: true)
+    }
+
     /// Kept in order and sent once ready or after a reconnect.
     public func tell(_ text: String) {
         guard !closed else { return }
@@ -503,7 +744,7 @@ public actor LiveTalk {
         respond(id: id, name: name, result: result, when: when, picture: nil, closeUp: nil)
     }
 
-    /// The same as answer, with the newest picture of the screen in the function response.
+    /// The same as answer, with the newest picture of the screen after the function response.
     /// Async like the default of LiveLine, or Swift would pick that one, which drops the picture.
     public func answer(id: String, name: String, result: String, when: String, picture: Data?) async {
         respond(id: id, name: name, result: result, when: when, picture: picture, closeUp: nil)
@@ -521,7 +762,7 @@ public actor LiveTalk {
             reliable(LiveWire.text(LiveTalk.reportText(name: name, result: result)))
             return
         }
-        reliable(LiveWire.answer(id: id, name: name, result: result, when: when, picture: picture, closeUp: closeUp))
+        reliable(.response(id: id, name: name, result: result, when: when, picture: picture, closeUp: closeUp))
     }
 
     /// A report for the voice, like the ones Conversation sends.
@@ -561,114 +802,54 @@ public actor LiveTalk {
     }
 
     private func reliable(_ data: Data) {
+        reliable(Outbound(data: data, reliable: true))
+    }
+
+    private func reliable(_ item: Outbound) {
         guard !closed else { return }
         if ready, socket != nil {
-            append(Outbound(data: data, reliable: true))
-        } else if waiting.count < Self.maxWaiting {
-            waiting.append(data)
-            keepNewestPicture()
+            append(item)
+        } else if outbox.waiting.count < Self.maxWaiting {
+            outbox.waiting.append(item)
+            outbox.keepNewestPicture()
         }
     }
 
-    /// Answers waiting for a reconnect carry their picture only once: the newest one keeps it.
-    private func keepNewestPicture() {
-        var kept = false
-        for index in waiting.indices.reversed() where LiveTalk.hasPicture(waiting[index]) {
-            if kept {
-                waiting[index] = LiveTalk.droppingPicture(waiting[index])
-            } else {
-                kept = true
+    /// `always`: a screen with new numbers must never be lost behind waiting sound, or old numbers would still count.
+    private func append(_ item: Outbound, always: Bool = false) {
+        if item.picture {
+            // Only the newest picture waits. It goes ahead of the sound waiting to be sent, never ahead of an answer.
+            outbox.items.removeAll { $0.picture }
+            let at = outbox.items.lastIndex { $0.reliable }.map { $0 + 1 } ?? 0
+            outbox.items.insert(item, at: at)
+            wake?.yield()
+            return
+        }
+        if !item.reliable, !always, outbox.items.count >= Self.audioBacklog { return }
+        outbox.items.append(item)
+        wake?.yield()
+    }
+
+    private func flushPendingPicture() {
+        if let pending = pendingPicture {
+            pendingPicture = nil
+            if ContinuousClock.now - pending.at < Self.pictureLife {
+                append(Outbound(data: LiveWire.picture(pending.jpeg), reliable: false, picture: true))
+            }
+        }
+        if let pending = pendingScreen {
+            pendingScreen = nil
+            if ContinuousClock.now - pending.at < Self.pictureLife {
+                append(Outbound(data: LiveWire.screen(picture: pending.picture, list: pending.list), reliable: false), always: true)
             }
         }
     }
 
-    private static func hasPicture(_ data: Data) -> Bool {
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let responses = (root["toolResponse"] as? [String: Any])?["functionResponses"] as? [[String: Any]]
-        else { return false }
-        return responses.contains { $0["parts"] != nil }
-    }
-
-    private static func droppingPicture(_ data: Data) -> Data {
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              var tool = root["toolResponse"] as? [String: Any],
-              let responses = tool["functionResponses"] as? [[String: Any]],
-              responses.contains(where: { $0["parts"] != nil })
-        else { return data }
-        tool["functionResponses"] = responses.map { response -> [String: Any] in
-            guard response["parts"] != nil else { return response }
-            var copy = response
-            copy.removeValue(forKey: "parts")
-            return copy
-        }
-        var out = root
-        out["toolResponse"] = tool
-        return (try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys, .withoutEscapingSlashes])) ?? data
-    }
-
-    private func append(_ item: Outbound) {
-        if !item.reliable, outbox.count >= Self.audioBacklog { return }
-        outbox.append(item)
-        wake?.yield()
-    }
-
     private func flushWaiting() {
-        guard !waiting.isEmpty else { return }
-        let queued = waiting
-        waiting.removeAll()
-        for data in queued { outbox.append(Outbound(data: data, reliable: true)) }
+        guard !outbox.waiting.isEmpty else { return }
+        outbox.items.append(contentsOf: outbox.waiting)
+        outbox.waiting.removeAll()
         wake?.yield()
-    }
-
-    /// Drops answers to withdrawn calls that were still waiting to go out.
-    private func dropAnswers(_ ids: Set<String>) {
-        func keep(_ data: Data) -> Bool {
-            guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let responses = (root["toolResponse"] as? [String: Any])?["functionResponses"] as? [[String: Any]]
-            else { return true }
-            return !responses.contains { ($0["id"] as? String).map(ids.contains) ?? false }
-        }
-        outbox.removeAll { !keep($0.data) }
-        waiting.removeAll { !keep($0) }
-    }
-
-    /// Keep what was not sent yet for the next connection. Audio is dropped; answers and words wait.
-    private func keepUnsent(including item: Outbound?) {
-        var kept: [Data] = []
-        if let item, item.reliable { kept.append(item.data) }
-        kept.append(contentsOf: outbox.compactMap { $0.reliable ? $0.data : nil })
-        outbox.removeAll()
-        sending = nil
-        guard !kept.isEmpty else { return }
-        // What already waited is older than what the broken connection had in its outbox.
-        waiting = Array((waiting + kept).prefix(Self.maxWaiting))
-        keepNewestPicture()
-    }
-
-    /// A fresh session knows nothing of the calls of the session before it. Their waiting answers become reports.
-    private func orphanOldCalls() {
-        guard !deliveredCalls.isEmpty else { return }
-        orphanedCalls.formUnion(deliveredCalls)
-        deliveredCalls.removeAll()
-        var converted: Set<String> = []
-        waiting = waiting.map { data in
-            guard let (text, id) = LiveTalk.convertingAnswer(data, orphaned: orphanedCalls) else { return data }
-            converted.insert(id)
-            return text
-        }
-        orphanedCalls.subtract(converted)
-    }
-
-    private static func convertingAnswer(_ data: Data, orphaned: Set<String>) -> (Data, String)? {
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let tool = root["toolResponse"] as? [String: Any],
-              let responses = tool["functionResponses"] as? [[String: Any]],
-              responses.count == 1,
-              let id = responses[0]["id"] as? String, orphaned.contains(id),
-              let name = responses[0]["name"] as? String,
-              let result = (responses[0]["response"] as? [String: Any])?["result"] as? String
-        else { return nil }
-        return (LiveWire.text(reportText(name: name, result: result)), id)
     }
 
     private func emit(_ event: LiveEvent) {
@@ -692,10 +873,9 @@ public actor LiveTalk {
         lifecycle?.cancel()
         lifecycle = nil
         stopPump()
-        outbox.removeAll()
-        sending = nil
-        waiting.removeAll()
-        deliveredCalls.removeAll()
+        outbox = Outbox()
+        pendingPicture = nil
+        pendingScreen = nil
         orphanedCalls.removeAll()
         let ending = continuation
         continuation = nil
@@ -703,6 +883,9 @@ public actor LiveTalk {
     }
 
     private func stopPump() {
+        pictureTimer?.cancel()
+        pictureTimer = nil
+        wakeAt = nil
         pump?.cancel()
         pump = nil
         wake?.finish()
@@ -717,10 +900,21 @@ public actor LiveTalk {
     }
 
     private func takeNext(for task: URLSessionWebSocketTask) -> Outbound? {
-        guard !closed, ready, socket === task, !outbox.isEmpty else { return nil }
-        let item = outbox.removeFirst()
-        sending = item
-        return item
+        guard !closed, ready, socket === task else { return nil }
+        let now = ContinuousClock.now
+        if let item = outbox.takeNext(at: now) { return item }
+        let next = outbox.nextWake(at: now)
+        if next != wakeAt {
+            pictureTimer?.cancel()
+            wakeAt = next
+            if let next {
+                pictureTimer = Task { [wake] in
+                    do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
+                    wake?.yield()
+                }
+            }
+        }
+        return nil
     }
 
     private func pumpLoop(_ signals: AsyncStream<Void>) async {
@@ -731,10 +925,16 @@ public actor LiveTalk {
                 do {
                     try await task.send(.string(String(decoding: item.data, as: UTF8.self)))
                     guard !closed, ready, socket === task else { return }
-                    sending = nil
+                    if let turn = item.followUp, outbox.sending != nil {
+                        outbox.sending = item.onlyTurn(turn)
+                        outbox.sendingPicture()
+                        try await task.send(.string(String(decoding: turn, as: UTF8.self)))
+                        guard !closed, ready, socket === task else { return }
+                    }
+                    outbox.sending = nil
                 } catch {
                     guard !closed, socket === task else { return }
-                    keepUnsent(including: sending)
+                    outbox.keepUnsent()
                     task.cancel(with: .normalClosure, reason: nil)
                     return
                 }
@@ -783,7 +983,9 @@ public actor LiveTalk {
             if closed || Task.isCancelled { return .stopped }
             var began = ContinuousClock.now
             var outcome = await attempt(handle: handle)
-            if case .failed = outcome, handle != nil, !triedWithoutHandle, index < Self.backoff.count {
+            // No network yet: keep the handle, the same session may still resume once the line is back.
+            if case .failed(let failure) = outcome, handle != nil, !triedWithoutHandle, index < Self.backoff.count,
+               !failure.noConnection {
                 triedWithoutHandle = true
                 handle = nil
                 do { try await Task.sleep(for: Self.backoff[index]) } catch { return .stopped }
@@ -812,8 +1014,8 @@ public actor LiveTalk {
         resumedSession = !(usedHandle ?? "").isEmpty
         ready = false
         setupTimedOut = false
-        outbox.removeAll()
-        sending = nil
+        // A screen look waits for the session it belongs to; after a reconnect a newer one comes.
+        pendingScreen = nil
         let task = session.webSocketTask(with: makeRequest())
         task.maximumMessageSize = 16 * 1024 * 1024
         socket = task
@@ -829,7 +1031,7 @@ public actor LiveTalk {
         let outcome = await serve(task, setup: setup)
         timer.cancel()
         setupTimer = nil
-        if socket === task { keepUnsent(including: sending) }
+        if socket === task { outbox.keepUnsent() }
         stopPump()
         ready = false
         if socket === task { socket = nil }
@@ -888,7 +1090,7 @@ public actor LiveTalk {
             case .string(let words): data = Data(words.utf8)
             @unknown default: continue
             }
-            let read: (events: [LiveEvent], handle: String?, leaving: Bool)
+            let read: LiveWire.Frame
             do {
                 read = try LiveWire.read(data)
             } catch {
@@ -903,25 +1105,26 @@ public actor LiveTalk {
                 ready = true
                 setupTimer?.cancel()
                 setupTimer = nil
-                if !resumedSession { orphanOldCalls() }
+                if !resumedSession { outbox.orphanOldCalls(&orphanedCalls) }
                 flushWaiting()
+                flushPendingPicture()
             }
-            for event in read.events {
+            let events = outbox.receive(read, at: .now)
+            if outbox.items.first?.followUp != nil { wake?.yield() }
+            for event in events {
                 if event == .ready {
                     if !wasReady { emit(.ready) }
                 } else if case .cancelled(let ids) = event {
                     let known = ids.filter { !$0.isEmpty }
                     cancelled.formUnion(known)
-                    deliveredCalls.subtract(known)
                     orphanedCalls.subtract(known)
-                    dropAnswers(Set(known))
+                    outbox.dropAnswers(Set(known))
                     emit(event)
                 } else if case .call(let id, _, _) = event {
                     // The server asked again: the call is live once more.
                     if !id.isEmpty {
                         cancelled.remove(id)
                         orphanedCalls.remove(id)
-                        deliveredCalls.insert(id)
                     }
                     emit(event)
                 } else {
@@ -976,13 +1179,13 @@ public actor LiveTalk {
         if setupTimedOut {
             return Failure(status: nil, closeCode: nil, reason: "Google did not finish setup within 15 seconds.", noConnection: false)
         }
-        var status = delegate.status(for: task) ?? (task.response as? HTTPURLResponse)?.statusCode
+        var status = delegate.refusal(for: task)
         var close = delegate.close(for: task)
         if status == nil && close == nil && !closed && !Task.isCancelled {
             // The close frame and the receive error can arrive on different queues; give the reason a moment.
             for _ in 0..<10 where !closed && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(10))
-                status = delegate.status(for: task) ?? (task.response as? HTTPURLResponse)?.statusCode
+                status = delegate.refusal(for: task)
                 close = delegate.close(for: task)
                 if status != nil || close != nil { break }
             }

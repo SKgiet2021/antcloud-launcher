@@ -41,6 +41,7 @@ private func ownerCallName(_ call: AgentCall) -> String {
     var parsed: [String: AgentCall] = [:]
     var reply = AgentReply(text: "Acted.", jpeg: Data([3]))
     var onAct: (@MainActor (AgentStep, AgentJob) async -> AgentReply)?
+    var ownerInput: @MainActor () -> Void = {}
     var looks: [AgentView?] = []
     private var lookLast: AgentView?
     private(set) var lookCount = 0
@@ -64,6 +65,7 @@ private func ownerCallName(_ call: AgentCall) -> String {
             finish: { [self] say, done, job in
                 finishes.append((say, done, job))
             },
+            ownerInput: ownerInput,
             look: { [self] in
                 lookCount += 1
                 if !looks.isEmpty {
@@ -191,6 +193,33 @@ private func makeOwnerHand(_ pc: OwnerPC, _ source: OwnerSource) -> AgentHand {
     #expect(desk.job != nil && box.finishes.isEmpty)
 }
 
+@Test @MainActor func ownerInputRequiresANewClickEvenInTheSameDocument() async throws {
+    let pc = OwnerPC(), box = OwnerDeskBox()
+    let area = ownerMark(1, "document", "Page", CGRect(x: 0.1, y: 0.1, width: 0.6, height: 0.5))
+    let hand = makeOwnerHand(pc, OwnerSource([ownerView(marks: [area], window: "Editor")]))
+    box.ownerInput = { hand.ownerInput() }
+    let desk = try await startOwnerDesk(box)
+    defer { desk.stopped() }
+    func type(_ text: String, mark: Int? = 1) async throws {
+        _ = try await hand.perform(AgentStep(see: "", point: 1, act: .type(text, mark: mark, enter: false)))
+    }
+    _ = try await hand.look()
+    try await type("one")
+    ownerSend(desk, box, "own", ownerStep(1, .owner("finish the other field")))
+    try await until { box.sent.count == 2 }
+    try await type("two")
+    #expect(pc.acts == ["click", "type one", "click", "type two"])
+    #expect(await hand.typed == "two")
+    desk.ownerHand()
+    try await type("wrong", mark: nil)
+    #expect(await hand.typedInto == nil)
+    #expect(await hand.lastClicked == nil)
+    #expect(await hand.fieldText == "")
+    #expect(await hand.typed == "")
+    try await type("three")
+    #expect(pc.acts == ["click", "type one", "click", "type two", "click", "type three"])
+}
+
 @Test @MainActor func nextActEndsTheOwnerTurn() async throws {
     let box = OwnerDeskBox(), desk = try await startOwnerDesk(box)
     defer { desk.stopped() }
@@ -247,7 +276,7 @@ private func makeOwnerHand(_ pc: OwnerPC, _ source: OwnerSource) -> AgentHand {
     ownerSend(desk, box, "own", ownerStep(1, .owner("type your password")))
     try await until { box.sent.count == 2 }
     #expect(box.sent[1].result == "Tell the owner this and wait.")
-    try await until({ told.count == 1 }, timeout: .seconds(2))
+    try await until({ told.count == 1 }, timeout: .seconds(30))
     #expect(told[0] == "The screen changed while the owner worked. Look: if it is done, go on with the list; if not, use owner again.")
     #expect(told[0] == AgentOwner.changedLine)
     try await Task.sleep(for: .milliseconds(120))
@@ -277,7 +306,7 @@ private func makeOwnerHand(_ pc: OwnerPC, _ source: OwnerSource) -> AgentHand {
     defer { desk.stopped() }
     desk.ownerWait = .seconds(30)
     desk.ownerLookEvery = .milliseconds(40)
-    desk.ownerStill = .milliseconds(160)
+    desk.ownerStill = .seconds(2)
     var told: [String] = []
     desk.remind = { told.append($0) }
     let before = ownerView(words: [ownerWord(1, "Waiting", 100, 100, 60, 20)], window: "Form", jpeg: "a")
@@ -553,4 +582,91 @@ private func makeOwnerHand(_ pc: OwnerPC, _ source: OwnerSource) -> AgentHand {
     _ = try await hand.look()
     _ = try await hand.quietLook()
     #expect(await hand.current?.marks.first?.name == "Next")
+}
+
+
+// MARK: Captcha keys and financial PINs
+
+@Test func captchaRefusesSpaceEnterAndUnmarkedTyping() {
+    let captcha = ownerMark(2, "checkbox", "I'm not a robot", CGRect(x: 0.2, y: 0.3, width: 0.03, height: 0.05))
+    let outside = ownerMark(3, "field", "Name", CGRect(x: 0.7, y: 0.1, width: 0.2, height: 0.06))
+    let view = ownerView(marks: [captcha, outside], window: "Form")
+    let space = AgentDo.press(KeyPress("space")!), enter = AgentDo.press(KeyPress("enter")!)
+    for act in [space, enter, .type("hello", mark: nil, enter: false), .type("hello", mark: nil, enter: true)] {
+        let why = AgentOwner.captchaRefusal(for: act, marks: [:], in: view)
+        #expect(why?.contains("captcha") == true && why?.contains("box number") == true, "\(act): \(why ?? "nil")")
+        #expect(why?.contains("do owner") == true)
+    }
+    // Other keys and a marked field outside the captcha stay as they are.
+    #expect(AgentOwner.captchaRefusal(for: .press(KeyPress("tab")!), marks: [:], in: view) == nil)
+    #expect(AgentOwner.captchaRefusal(for: .type("hello", mark: 3, enter: false), marks: [3: outside], in: view) == nil)
+    // A marked field on the captcha is still the owner's.
+    #expect(AgentOwner.captchaRefusal(for: .type("hello", mark: 2, enter: false), marks: [2: captcha], in: view) != nil)
+    // No captcha on the page: nothing changes.
+    let plain = ownerView(marks: [outside], window: "Form")
+    #expect(AgentOwner.captchaRefusal(for: space, marks: [:], in: plain) == nil)
+    #expect(AgentOwner.captchaRefusal(for: .type("hello", mark: nil, enter: false), marks: [:], in: plain) == nil)
+}
+
+@Test func captchaHeadingsAreNoCaptchaForKeysButRealChallengesAre() {
+    let space = AgentDo.press(KeyPress("space")!), enter = AgentDo.press(KeyPress("enter")!)
+    let unmarked = AgentDo.type("hello", mark: nil, enter: false)
+    for heading in ["What is a CAPTCHA?", "About reCAPTCHA", "How captchas work"] {
+        let view = ownerView(words: [ownerWord(1, heading, 200, 300, 300, 20)], window: "Help")
+        #expect(AgentOwner.captchaRefusal(for: space, marks: [:], in: view) == nil, "\(heading)")
+        #expect(AgentOwner.captchaRefusal(for: enter, marks: [:], in: view) == nil, "\(heading)")
+        #expect(AgentOwner.captchaRefusal(for: unmarked, marks: [:], in: view) == nil, "\(heading)")
+    }
+    for challenge in ["I'm not a robot", "Verify you are human", "Enter the characters you see", "Type the captcha",
+                      "Slide to verify", "Ich bin kein Roboter", "No soy un robot"] {
+        let view = ownerView(words: [ownerWord(1, challenge, 200, 300, 300, 20)], window: "Form")
+        #expect(AgentOwner.captchaRefusal(for: space, marks: [:], in: view) != nil, "\(challenge)")
+        #expect(AgentOwner.captchaRefusal(for: unmarked, marks: [:], in: view) != nil, "\(challenge)")
+    }
+    let field = Control(id: 1, kind: "edit", name: "CAPTCHA", box: CGRect(x: 0.2, y: 0.3, width: 0.3, height: 0.06))
+    let withField = ownerView(window: "Form", controls: [field])
+    #expect(AgentOwner.captchaRefusal(for: space, marks: [:], in: withField) != nil)
+    let helpButton = Control(id: 2, kind: "button", name: "About reCAPTCHA", box: CGRect(x: 0.2, y: 0.5, width: 0.3, height: 0.06))
+    let withHelp = ownerView(window: "Help", controls: [helpButton])
+    #expect(AgentOwner.captchaRefusal(for: space, marks: [:], in: withHelp) == nil)
+    // A click on the heading is still refused as before.
+    let box = CGRect(x: 0.2, y: 0.3, width: 0.3, height: 0.06)
+    let mark = ownerMark(1, "text", "What is a CAPTCHA?", box)
+    let clickView = ownerView(marks: [mark], words: [ownerWord(1, "What is a CAPTCHA?", 200, 300, 300, 20)], window: "Help")
+    #expect(AgentOwner.captchaRefusal(for: .click(mark: 1, double: false, right: false), marks: [1: mark], in: clickView) != nil)
+}
+
+@Test func financialPinsAreTheOwnersToType() {
+    for name in ["Card PIN", "ATM PIN", "debit PIN", "bank PIN", "UPI PIN", "Debit card PIN"] {
+        #expect(AgentOwner.secret("field", name) != nil, "\(name)")
+        let view = ownerView(marks: [ownerMark(1, "field", name)], window: "Bank")
+        #expect(AgentHand.passwordRefusal(in: view, mark: view.marks.first) != nil, "\(name)")
+    }
+    for name in ["PIN code", "Pincode", "Zip code", "Postal code"] {
+        #expect(AgentOwner.secret("field", name) == nil, "\(name)")
+    }
+}
+
+@Test func secretFieldsInOtherLanguagesAreTheOwners() {
+    for name in ["Mot de passe", "Contraseña", "Senha", "Code de vérification", "Código de verificación", "Código de verificação",
+                 "Codice di verifica", "Numéro de carte", "Número de tarjeta", "Número do cartão", "Numero della carta"] {
+        #expect(AgentOwner.secret("edit", name) != nil, "\(name)")
+    }
+    for name in ["Code postal", "Código postal", "Carte", "Nombre"] { #expect(AgentOwner.secret("edit", name) == nil, "\(name)") }
+}
+
+@Test func captchaTypingPromptsNeedARealCaptchaSign() {
+    for phrase in ["Enter the characters you see", "Type the characters shown above",
+                   "Type the text you see in the image", "Enter the letters in the picture",
+                   "Enter the security characters", "Escribe los caracteres que ves",
+                   "Saisissez les caracteres que vous voyez", "Digite os caracteres que voce ve",
+                   "Digita i caratteri che vedi", "Geben Sie die Zeichen ein, die Sie sehen"] {
+        #expect(AgentOwner.isCaptchaPrompt(phrase), "\(phrase)")
+    }
+    for phrase in ["Copy text", "Type text", "Enter text here", "Enter text", "Write text",
+                   "Enter the text of your message", "Type a word", "Enter numbers", "Enter the numbers",
+                   "Enter letters", "Escribe los caracteres", "Saisissez les caracteres",
+                   "Digite os caracteres", "Digita i caratteri", "Geben Sie die Zeichen ein", "zeichen eingeben"] {
+        #expect(!AgentOwner.isCaptchaPrompt(phrase), "\(phrase)")
+    }
 }

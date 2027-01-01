@@ -96,8 +96,9 @@ public sealed class FileSendService : IDisposable
                     continue;
                 }
 
+                var sending = item.State == "sending";
                 item.State = "failed";
-                item.Error = "connection";
+                item.Error = sending && EverythingWent(item) ? "unconfirmed" : "connection";
                 cancels.Add(item.Cancel);
                 changed = true;
             }
@@ -449,13 +450,14 @@ public sealed class FileSendService : IDisposable
             {
                 case FileUploadOutcome.Sent:
                 {
+                    var saved = string.IsNullOrWhiteSpace(result.SavedName) ? item.Name : result.SavedName!;
                     if (ChangedSince(item, length, written))
                     {
-                        Fail(item, "changed");
+                        // A copy is on the PC, but it may be incomplete.
+                        Fail(item, "changedSaved", saved);
                         break;
                     }
 
-                    var saved = string.IsNullOrWhiteSpace(result.SavedName) ? item.Name : result.SavedName!;
                     bool late;
                     bool cancelled;
                     lock (_gate)
@@ -531,10 +533,10 @@ public sealed class FileSendService : IDisposable
                 else
                 {
                     item.State = "failed";
-                    item.Error = "connection";
+                    item.Error = EverythingWent(item) ? "unconfirmed" : "connection";
                     if (!disposed && stalled)
                     {
-                        note = FailureNote(item.Name, "connection");
+                        note = FailureNote(item.Name, item.Error);
                     }
                 }
             }
@@ -567,9 +569,8 @@ public sealed class FileSendService : IDisposable
                 }
                 else
                 {
-                    // Everything went out, only the answer is missing: it may well be there.
                     item.State = "failed";
-                    item.Error = item.TotalBytes > 0 && item.SentBytes >= item.TotalBytes ? "unconfirmed" : "connection";
+                    item.Error = EverythingWent(item) ? "unconfirmed" : "connection";
                 }
             }
         }
@@ -588,7 +589,7 @@ public sealed class FileSendService : IDisposable
         Raise();
     }
 
-    private void Fail(Item item, string error)
+    private void Fail(Item item, string error, string? savedName = null)
     {
         lock (_gate)
         {
@@ -599,6 +600,7 @@ public sealed class FileSendService : IDisposable
 
             item.State = "failed";
             item.Error = error;
+            item.SavedName = savedName;
         }
 
         Notify(FailureNote(item.Name, error));
@@ -718,6 +720,7 @@ public sealed class FileSendService : IDisposable
             "badName" => "the name cannot be used on a PC.",
             "connection" => "the connection stopped.",
             "unconfirmed" => "the connection stopped at the end. Look in Downloads\\From Mac before you send it again.",
+            "changedSaved" => "it changed while it was being sent. The copy on your PC may be incomplete. Send it again.",
             "changed" => "it changed while it was being sent. Send it again.",
             _ => "the file was not sent. Try again."
         };
@@ -757,6 +760,9 @@ public sealed class FileSendService : IDisposable
 
     /// <summary>What went wrong for the log, without the file's name or folder.</summary>
     private static string Reason(Exception ex) => ex.GetType().Name + " 0x" + ex.HResult.ToString("X8");
+
+    /// <summary>Everything went out, only the answer is missing: it may well be there.</summary>
+    private static bool EverythingWent(Item item) => item.TotalBytes > 0 && item.SentBytes >= item.TotalBytes;
 
     private static bool ChangedSince(Item item, long length, DateTime written)
     {

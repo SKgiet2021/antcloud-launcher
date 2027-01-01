@@ -219,12 +219,14 @@ func (f *Files) finalize(tempPath, base string) (string, error) {
 }
 
 func numberedName(base string, n int) string {
+	suffix := fmt.Sprintf(" (%d)", n)
+	base = truncateFileName(base, 255-len(suffix))
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
 	if stem == "" {
 		stem, ext = base, ""
 	}
-	return fmt.Sprintf("%s (%d)%s", stem, n, ext)
+	return stem + suffix + ext
 }
 
 const maxNameUnits = 240

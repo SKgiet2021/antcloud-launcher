@@ -20,6 +20,8 @@ public sealed partial class SessionController
 
     public event EventHandler<StreamQualityState>? QualityChanged;
     public event EventHandler? LowerQualityRequested;
+    /// <summary>The stream window was replaced while the state stayed Streaming.</summary>
+    public event EventHandler? StreamReopened;
 
     /// <summary>How many times one lowered stream is tried before the lost-connection state.</summary>
     private const int QualityOpenAttempts = 2;
@@ -30,7 +32,7 @@ public sealed partial class SessionController
         public const string Recording = "Lowering the picture quality stops the recording. Stop recording first.";
         public const string RecordingSkipped = "Recording is on, so the picture was not lowered.";
         public const string Lowest = "The picture quality is already as low as it goes.";
-        public const string Cooling = "Please wait a minute before lowering again.";
+        public const string Cooling = "Please wait a few minutes before lowering again.";
 
         public static string Offer(string key) =>
             $"The connection is weak. Lower the picture quality: {key}.";
@@ -339,6 +341,20 @@ public sealed partial class SessionController
         await ParkInKeepAliveAfterClientExitAsync();
     }
 
+    private StreamSettings SocketRetrySettings(bool forStream)
+    {
+        var state = Snapshot.State;
+        if (state != SessionState.Streaming)
+        {
+            return forStream && state == SessionState.KeepAlive ? HeldProfile() : _settings;
+        }
+
+        lock (_qualityGate)
+        {
+            return _quality.LoweredKbps is { } rate ? _settings with { BitrateKbps = rate } : _settings;
+        }
+    }
+
     private async Task ReconnectStreamWithBitrateAsync(int bitrateKbps, CancellationToken ct)
     {
         var lowered = _settings with { BitrateKbps = bitrateKbps };
@@ -416,6 +432,7 @@ public sealed partial class SessionController
                 }
 
                 PublishQuality();
+                StreamReopened?.Invoke(this, EventArgs.Empty);
                 _ = ShowStreamNoteAsync(QualityText.Lowered(bitrateKbps));
                 Diagnostic?.Invoke(this, "quality lowered for this stream");
                 return;

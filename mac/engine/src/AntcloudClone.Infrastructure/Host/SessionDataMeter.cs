@@ -294,12 +294,21 @@ public sealed class SessionDataMeter
         {
             _totalRx += counters.Rx - _lastRx;
         }
+        else
+        {
+            // The adapter was reset; count what it has carried since zero.
+            _totalRx += counters.Rx;
+        }
 
         _lastRx = counters.Rx;
 
         if (counters.Tx >= _lastTx)
         {
             _totalTx += counters.Tx - _lastTx;
+        }
+        else
+        {
+            _totalTx += counters.Tx;
         }
 
         _lastTx = counters.Tx;

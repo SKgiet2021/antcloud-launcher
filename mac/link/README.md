@@ -11,7 +11,7 @@ The cloud PC gets no new network adapter, address, route or DNS setting.
 | Port | Used by |
 |---|---|
 | TCP 47811 | clipboard agent |
-| TCP 47812 | list of installed games and desktop shortcuts, and opening one of them; the assistant's actions (below) |
+| TCP 47812 | list of installed games and desktop shortcuts, opening one of them, files from the PC to the Mac, and the assistant's actions (below) |
 
 On this Mac the helper opens only those two TCP ports on 127.0.0.1; it opens
 no UDP ports. The second display is not carried by Antcloud Link on the Mac.
@@ -29,15 +29,39 @@ game, one of your own six folders (Desktop, Documents, Downloads, Pictures,
 Music, Videos), a settings page or a web page, bring a window to the front, read
 the names of the files in those folders, and change the volume and dark mode.
 It can also search the top level of those six folders, rename or move a file
-between them, move a file to the Recycle Bin, see how many items the Recycle Bin
-holds, empty it (which removes what is in it for good) and open it. A delete
-only recycles: if Windows would delete a file for good instead, the helper
-refuses and the file stays. There is no way to send it a command or a path:
-names with a slash, a colon, `..`, a trailing dot or space or a reserved device
-name are refused, links are never followed, and hidden or system files,
-`desktop.ini` and the programs that keep the PC reachable are left out. It also
-leaves out uninstallers from its app lists. To take the yes back, delete
+between them, send a copy of a file to your Mac, move a file to the Recycle Bin,
+see how many items the Recycle Bin holds, empty it (which removes what is in it
+for good) and open it. Files bigger than 20 GB are not sent. A delete only
+recycles: if Windows would delete a file for good instead, the helper refuses
+and the file stays. There is no way to send it a command or a path: names with a
+slash, a colon, `..`, a trailing dot or space or a reserved device name are
+refused, links are never followed, and hidden or system files, `desktop.ini` and
+the programs that keep the PC reachable are left out. It also leaves out
+uninstallers from its app lists. To take the yes back, delete
 `%LOCALAPPDATA%\AntcloudLink\host\pc-key` and restart the PC.
+
+When you switch on "Use my PC's graphics card" on your Mac, the link carries
+only five programs on the PC, each on its own fixed port: Ollama (11434),
+LM Studio (1234), ComfyUI (8188), Stable Diffusion WebUI (7860) and Jupyter
+(8888). The Mac opens them only while the switch is on. The PC answers only
+devices signed in to the same Tailscale account, so another laptop of yours
+with Tailscale can use them too.
+Nothing else on the PC can be reached that way. The switch does not start them:
+you open the program on the PC, and the Mac can use it or open its page when it
+has one. The helper also answers `GET /gpu` on port 47812, with the same gate as
+the other requests: it says the name and memory of the PC's graphics card, how
+much of it is in use, which of those five programs are running and, for Ollama
+and LM Studio, the names of their models. It changes nothing on the PC. The Mac
+asks only every few seconds, and the helper remembers a card's name and memory
+for 10 minutes and the changing numbers for 2 seconds.
+
+To send a file from the cloud PC to your Mac, put it in `Downloads\To Mac` on the
+PC, or ask the assistant to send it. The file is offered once its size and time
+have not changed for 2 seconds and no other program is writing it. When it has
+arrived, it moves into `Downloads\To Mac\Sent`; a name already there gets
+` (2)` and so on. Nothing is ever deleted. Folders, links, hidden or system
+files, `desktop.ini`, `thumbs.db`, unfinished downloads and OneDrive files that
+are not on the disk are left out.
 
 It can also fill in boxes, choose from lists and set ticks in the front window,
 and never in a password box. It can ask for the controls in the front window:
@@ -75,7 +99,7 @@ Startup folder and restart.
 ## Use
 
 - Cloud PC: in Windows PowerShell (no admin rights needed), run:
-  `irm https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-1/setup.ps1 | iex`
+  `irm https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-2/setup.ps1 | iex`
   It downloads `antcloud-link.exe` from the same release, checks its SHA-256,
   copies it to `%LOCALAPPDATA%\AntcloudLink\bin\antcloud-link.exe`, and adds
   the `Antcloud Link (host).lnk` shortcut to the Startup folder.
@@ -88,7 +112,7 @@ Startup folder and restart.
 - "Start without waiting" skips the wait for the stream, for this run only.
 - "Turn off" is remembered after a restart.
 - Update on the cloud PC: run the same line again. The sign-in stays.
-- Remove: `$env:ANTCLOUD_HELPER='remove'; irm https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-1/setup.ps1 | iex`.
+- Remove: `$env:ANTCLOUD_HELPER='remove'; irm https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-2/setup.ps1 | iex`.
   The program and shortcut are removed; the saved sign-in stays. With
   `'forget'` instead of `'remove'` the sign-in on that PC is deleted too, for
   example to use another account.

@@ -6,6 +6,11 @@ public static class TimeLeftWarnings
 
     public static int? Next(int? previousMinutes, int currentMinutes)
     {
+        if (currentMinutes <= 0)
+        {
+            return null;
+        }
+
         // The lowest one that was passed: with 4 minutes left, "15" would be wrong.
         foreach (var threshold in Thresholds.Reverse())
         {

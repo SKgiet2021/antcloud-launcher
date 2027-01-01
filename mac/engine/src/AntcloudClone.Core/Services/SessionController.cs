@@ -29,8 +29,9 @@ public sealed partial class SessionController : ISessionController
     private int _readyEpoch;
     private volatile bool _stopping;
     /// <summary>Done when the running stop is over. A start waits for that.</summary>
-    private Task _stopDone = Task.CompletedTask;
+    private Task<StopResult> _stopDone = Task.FromResult(default(StopResult));
     private IClientProcess? _client;
+    private bool _clientAdopted;
     // The output feed of the currently owned client. A retired process's
     // reader keeps its OutputLine subscription alive until it is explicitly
     // detached, so the feed is tracked here to unsubscribe on retire/replace
@@ -43,6 +44,9 @@ public sealed partial class SessionController : ISessionController
     private DateTimeOffset _accessTokenAt;
     private Task<bool>? _tokenRefresh;
     private int _tokenRefreshGeneration;
+    private Task<bool>? _planRefresh;
+    private int _planRefreshGeneration;
+    private readonly SemaphoreSlim _planRefreshGate = new(1, 1);
     /// <summary>The newest sign-in, for as long as the store refuses to keep it.
     /// The one it still holds is used up.</summary>
     private string? _unsavedRefreshToken;
@@ -104,6 +108,8 @@ public sealed partial class SessionController : ISessionController
     private static readonly TimeSpan CapacityAnswerTimeout = TimeSpan.FromSeconds(60);
     private DateTimeOffset? _lastSessionLossAt;
     private volatile bool _leaseWaitInProgress;
+    // True once this start has asked the server for the PC.
+    private volatile bool _startConnectCalled;
     // True while the hidden hold client owns the vendor stream, so the
     // keepalive heartbeat re-asserts the same low profile instead of the
     // user's full stream settings.
@@ -153,12 +159,14 @@ public sealed partial class SessionController : ISessionController
     }
 
     public PlanSnapshot? Plan => _plan;
+    public IClock? Clock => _clock;
 
     /// <summary>
     /// Reason for the most recent StopInternalAsync. The history store uses it
     /// to distinguish a user stop from a vendor reset or lost connection.
     /// </summary>
     public string? LastStopReason { get; private set; }
+    public bool HasRecordedVm => _heldSessions.Load() is not null;
 
     public StreamLeaveAction LeaveAction
     {
@@ -193,6 +201,7 @@ public sealed partial class SessionController : ISessionController
     }
 
     public event EventHandler<SessionSnapshot>? SnapshotChanged;
+    public event EventHandler<PlanSnapshot>? PlanChanged;
     public event EventHandler<StreamStatus>? StreamStatusChanged;
     public event EventHandler<int>? TimeLeftWarning;
     public event EventHandler? KeepAliveRequested;
@@ -423,7 +432,7 @@ public sealed partial class SessionController : ISessionController
         AccountUser user,
         CancellationToken ct)
     {
-        var plan = PlanCalculator.Create(user, _clock.UtcNow);
+        var plan = CreatePlanSnapshot(user);
         await _authGate.WaitAsync(ct);
         try
         {
@@ -439,11 +448,138 @@ public sealed partial class SessionController : ISessionController
             // Restoring sign-in can finish after the owner has already started the PC.
             TrySetSnapshot(s => s.State is SessionState.LoggedOut or SessionState.Idle or SessionState.Error,
                 s => s with { State = SessionState.Idle, Error = null });
-            return plan;
         }
         finally
         {
             _authGate.Release();
+        }
+
+        PlanChanged?.Invoke(this, plan);
+        return plan;
+    }
+
+    private PlanSnapshot CreatePlanSnapshot(AccountUser user) => PlanCalculator.Create(user, _clock.UtcNow);
+
+    public Task<bool> RefreshPlanAsync(CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            var authGeneration = CaptureAuthGeneration();
+            if (!CanRefreshPlanLocked(authGeneration))
+            {
+                return Task.FromResult(false);
+            }
+
+            if (_planRefresh is null || _planRefresh.IsCompleted || _planRefreshGeneration != authGeneration)
+            {
+                _planRefresh = Task.Run(() => RefreshPlanCoreAsync(authGeneration, CancellationToken.None), CancellationToken.None);
+                _planRefreshGeneration = authGeneration;
+                ObserveTaskFault(_planRefresh);
+            }
+
+            return _planRefresh.WaitAsync(ct);
+        }
+    }
+
+    private bool CanRefreshPlanLocked(int authGeneration) =>
+        IsAuthGenerationCurrent(authGeneration) &&
+        _snapshot.State == SessionState.Idle &&
+        _plan is not null &&
+        !string.IsNullOrWhiteSpace(_accessToken);
+
+    private bool IsPlanRefreshEligible(int authGeneration)
+    {
+        lock (_gate)
+        {
+            return CanRefreshPlanLocked(authGeneration);
+        }
+    }
+
+    private async Task<bool> RefreshPlanCoreAsync(int authGeneration, CancellationToken ct)
+    {
+        await _planRefreshGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!IsPlanRefreshEligible(authGeneration))
+            {
+                return false;
+            }
+
+            await EnsureFreshAccessTokenAsync(ct).ConfigureAwait(false);
+
+            string? token;
+            PlanSnapshot? before;
+            await _authGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (!IsPlanRefreshEligible(authGeneration))
+                {
+                    return false;
+                }
+
+                token = _accessToken;
+                before = _plan;
+            }
+            finally
+            {
+                _authGate.Release();
+            }
+
+            if (string.IsNullOrWhiteSpace(token) || before is null)
+            {
+                return false;
+            }
+
+            var user = await _api.GetMeAsync(token, ct).ConfigureAwait(false);
+            var plan = CreatePlanSnapshot(user);
+
+            var taken = false;
+            await _authGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                bool idle;
+                lock (_gate)
+                {
+                    idle = _snapshot.State == SessionState.Idle;
+                }
+
+                if (IsAuthGenerationCurrent(authGeneration) &&
+                    _accessToken is not null &&
+                    _plan is not null &&
+                    string.Equals(_plan.AccountHash, before.AccountHash, StringComparison.Ordinal) &&
+                    string.Equals(plan.AccountHash, before.AccountHash, StringComparison.Ordinal) &&
+                    idle)
+                {
+                    _plan = plan;
+                    taken = true;
+                }
+            }
+            finally
+            {
+                _authGate.Release();
+            }
+
+            if (!taken || !IsAuthGenerationCurrent(authGeneration))
+            {
+                return false;
+            }
+
+            // The time left on the socket belonged to the last session; the fresh plan counts now.
+            TrySetSnapshot(
+                s => s.State == SessionState.Idle && s.TimeLeftMinutes is not null &&
+                     IsAuthGenerationCurrent(authGeneration),
+                s => s with { TimeLeftMinutes = null });
+            PlanChanged?.Invoke(this, plan);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Diagnostic?.Invoke(this, "plan refresh failed: " + ex.Message);
+            return false;
+        }
+        finally
+        {
+            _planRefreshGate.Release();
         }
     }
 
@@ -483,6 +619,7 @@ public sealed partial class SessionController : ISessionController
         lock (_gate)
         {
             _client = attached;
+            _clientAdopted = true;
         }
 
         AttachClientLogFeed(attached);
@@ -565,6 +702,18 @@ public sealed partial class SessionController : ISessionController
     }
 
     /// <summary>
+    /// A clock corrected back after sign-in must not make an old token look fresh.
+    /// </summary>
+    private TimeSpan AccessTokenAge
+    {
+        get
+        {
+            var age = _clock.UtcNow - _accessTokenAt;
+            return age < TimeSpan.Zero ? TimeSpan.MaxValue : age;
+        }
+    }
+
+    /// <summary>
     /// Renews an ageing access token before a reconnect. Best effort: a failed
     /// or slow refresh keeps the current token. The request itself is shared
     /// and never cancelled, because losing a rotated refresh token would sign
@@ -572,7 +721,7 @@ public sealed partial class SessionController : ISessionController
     /// </summary>
     private async Task EnsureFreshAccessTokenAsync(CancellationToken ct, bool force = false)
     {
-        if (!force && _clock.UtcNow - _accessTokenAt < AccessTokenFreshFor)
+        if (!force && AccessTokenAge < AccessTokenFreshFor)
         {
             return;
         }
@@ -671,10 +820,9 @@ public sealed partial class SessionController : ISessionController
             }
         }
 
-        var holdStopAt = HoldStopAt;
         try
         {
-            if (!TryCancelHoldTimerForActivity())
+            if (!TrySuspendHoldTimerForActivity())
             {
                 return;
             }
@@ -683,7 +831,8 @@ public sealed partial class SessionController : ISessionController
             using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
             lock (_gate)
             {
-                if (_holdShutdown || userStops != _userStops)
+                if (_holdShutdown || userStops != _userStops ||
+                    (options.ScheduledAccountHash is { } account && _plan?.AccountHash != account))
                 {
                     Diagnostic?.Invoke(this, "start abandoned; stopped before it began");
                     return;
@@ -717,7 +866,7 @@ public sealed partial class SessionController : ISessionController
         finally
         {
             Interlocked.Exchange(ref _startInFlight, 0);
-            RestoreHoldTimer(holdStopAt);
+            RestoreHoldTimer();
         }
     }
 
@@ -764,6 +913,9 @@ public sealed partial class SessionController : ISessionController
         {
             return;
         }
+
+        // Only here: a second Start must not make the first one look as if it had asked for nothing.
+        _startConnectCalled = false;
 
         if (current.State == SessionState.KeepAlive && !_socket.IsConnected)
         {
@@ -894,14 +1046,13 @@ public sealed partial class SessionController : ISessionController
 
         try
         {
-            // Ask the vendor where the VM is. A non-running VM answers with an
-            // HTTP error, which is the signal to forget it and lease afresh.
+            await EnsureFreshAccessTokenAsync(ct);
             var named = await _api.GetVmIpAsync(_accessToken!, ct);
             var vmIp = await _addressResolver.ResolveAsync(named, ct);
             if (string.IsNullOrWhiteSpace(vmIp))
             {
                 // A broken address still says that the VM is there.
-                if (string.IsNullOrWhiteSpace(named))
+                if (string.IsNullOrWhiteSpace(named) && !recorded.Starting)
                 {
                     _heldSessions.Clear();
                 }
@@ -925,16 +1076,20 @@ public sealed partial class SessionController : ISessionController
         }
         catch (Exception ex)
         {
-            if (ex is HttpRequestException or TimeoutException or OperationCanceledException)
+            if (ex is AntcloudApiException { VmAbsent: true } or InvalidOperationException { Message: "VM is not running" })
             {
-                // No answer says nothing about the VM; keep the record so the
-                // next Start can still adopt it.
-                Diagnostic?.Invoke(this, "recorded VM could not be checked: " + ex.Message);
+                Diagnostic?.Invoke(this, "recorded VM is gone: " + ex.Message);
+                if (!recorded.Starting)
+                {
+                    _heldSessions.Clear();
+                }
+
                 return false;
             }
 
-            Diagnostic?.Invoke(this, "recorded VM is gone: " + ex.Message);
-            _heldSessions.Clear();
+            // No clear answer says nothing about the VM. Keep the record, and let the
+            // Start go on: the service gives an account its own PC back.
+            Diagnostic?.Invoke(this, "recorded VM could not be checked: " + ex.Message);
             return false;
         }
     }
@@ -968,6 +1123,7 @@ public sealed partial class SessionController : ISessionController
                 return true;
             }
 
+            await EnsureFreshAccessTokenAsync(ct);
             var vmIp = await _api.GetVmIpAsync(_accessToken!, ct);
             vmIp = await _addressResolver.ResolveAsync(vmIp, ct);
             if (string.IsNullOrWhiteSpace(vmIp))
@@ -1186,7 +1342,10 @@ public sealed partial class SessionController : ISessionController
         try
         {
             _socketUnproven = false;
-            await _socket.ConnectAsync(BuildSocketOptions(_settings), ct);
+            var socketOptions = BuildSocketOptions(_settings);
+            ct.ThrowIfCancellationRequested(); // also after a sign-out
+            _startConnectCalled = true;
+            await _socket.ConnectAsync(socketOptions, ct);
             if (ct.IsCancellationRequested)
             {
                 // A connection asks for the PC, and nobody wants it any more.
@@ -1240,10 +1399,9 @@ public sealed partial class SessionController : ISessionController
         // several seconds, and a Stop in that time must not be undone by it.
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var holdBroken = false;
-        var holdStopAt = HoldStopAt;
         try
         {
-            if (!TryCancelHoldTimerForActivity())
+            if (!TrySuspendHoldTimerForActivity())
             {
                 return;
             }
@@ -1280,11 +1438,11 @@ public sealed partial class SessionController : ISessionController
             }
 
             Interlocked.Exchange(ref _connectInFlight, 0);
+            RestoreHoldTimer();
             if (holdBroken)
             {
                 // The hidden stream may already be gone, and the PC is still shown
                 // as kept on.
-                RestoreHoldTimer(holdStopAt);
                 if (_client is not { HasExited: false })
                 {
                     TrySetSnapshot(s => s.State == SessionState.KeepAlive, s => s with { HoldAtRisk = true });
@@ -1599,6 +1757,7 @@ public sealed partial class SessionController : ISessionController
             lock (_gate)
             {
                 _client = launched;
+                _clientAdopted = false;
                 current = launched;
             }
             AttachClientLogFeed(current);
@@ -2213,6 +2372,9 @@ public sealed partial class SessionController : ISessionController
     /// </summary>
     public Func<Task>? BeforeClientStop { get; set; }
 
+    /// <summary>True while files are still moving; a keep-alive hold timer waits for them.</summary>
+    public Func<bool>? Busy { get; set; }
+
     private async Task FinishBeforeClientStopAsync()
     {
         if (BeforeClientStop is not { } finish)
@@ -2282,6 +2444,16 @@ public sealed partial class SessionController : ISessionController
                 (_client is { HasExited: false } ||
                  _holdClientTask is { IsCompleted: false } ||
                  Volatile.Read(ref _connectInFlight) != 0);
+        }
+    }
+
+    // An adopted client may have printed its video line before we attached.
+    // Keep it running, but a ping alone cannot prove video for a socket retry.
+    private bool IsRunningAdoptedClient()
+    {
+        lock (_gate)
+        {
+            return _clientAdopted && _client is { HasExited: false };
         }
     }
 
@@ -2421,7 +2593,7 @@ public sealed partial class SessionController : ISessionController
 
             await EnsureFreshAccessTokenAsync(attemptCts.Token);
             _socketUnproven = true;
-            var connectTask = _socket.ConnectAsync(BuildSocketOptions(_settings), attemptCts.Token);
+            var connectTask = _socket.ConnectAsync(BuildSocketOptions(SocketRetrySettings(forStream: false)), attemptCts.Token);
             if (!connectTask.IsCompleted)
             {
                 var timeoutTask = _clock.DelayAsync(_options.ReconnectSocketAttemptTimeout, attemptCts.Token);
@@ -2454,8 +2626,7 @@ public sealed partial class SessionController : ISessionController
 
             try
             {
-                await EmitStreamSettingsAsync(
-                    Snapshot.State == SessionState.KeepAlive ? HeldProfile() : _settings, ct);
+                await EmitStreamSettingsAsync(SocketRetrySettings(forStream: true), ct);
                 await _socket.EmitAsync("control", "video", ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -2620,7 +2791,9 @@ public sealed partial class SessionController : ISessionController
         return StopInternalAsync("disconnected", error: false, ct);
     }
 
-    public Task StopAsync(CancellationToken ct = default) => StopInternalAsync("stopped", error: false, ct);
+    public Task StopAsync(CancellationToken ct = default) => StopWithResultAsync(ct);
+
+    public Task<StopResult> StopWithResultAsync(CancellationToken ct = default) => StopInternalAsync("stopped", error: false, ct);
 
     public async Task ResolveLeaveAsync(bool keep, CancellationToken ct = default)
     {
@@ -3222,6 +3395,8 @@ public sealed partial class SessionController : ISessionController
                 () => _holdProfileActive = true);
             if (parked)
             {
+                // Cancelling the attempt can finish Connect before we park.
+                RestoreHoldTimer();
                 StartKeepAliveHeartbeat();
                 ScheduleHoldClient();
                 if (!connected)
@@ -3584,6 +3759,7 @@ public sealed partial class SessionController : ISessionController
 
                         _holdProfileActive = true;
                         _client = launched;
+                        _clientAdopted = false;
                     }
 
                     TrySetSnapshot(
@@ -4062,6 +4238,13 @@ public sealed partial class SessionController : ISessionController
         Diagnostic?.Invoke(this, "capacity full; waiting for a free host");
     }
 
+    // The probe socket now belongs to the PC. Let its connect finish.
+    private void EndCapacityWaitOnAllocation()
+    {
+        _capacityCts = null;
+        _capacityTask = null;
+    }
+
     private bool IsCurrentCapacityWait(CancellationTokenSource? wait) =>
         wait is not null && ReferenceEquals(_capacityCts, wait);
 
@@ -4094,7 +4277,7 @@ public sealed partial class SessionController : ISessionController
     /// </summary>
     private async Task<bool> RenewSignInWhileWaitingAsync(CancellationToken ct)
     {
-        if (_clock.UtcNow - _accessTokenAt < AccessTokenFreshFor)
+        if (AccessTokenAge < AccessTokenFreshFor)
         {
             return true;
         }
@@ -4160,7 +4343,7 @@ public sealed partial class SessionController : ISessionController
                 "accountdisabled" or "suspended" or "vmnotfound" or "emailverification":
                 return true;
             case "wrongtoken" or "authinvalid":
-                var renewed = _clock.UtcNow - _accessTokenAt < CapacityAnswerTimeout + CapacityMinimumWait;
+                var renewed = AccessTokenAge < CapacityAnswerTimeout + CapacityMinimumWait;
                 _accessTokenAt = DateTimeOffset.MinValue;
                 return renewed;
             default:
@@ -4175,7 +4358,7 @@ public sealed partial class SessionController : ISessionController
         DateTimeOffset? askedAt = null;
         try
         {
-            while (!ct.IsCancellationRequested)
+            while (!ct.IsCancellationRequested && IsCurrentCapacityWait(cts))
             {
                 var delays = _options.CapacityRetryDelays;
                 var interval = delays.Count == 0
@@ -4257,6 +4440,7 @@ public sealed partial class SessionController : ISessionController
                 for (var probeTick = 0; probeTick <= lastTick && !ct.IsCancellationRequested; probeTick++)
                 {
                     var state = Snapshot.State;
+                    if (!IsCurrentCapacityWait(cts)) return;
                     if (state is SessionState.Booting or SessionState.Ready or
                         SessionState.Connecting or SessionState.Streaming or
                         SessionState.KeepAlive or SessionState.Error)
@@ -4393,11 +4577,11 @@ public sealed partial class SessionController : ISessionController
         StartSocketRetry();
     }
 
-    private async Task StopInternalAsync(string reason, bool error, CancellationToken ct)
+    private async Task<StopResult> StopInternalAsync(string reason, bool error, CancellationToken ct)
     {
         CancellationTokenSource? startAttempt = null;
-        Task? running = null;
-        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<StopResult>? running = null;
+        var done = new TaskCompletionSource<StopResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_gate)
         {
             if (IsUserInitiatedStop(reason))
@@ -4419,6 +4603,8 @@ public sealed partial class SessionController : ISessionController
 
         CancelHoldTimer();
         CancelSocketRetry();
+        // Cancelling the start clears the flag in its finally, so read it first.
+        var leaseWaitInProgress = _leaseWaitInProgress;
         CancelQuietly(startAttempt);
 
         // A connect still in flight must not launch a client, or publish
@@ -4426,23 +4612,31 @@ public sealed partial class SessionController : ISessionController
         CancelConnectAttempt();
         if (running is not null)
         {
-            await running.WaitAsync(ct);
-            return;
+            return await running.WaitAsync(ct);
         }
 
+        StopResult result = default;
         try
         {
-            await EndSessionAsync(reason, error, ct);
+            result = await EndSessionAsync(reason, error, ct, leaseWaitInProgress);
+            return result;
         }
         finally
         {
             _stopping = false;
-            done.SetResult();
+            done.SetResult(result);
         }
     }
 
-    private async Task EndSessionAsync(string reason, bool error, CancellationToken ct)
+    private async Task<StopResult> EndSessionAsync(string reason, bool error, CancellationToken ct, bool leaseWaitInProgress)
     {
+        // Only the device with the stream can stop it. Keep the offer open.
+        if (reason == "stopped" && IsOpenOffer(Snapshot) && !_socket.IsConnected &&
+            _client is not { HasExited: false })
+        {
+            return default;
+        }
+
         var authGeneration = CaptureAuthGeneration();
         var wasActive = Snapshot.State is SessionState.Streaming or SessionState.Connecting or SessionState.KeepAlive;
         if (error && wasActive)
@@ -4457,6 +4651,14 @@ public sealed partial class SessionController : ISessionController
         StopKeepAliveHeartbeat();
         StopHoldPinAuthentication();
         var wasCapacityWait = _capacityCts is { IsCancellationRequested: false };
+        var stateBeforeStop = Snapshot.State;
+        var unansweredStop = !_socket.IsConnected && _client is not { HasExited: false };
+        var leaseWaitCancelled = reason == "stopped" && leaseWaitInProgress &&
+                                 stateBeforeStop == SessionState.Cooldown && unansweredStop;
+        var cancelledBeforeStart = reason == "stopped" && unansweredStop &&
+                                   (stateBeforeStop == SessionState.Idle ||
+                                    leaseWaitCancelled ||
+                                    (stateBeforeStop == SessionState.Starting && !_startConnectCalled));
         await StopCapacityWaitAsync();
         LastStopReason = reason;
 
@@ -4469,7 +4671,7 @@ public sealed partial class SessionController : ISessionController
             await FinishBeforeClientStopAsync();
         }
 
-        var told = !wasActive && Snapshot.State != SessionState.Ready;
+        var told = false;
         if (_socket.IsConnected)
         {
             try
@@ -4483,13 +4685,13 @@ public sealed partial class SessionController : ISessionController
             }
         }
 
-        if (IsUserInitiatedStop(reason))
+        if (IsUserInitiatedStop(reason) && !cancelledBeforeStart)
         {
             if (told)
             {
                 _heldSessions.Clear();
             }
-            else
+            else if (!wasCapacityWait)
             {
                 Diagnostic?.Invoke(this, "stop did not reach the server; the PC may run on for a short while");
             }
@@ -4525,7 +4727,7 @@ public sealed partial class SessionController : ISessionController
         // able to start again immediately. Charging them 90 seconds here is
         // what turned a vendor-side death into a "Retry bounces to
         // Cooldown" loop.
-        var userInitiated = IsUserInitiatedStop(reason);
+        var userInitiated = IsUserInitiatedStop(reason) && !cancelledBeforeStart;
         if (!error && !wasCapacityWait && userInitiated && IsAuthGenerationCurrent(authGeneration))
         {
             _lastShutdown = _clock.UtcNow;
@@ -4534,14 +4736,17 @@ public sealed partial class SessionController : ISessionController
         // A sign-out that came in between has the last word, also when somebody has signed in since.
         TrySetSnapshot(s => s.State != SessionState.LoggedOut && IsAuthGenerationCurrent(authGeneration), s => s with
         {
-            State = error ? SessionState.Error : (wasCapacityWait || !userInitiated ? SessionState.Idle : SessionState.Cooldown),
-            Error = error ? reason : null,
+            State = error ? SessionState.Error
+                : leaseWaitCancelled ? SessionState.Cooldown
+                : (wasCapacityWait || !userInitiated ? SessionState.Idle : SessionState.Cooldown),
+            Error = error ? reason : userInitiated && !told && !wasCapacityWait ? "stopNotSent" : null,
             KeepAliveEnabled = false,
             QueuePosition = null,
             LeavePrompt = false,
             HoldAtRisk = false,
             StartWaits = false
         });
+        return new StopResult(told, cancelledBeforeStart || wasCapacityWait);
     }
 
     private void OnSocketEvent(object? sender, SocketEvent socketEvent)
@@ -4839,7 +5044,7 @@ public sealed partial class SessionController : ISessionController
             // The wait is over: clear the queue progress along with the position
             // so the UI cannot keep showing a stale attempt countdown.
             if (!TrySetSnapshot(
-                    s => IsVmReadyEligible(s, readyEpoch),
+                    s => !_stopping && IsVmReadyEligible(s, readyEpoch),
                     s => s with
                     {
                         QueuePosition = null,
@@ -4847,7 +5052,8 @@ public sealed partial class SessionController : ISessionController
                         QueueNextAttemptAt = null,
                         QueueLastResult = null,
                         Error = null
-                    }))
+                    },
+                    EndCapacityWaitOnAllocation))
             {
                 return;
             }
@@ -4999,18 +5205,21 @@ public sealed partial class SessionController : ISessionController
             if (TrySetSnapshot(
                     s =>
                     {
-                        first = s.State != SessionState.Booting;
-                        return IsBootEligible(s);
+                        first = s.State != SessionState.Booting || s.QueuePosition is not null;
+                        return !_stopping && IsBootEligible(s);
                     },
-                    s => s with { State = SessionState.Booting, QueuePosition = null, Error = null }))
+                    s => s with { State = SessionState.Booting, QueuePosition = null, Error = null },
+                    EndCapacityWaitOnAllocation))
             {
                 var existing = _heldSessions.Load();
                 if (first || existing is null || existing is { Starting: true })
                 {
+                    // A new allocation gets its own clock; repeated notices keep it.
+                    var startedAt = first || existing is null ? _clock.UtcNow : existing.StartedAt;
                     // A VM is on its way now, also when the app is closed before it is ready.
                     _heldSessions.Save(new HeldSessionRecord(
                         existing?.VmIp ?? string.Empty,
-                        existing?.StartedAt ?? _clock.UtcNow,
+                        startedAt,
                         Starting: true,
                         OnSince: Snapshot.OnSince ?? _clock.UtcNow));
                 }
@@ -5070,7 +5279,7 @@ public sealed partial class SessionController : ISessionController
             return;
         }
 
-        if (IsLiveVideoClient() || IsHeldByHiddenClient())
+        if (IsLiveVideoClient() || IsHeldByHiddenClient() || IsRunningAdoptedClient())
         {
             Diagnostic?.Invoke(this, "control socket disconnected while streaming; keeping video: " + reason);
             StartSocketRetry();

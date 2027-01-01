@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
@@ -27,6 +29,7 @@ const (
 	pcMaxFieldBody  = 256 << 10 // enough for 20000 escaped characters
 	pcFieldsTimeout = 4 * time.Second
 	pcFieldsRead    = 3500 * time.Millisecond
+	pcPressWait     = 1500 * time.Millisecond
 	pcFieldOptions  = 40
 	pcFieldNameMax  = 80
 
@@ -48,10 +51,19 @@ const (
 	pcFieldSayTickNothing = "There is no tick box there."
 	pcFieldSayMoved       = "Another window came to the front. Ask again."
 	pcFieldSayProtected   = "That window is protected."
+	pcFieldSayAnother     = "The box there is another one now. Look again."
+	pcFieldSayGone        = "That is not there any more. Look again."
+	pcFieldSayPressed     = "Pressed it."
+	pcFieldSayPressSlow   = "Pressed it; the program has not answered yet."
+	pcFieldSayPressNo     = "This program does not let me press that directly."
+	pcFieldSayPressNone   = "There is no button, link, tab or menu entry there."
+	pcFieldSayPressName   = "Say which control to press."
 )
 
 var uiaFieldKinds = []int32{uiaButton, uiaCheckBox, uiaComboBox, uiaEdit, uiaListControl,
 	uiaListItem, uiaRadioButton, uiaDocumentControl, uiaDataItem}
+
+var uiaPressKinds = []int32{uiaButton, uiaSplitButton, uiaHyperlink, uiaTabItem, uiaMenuItem}
 
 // FieldRequest carries one field act to the worker. Text travels in memory
 // and on stdin, never on a command line and never into the log.
@@ -60,6 +72,8 @@ type FieldRequest struct {
 	X      float64 `json:"x"`
 	Y      float64 `json:"y"`
 	Window string  `json:"window"`
+	Name   string  `json:"name,omitempty"`
+	Kind   string  `json:"kind,omitempty"`
 	Text   string  `json:"text"`
 	On     bool    `json:"on"`
 }
@@ -69,6 +83,7 @@ type FieldResult struct {
 	Done        bool     `json:"done"`
 	Match       *bool    `json:"match,omitempty"`
 	Say         string   `json:"say"`
+	Error       string   `json:"error,omitempty"`
 	Unsupported bool     `json:"unsupported,omitempty"`
 	Options     []string `json:"options"`
 	Status      int      `json:"status,omitempty"` // HTTP status inside this program only
@@ -77,7 +92,33 @@ type FieldResult struct {
 type pcFieldsResult struct {
 	Res    FieldResult `json:"res"`
 	Slow   bool        `json:"slow,omitempty"`
+	Gone   bool        `json:"gone,omitempty"`
 	Failed bool        `json:"failed,omitempty"`
+}
+
+// markFieldsResult records how the worker's error reaches the main process.
+func markFieldsResult(res *pcFieldsResult, err error) {
+	if errors.Is(err, errPCSlow) {
+		res.Slow = true
+	} else if errors.Is(err, errPCFieldGone) {
+		res.Gone = true
+	} else if err != nil {
+		res.Failed = true
+	}
+}
+
+// fieldsResultError turns the worker's marks back into its error.
+func fieldsResultError(res pcFieldsResult) error {
+	if res.Slow {
+		return errPCSlow
+	}
+	if res.Gone {
+		return errPCFieldGone
+	}
+	if res.Failed {
+		return errors.New("the action failed")
+	}
+	return nil
 }
 
 func fieldDone(match bool, say string) FieldResult {
@@ -93,7 +134,31 @@ func fieldUnsupported(say string) FieldResult {
 	return FieldResult{Done: false, Status: http.StatusConflict, Say: say, Unsupported: true}
 }
 
-// pcFieldNameAllowed is the rule for a field's own Name when it has no label.
+func fieldAnother(say string) FieldResult {
+	return FieldResult{Done: false, Status: http.StatusConflict, Say: say, Error: say}
+}
+
+func pcHasWordRun(hay, needle []string) bool {
+	if len(needle) == 0 || len(needle) > len(hay) {
+		return false
+	}
+	for i := 0; i+len(needle) <= len(hay); i++ {
+		match := true
+		for j := range needle {
+			if hay[i+j] != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+// pcFieldNameAllowed is the rule for a field's own Name or its label: the
+// value must not be in it as a whole word or number, and the other way round.
 func pcFieldNameAllowed(name, value string) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
 	if n == "" {
@@ -106,10 +171,14 @@ func pcFieldNameAllowed(name, value string) bool {
 	if n == v {
 		return false
 	}
-	if utf8.RuneCountInString(v) >= 2 && strings.Contains(n, v) {
+	nw, vw := pcWords(n), pcWords(v)
+	if len(vw) == 0 {
+		return !strings.Contains(n, v)
+	}
+	if pcHasWordRun(nw, vw) || pcHasWordRun(vw, nw) {
 		return false
 	}
-	return !strings.Contains(v, n)
+	return true
 }
 
 // pcPairFieldNames gives an Edit and the ComboBox that holds it, when they
@@ -232,6 +301,177 @@ func pcWindowMatches(want, got string) bool {
 	return pw != "" && pg != "" && strings.EqualFold(pw, pg)
 }
 
+// pcWindowTitleStrip removes what a window may put around its title: a count
+// before it, a mark for unsaved work, or the " and N more pages" Edge adds
+// before its name. A count after it stays: "Report (1)" is not "Report (2)".
+func pcWindowTitleStrip(s string) string {
+	s = strings.TrimSpace(s)
+	for {
+		before := s
+		s = pcWindowTitleDropMorePages(s)
+		s = strings.TrimSpace(s)
+		for {
+			switch {
+			case strings.HasPrefix(s, "●"):
+				s = strings.TrimSpace(strings.TrimPrefix(s, "●"))
+				continue
+			case strings.HasPrefix(s, "*"):
+				s = strings.TrimSpace(strings.TrimPrefix(s, "*"))
+				continue
+			case strings.HasPrefix(s, "("):
+				end := strings.Index(s, ")")
+				if end > 1 && end < 5 && pcWindowDigits(s[1:end]) && end+1 < len(s) && s[end+1] == ' ' {
+					s = strings.TrimSpace(s[end+2:])
+					continue
+				}
+			}
+			break
+		}
+		s = strings.TrimSpace(s)
+		for {
+			switch {
+			case strings.HasSuffix(s, "●"):
+				s = strings.TrimSpace(strings.TrimSuffix(s, "●"))
+				continue
+			case strings.HasSuffix(s, "*"):
+				s = strings.TrimSpace(strings.TrimSuffix(s, "*"))
+				continue
+			}
+			break
+		}
+		s = strings.TrimSpace(s)
+		if s == before {
+			return s
+		}
+	}
+}
+
+// pcWindowDigits is true for one to three digits.
+func pcWindowDigits(s string) bool {
+	if len(s) < 1 || len(s) > 3 {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// pcWindowTitleDropMorePages removes " and N more pages" before the program
+// name, as Edge adds when tabs share one window.
+func pcWindowTitleDropMorePages(s string) string {
+	best := -1
+	for _, sep := range []string{" - ", " — ", " – "} {
+		if i := strings.LastIndex(s, sep); i > best {
+			best = i
+		}
+	}
+	if best < 0 {
+		return s
+	}
+	head, tail := s[:best], s[best:]
+	findLast := func(text, sub string) int {
+		for i := len(text) - len(sub); i >= 0; i-- {
+			if strings.EqualFold(text[i:i+len(sub)], sub) {
+				return i
+			}
+		}
+		return -1
+	}
+	for {
+		cut, end := -1, -1
+		for i := findLast(head, " and "); i >= 0; i = findLast(head[:i], " and ") {
+			j := i + len(" and ")
+			d := j
+			for d < len(head) && head[d] >= '0' && head[d] <= '9' {
+				d++
+			}
+			if d == j {
+				continue
+			}
+			rest := head[d:]
+			if len(rest) < len(" more page") || !strings.EqualFold(rest[:len(" more page")], " more page") {
+				continue
+			}
+			k := d + len(" more page")
+			if k < len(head) && (head[k] == 's' || head[k] == 'S') {
+				k++
+			}
+			after := head[k:]
+			ok := after == ""
+			for _, sep := range []string{" - ", " — ", " – "} {
+				if strings.HasPrefix(after, sep) {
+					ok = true
+				}
+			}
+			if ok {
+				cut, end = i, k
+				break
+			}
+		}
+		if cut < 0 {
+			break
+		}
+		head = strings.TrimRight(head[:cut], " \t") + head[end:]
+	}
+	return strings.TrimSpace(head) + tail
+}
+
+func pcWindowTitleSame(want, got string) bool {
+	want, got = pcWindowTitleStrip(want), pcWindowTitleStrip(got)
+	return want != "" && got != "" && strings.EqualFold(want, got)
+}
+
+// pcFieldWindowMatches requires the same full title whenever a name or kind
+// says what was there; without either, the program part is enough.
+func pcFieldWindowMatches(req FieldRequest, title string) bool {
+	if strings.TrimSpace(req.Name) != "" || strings.TrimSpace(req.Kind) != "" {
+		return pcWindowTitleSame(req.Window, title)
+	}
+	return pcWindowMatches(req.Window, title)
+}
+
+// pcKindWord is the one spelling kinds are compared by: the Mac app calls a
+// link "hyperlink" and a tab "tabitem".
+func pcKindWord(kind string) string {
+	k := letters(kind)
+	switch k {
+	case "hyperlink":
+		return "link"
+	case "tabitem":
+		return "tab"
+	case "radiobutton":
+		return "radio"
+	}
+	return k
+}
+
+// pcFieldSameControl compares the found control with what /controls gave.
+func pcFieldSameControl(raw RawControl, wantName, wantKind string) bool {
+	kind, ok := pcControlKind(raw)
+	if strings.TrimSpace(wantKind) != "" {
+		if !ok || pcKindWord(kind) != pcKindWord(wantKind) {
+			return false
+		}
+	}
+	if strings.TrimSpace(wantName) != "" {
+		if !ok {
+			return false
+		}
+		name := pcControlNameFor(raw, kind)
+		if letters(name) != letters(wantName) {
+			return false
+		}
+		// Names of signs only, like an arrow, have no letters to compare.
+		if letters(wantName) == "" && strings.TrimSpace(name) != strings.TrimSpace(wantName) {
+			return false
+		}
+	}
+	return true
+}
+
 // pcPickOptionIndex finds exact ignoring case first, then a unique start,
 // then a unique part.
 func pcPickOptionIndex(wanted string, names []string) int {
@@ -286,7 +526,7 @@ func pcFieldOptionNames(names []string) []string {
 	return out
 }
 
-func (p *PC) fillField(w http.ResponseWriter, x, y *float64, window, text string) {
+func (p *PC) fillField(w http.ResponseWriter, ctx context.Context, x, y *float64, window, name, kind, text string) {
 	if !pcFieldPlace(w, x, y, window) {
 		return
 	}
@@ -298,10 +538,10 @@ func (p *PC) fillField(w http.ResponseWriter, x, y *float64, window, text string
 		pcFieldFail(w, http.StatusForbidden, "I cannot type card numbers.")
 		return
 	}
-	p.runField(w, FieldRequest{Act: "fill_field", X: *x, Y: *y, Window: window, Text: text})
+	p.runField(w, ctx, FieldRequest{Act: "fill_field", X: *x, Y: *y, Window: window, Name: name, Kind: kind, Text: text})
 }
 
-func (p *PC) pickOption(w http.ResponseWriter, x, y *float64, window, text string) {
+func (p *PC) pickOption(w http.ResponseWriter, ctx context.Context, x, y *float64, window, name, kind, text string) {
 	if !pcFieldPlace(w, x, y, window) {
 		return
 	}
@@ -313,10 +553,10 @@ func (p *PC) pickOption(w http.ResponseWriter, x, y *float64, window, text strin
 		pcFieldFail(w, http.StatusBadRequest, "That text is too long.")
 		return
 	}
-	p.runField(w, FieldRequest{Act: "pick_option", X: *x, Y: *y, Window: window, Text: text})
+	p.runField(w, ctx, FieldRequest{Act: "pick_option", X: *x, Y: *y, Window: window, Name: name, Kind: kind, Text: text})
 }
 
-func (p *PC) setTick(w http.ResponseWriter, x, y *float64, window string, on *bool) {
+func (p *PC) setTick(w http.ResponseWriter, ctx context.Context, x, y *float64, window, name, kind string, on *bool) {
 	if !pcFieldPlace(w, x, y, window) {
 		return
 	}
@@ -324,10 +564,21 @@ func (p *PC) setTick(w http.ResponseWriter, x, y *float64, window string, on *bo
 		pcFieldFail(w, http.StatusBadRequest, "Say whether it should be on or off.")
 		return
 	}
-	p.runField(w, FieldRequest{Act: "set_tick", X: *x, Y: *y, Window: window, On: *on})
+	p.runField(w, ctx, FieldRequest{Act: "set_tick", X: *x, Y: *y, Window: window, Name: name, Kind: kind, On: *on})
 }
 
-func (p *PC) runField(w http.ResponseWriter, req FieldRequest) {
+func (p *PC) pressControl(w http.ResponseWriter, ctx context.Context, x, y *float64, window, name, kind string) {
+	if !pcFieldPlace(w, x, y, window) {
+		return
+	}
+	if strings.TrimSpace(name) == "" {
+		pcFieldFail(w, http.StatusBadRequest, pcFieldSayPressName)
+		return
+	}
+	p.runField(w, ctx, FieldRequest{Act: "press_control", X: *x, Y: *y, Window: window, Name: name, Kind: kind})
+}
+
+func (p *PC) runField(w http.ResponseWriter, parent context.Context, req FieldRequest) {
 	fn := p.Fields
 	if fn == nil {
 		pcFieldFail(w, http.StatusInternalServerError, "Windows could not do that.")
@@ -337,11 +588,15 @@ func (p *PC) runField(w http.ResponseWriter, req FieldRequest) {
 		pcFieldFail(w, http.StatusConflict, "Another control question is already open on the PC.")
 		return
 	}
+	press := req.Act == "press_control"
 	wait := pcFieldsTimeout
+	if press {
+		wait += pcPressWait // the press may begin at the very end of the search
+	}
 	if p.fieldsWait > 0 {
 		wait = p.fieldsWait
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	ctx, cancel := context.WithTimeout(parent, wait)
 	defer cancel()
 	type result struct {
 		res FieldResult
@@ -364,6 +619,16 @@ func (p *PC) runField(w http.ResponseWriter, req FieldRequest) {
 		p.answerField(w, req.Act, res.res, res.err)
 	case <-ctx.Done():
 		p.endControls()
+		if press {
+			// "Not pressed" makes the Mac click as well, so only say it when it is sure.
+			select {
+			case res := <-done:
+				p.answerField(w, req.Act, res.res, res.err)
+			case <-time.After(300 * time.Millisecond):
+				p.answerField(w, req.Act, fieldDone(false, pcFieldSayPressSlow), nil)
+			}
+			return
+		}
 		pcFieldFail(w, http.StatusGatewayTimeout, "The app did not answer in time.")
 	}
 }
@@ -377,8 +642,20 @@ func (p *PC) answerField(w http.ResponseWriter, act string, res FieldResult, err
 		pcFieldFail(w, http.StatusConflict, pcFieldSayMoved)
 		return
 	}
+	if errors.Is(err, errPCFieldGone) {
+		pcFieldFail(w, http.StatusConflict, pcFieldSayGone)
+		return
+	}
 	if err != nil {
 		pcFieldFail(w, http.StatusInternalServerError, "Windows could not do that.")
+		return
+	}
+	if res.Error != "" {
+		code := res.Status
+		if code == 0 {
+			code = http.StatusConflict
+		}
+		pcDoneError(w, code, res.Error)
 		return
 	}
 	out := map[string]any{"done": res.Done, "say": res.Say}
@@ -436,6 +713,100 @@ func fieldHelperCmd(ctx context.Context, exe string, req FieldRequest) (*exec.Cm
 	return cmd, nil
 }
 
+// The child says {"sent":true} right before it calls a press, which may stay
+// inside Windows until a dialog closes. The parent then lets the press run for
+// pcPressWait and ends the child if no answer came, so the press is never sent
+// again and the answer still gets out.
+var pcFieldSentLine = []byte("{\"sent\":true}\n")
+
+func runFieldsHelperCmd(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	lines := make(chan []byte, 8)
+	stop := make(chan struct{})
+	readErr := make(chan error, 1)
+	go func() {
+		err := func() error {
+			sc := bufio.NewScanner(stdout)
+			sc.Buffer(make([]byte, 0, 4096), pcMaxFieldBody)
+			for sc.Scan() {
+				line := append([]byte(nil), sc.Bytes()...)
+				select {
+				case lines <- line:
+				case <-stop:
+					return nil
+				}
+			}
+			return sc.Err()
+		}()
+		readErr <- err
+		close(lines)
+	}()
+	var final []byte
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	sent, timedOut := false, false
+loop:
+	for {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				break loop
+			}
+			var probe struct {
+				Sent bool `json:"sent"`
+			}
+			if json.Unmarshal(line, &probe) == nil && probe.Sent {
+				sent = true
+				if timer == nil {
+					timer = time.NewTimer(pcPressWait)
+					timerC = timer.C
+				}
+				continue
+			}
+			final = line
+			if timer != nil {
+				timer.Stop()
+				timer, timerC = nil, nil
+			}
+		case <-timerC:
+			timedOut = true
+			_ = cmd.Process.Kill()
+			break loop
+		case <-ctx.Done():
+			break loop
+		}
+	}
+	if timer != nil {
+		timer.Stop()
+	}
+	close(stop)
+	rerr := <-readErr
+	werr := cmd.Wait()
+	if timedOut || (sent && len(final) == 0) {
+		out, _ := json.Marshal(pcFieldsResult{Res: fieldDone(false, pcFieldSayPressSlow)})
+		return append(out, '\n'), nil
+	}
+	if ctx.Err() != nil && !sent {
+		return nil, ctx.Err()
+	}
+	if len(final) == 0 {
+		if werr != nil {
+			return nil, werr
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
+		return nil, io.ErrUnexpectedEOF
+	}
+	return final, werr
+}
+
 var runFieldsHelper = func(ctx context.Context, req FieldRequest) ([]byte, error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -445,12 +816,12 @@ var runFieldsHelper = func(ctx context.Context, req FieldRequest) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	return cmd.Output()
+	return runFieldsHelperCmd(ctx, cmd)
 }
 
 func fieldsFromHelper(ctx context.Context, req FieldRequest) (FieldResult, error) {
 	out, err := runFieldsHelper(ctx, req)
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && len(out) == 0 {
 		return FieldResult{}, errPCSlow
 	}
 	if err != nil && len(out) == 0 {
@@ -460,11 +831,8 @@ func fieldsFromHelper(ctx context.Context, req FieldRequest) (FieldResult, error
 	if jerr := json.Unmarshal(out, &res); jerr != nil {
 		return FieldResult{}, jerr
 	}
-	if res.Slow {
-		return FieldResult{}, errPCSlow
-	}
-	if res.Failed {
-		return FieldResult{}, errors.New("the action failed")
+	if e := fieldsResultError(res); e != nil {
+		return FieldResult{}, e
 	}
 	return res.Res, nil
 }
@@ -498,6 +866,9 @@ type fieldSession struct {
 	cache unsafe.Pointer
 	view  unsafe.Pointer
 	kinds unsafe.Pointer
+	req   FieldRequest
+	fg    uintptr
+	near  []RawControl // text and choice boxes at the place that was asked for
 }
 
 func (s *fieldSession) close() {
@@ -524,8 +895,8 @@ func (s *fieldSession) keepOne(cs []liveControl, idx int) *liveControl {
 	return &c
 }
 
-func startFieldSession(os fieldOS, uia unsafe.Pointer, version2 bool, until time.Time) (*fieldSession, error) {
-	r := &uiaReader{sys: os, until: until, wanted: uiaFieldKinds}
+func startFieldSession(os fieldOS, uia unsafe.Pointer, version2 bool, kinds []int32, until time.Time) (*fieldSession, error) {
+	r := &uiaReader{sys: os, until: until, wanted: kinds}
 	if version2 {
 		os.call(uia, uia2PutConnectionTimeout, num(uiaConnectionMs))
 		os.call(uia, uia2PutTransactionTimeout, num(uiaTransactionMs))
@@ -551,7 +922,7 @@ func startFieldSession(os fieldOS, uia unsafe.Pointer, version2 bool, until time
 		return nil, err
 	}
 	for _, prop := range uiaReadProps {
-		if hr := os.call(cache, cacheAddProperty, num(prop)); failed(hr) {
+		if hr := os.call(cache, cacheAddProperty, num(prop)); failed(hr) && !uiaOptionalProp(prop) {
 			return fail(&uiaError{fmt.Sprintf("cache property %d", prop), hr})
 		}
 	}
@@ -701,15 +1072,118 @@ func (s *fieldSession) pattern(el unsafe.Pointer, id uintptr, iid *pcGUID) (unsa
 	hr := s.os.call(el, elemGetCurrentPatternAs, num(id), ptr(unsafe.Pointer(iid)), ptr(unsafe.Pointer(&p)))
 	if failed(hr) {
 		e := &uiaError{"pattern", hr}
-		if errors.Is(e, errPCSlow) {
+		if errors.Is(e, errPCSlow) || errors.Is(e, errPCFieldGone) {
 			return nil, false, e
 		}
-		return nil, false, nil
+		switch hr {
+		case uiaNotSupported, uiaENoInterface, uiaENotImpl:
+			return nil, false, nil
+		}
+		return nil, false, e
 	}
 	if p == nil {
 		return nil, false, nil
 	}
 	return p, true, nil
+}
+
+// noteNear remembers the text and choice boxes at the place asked for.
+func (s *fieldSession) noteNear(raw RawControl, px, py float64) {
+	if (raw.Type == uiaEdit || raw.Type == uiaComboBox) && !raw.Offscreen && pcRectHas(raw, px, py) {
+		s.near = append(s.near, raw)
+	}
+}
+
+// listHasEntry reads the list's entries now and says whether one has the name.
+func (s *fieldSession) listHasEntry(el unsafe.Pointer, want string) bool {
+	opts, err := s.scan(el, isOption)
+	if err != nil {
+		return false
+	}
+	defer s.releaseAll(opts)
+	for _, o := range opts {
+		if strings.EqualFold(strings.TrimSpace(pcControlNameFor(o.raw, "list item")), want) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameListTarget accepts what /controls gave for a plain list: the list itself
+// or one of its entries that is still there.
+func (s *fieldSession) sameListTarget(raw RawControl, el unsafe.Pointer) bool {
+	wantName, wantKind := strings.TrimSpace(s.req.Name), strings.TrimSpace(s.req.Kind)
+	if wantKind != "" {
+		switch letters(wantKind) {
+		case "list", "listitem", "listcontrol":
+		default:
+			return false
+		}
+	}
+	if wantName == "" {
+		return true
+	}
+	if own := pcControlNameFor(raw, "list control"); own != "" && strings.EqualFold(strings.TrimSpace(own), wantName) {
+		return true
+	}
+	return s.listHasEntry(el, wantName)
+}
+
+// sameTarget says whether what /controls gave is still there. A choice box
+// often holds a text box, and /controls lets the two share a name: either of
+// them may be the one that was meant.
+func (s *fieldSession) sameTarget(raw RawControl, el unsafe.Pointer) bool {
+	if raw.Type == uiaListControl {
+		return s.sameListTarget(raw, el)
+	}
+	if pcFieldSameControl(raw, s.req.Name, s.req.Kind) {
+		return true
+	}
+	if raw.Type != uiaEdit && raw.Type != uiaComboBox {
+		return false
+	}
+	// Only a single edit and combo box in the same place can share a name.
+	var pair []RawControl
+	for _, n := range s.near {
+		if n.Left == raw.Left && n.Top == raw.Top && n.Right == raw.Right && n.Bottom == raw.Bottom {
+			pair = append(pair, n)
+		}
+	}
+	if len(pair) != 2 || pair[0].Type == pair[1].Type || pair[0].Password || pair[1].Password ||
+		!pair[0].Enabled || !pair[1].Enabled {
+		return false
+	}
+	pcPairFieldNames(pair)
+	return pair[0].Name == pair[1].Name && (pcFieldSameControl(pair[0], s.req.Name, s.req.Kind) ||
+		pcFieldSameControl(pair[1], s.req.Name, s.req.Kind))
+}
+
+// verifyTarget checks, right before a change, that the same window is in
+// front and that the control is still the one /controls gave.
+func (s *fieldSession) verifyTarget(raw RawControl, el unsafe.Pointer) *FieldResult {
+	now := s.os.foreground()
+	if now != s.fg {
+		inPopup := false
+		for _, p := range s.os.popups(s.fg) {
+			if p == now {
+				inPopup = true
+				break
+			}
+		}
+		if !inPopup {
+			r := fieldRefuse(http.StatusConflict, pcFieldSayMoved)
+			return &r
+		}
+	}
+	if !pcFieldWindowMatches(s.req, s.os.windowTitle(s.fg)) {
+		r := fieldRefuse(http.StatusConflict, pcFieldSayMoved)
+		return &r
+	}
+	if !s.sameTarget(raw, el) {
+		r := fieldAnother(pcFieldSayAnother)
+		return &r
+	}
+	return nil
 }
 
 func (s *fieldSession) currentBool(el unsafe.Pointer, slot int) (bool, error) {
@@ -754,6 +1228,7 @@ func isFillType(t int32) bool {
 
 func (s *fieldSession) fillField(fg uintptr, px, py float64, text string) (FieldResult, error) {
 	keep := func(raw RawControl) bool {
+		s.noteNear(raw, px, py)
 		return isFillType(raw.Type) && !raw.Offscreen && pcRectHas(raw, px, py)
 	}
 	cands, err := s.scanWindows(fg, keep)
@@ -768,8 +1243,27 @@ func (s *fieldSession) fillField(fg uintptr, px, py float64, text string) (Field
 		}
 		return fieldRefuse(http.StatusNotFound, pcFieldSayFillNothing), nil
 	}
+	// An unnamed edit can sit inside a larger combo box. If the request
+	// names that box, check and write the box itself.
+	inner := cands[best].raw
+	if inner.Type == uiaEdit && inner.Name == "" && !inner.Password &&
+		s.req.Name != "" && letters(s.req.Kind) == "combobox" {
+		for i, c := range cands {
+			r := c.raw
+			if r.Type == uiaComboBox && r.Enabled && !r.Password && r.Left <= inner.Left && r.Top <= inner.Top &&
+				r.Right >= inner.Right && r.Bottom >= inner.Bottom &&
+				(r.Left < inner.Left || r.Top < inner.Top || r.Right > inner.Right || r.Bottom > inner.Bottom) &&
+				pcFieldSameControl(r, s.req.Name, s.req.Kind) {
+				best = i
+				break
+			}
+		}
+	}
 	c := s.keepOne(cands, best)
 	defer s.r.release(c.el)
+	if bad := s.verifyTarget(c.raw, c.el); bad != nil {
+		return *bad, nil
+	}
 	if c.raw.Password {
 		return fieldRefuse(http.StatusForbidden, pcFieldSayPassword), nil
 	}
@@ -807,6 +1301,9 @@ func (s *fieldSession) fillField(fg uintptr, px, py float64, text string) (Field
 		if utf8.RuneCountInString(strings.TrimSpace(old)) > pcDocumentMost {
 			return fieldRefuse(http.StatusConflict, pcFieldSayDocument), nil
 		}
+	}
+	if bad := s.verifyTarget(c.raw, c.el); bad != nil {
+		return *bad, nil
 	}
 	if err := s.noArg(c.el, elemSetFocus); err != nil {
 		return FieldResult{}, err
@@ -919,6 +1416,7 @@ func (s *fieldSession) selectionHas(sp unsafe.Pointer, name string) bool {
 
 func (s *fieldSession) pickOption(fg uintptr, px, py float64, wanted string) (FieldResult, error) {
 	keep := func(raw RawControl) bool {
+		s.noteNear(raw, px, py)
 		return (raw.Type == uiaComboBox || raw.Type == uiaListControl) && !raw.Offscreen && pcRectHas(raw, px, py)
 	}
 	cands, err := s.scanWindows(fg, keep)
@@ -935,6 +1433,9 @@ func (s *fieldSession) pickOption(fg uintptr, px, py float64, wanted string) (Fi
 	}
 	target := s.keepOne(cands, best)
 	defer s.r.release(target.el)
+	if bad := s.verifyTarget(target.raw, target.el); bad != nil {
+		return *bad, nil
+	}
 	if target.raw.Password {
 		return fieldRefuse(http.StatusForbidden, pcFieldSayPassword), nil
 	}
@@ -1025,6 +1526,10 @@ func (s *fieldSession) finishPick(target *liveControl, closeList func(), chosen 
 		return FieldResult{}, err
 	}
 	if siOK {
+		if bad := s.verifyTarget(target.raw, target.el); bad != nil {
+			s.r.release(si)
+			return *bad, nil
+		}
 		if err := s.noArg(si, selectionItemSelect); err != nil {
 			s.r.release(si)
 			return FieldResult{}, err
@@ -1037,6 +1542,10 @@ func (s *fieldSession) finishPick(target *liveControl, closeList func(), chosen 
 		}
 		if !ok {
 			return fieldUnsupported(pcFieldSayPickNo), nil
+		}
+		if bad := s.verifyTarget(target.raw, target.el); bad != nil {
+			s.r.release(inv)
+			return *bad, nil
 		}
 		err = s.noArg(inv, invokeInvoke)
 		s.r.release(inv)
@@ -1103,6 +1612,9 @@ func (s *fieldSession) setTick(fg uintptr, px, py float64, on bool) (FieldResult
 	}
 	c := s.keepOne(cands, best)
 	defer s.r.release(c.el)
+	if bad := s.verifyTarget(c.raw, c.el); bad != nil {
+		return *bad, nil
+	}
 
 	if c.raw.Type == uiaRadioButton {
 		si, ok, err := s.pattern(c.el, uiaPatternSelectionItem, &uiaIidSelectionItemPattern)
@@ -1116,6 +1628,9 @@ func (s *fieldSession) setTick(fg uintptr, px, py float64, on bool) (FieldResult
 				return FieldResult{}, err
 			}
 			if on && !now {
+				if bad := s.verifyTarget(c.raw, c.el); bad != nil {
+					return *bad, nil
+				}
 				if err := s.noArg(si, selectionItemSelect); err != nil {
 					return FieldResult{}, err
 				}
@@ -1150,6 +1665,9 @@ func (s *fieldSession) setTick(fg uintptr, px, py float64, on bool) (FieldResult
 		return FieldResult{}, err
 	}
 	for try := 0; try < 3 && state != want; try++ {
+		if bad := s.verifyTarget(c.raw, c.el); bad != nil {
+			return *bad, nil
+		}
 		if err := s.noArg(tp, toggleToggle); err != nil {
 			return FieldResult{}, err
 		}
@@ -1164,6 +1682,287 @@ func (s *fieldSession) setTick(fg uintptr, px, py float64, on bool) (FieldResult
 		return fieldDone(true, "Turned it off."), nil
 	}
 	return fieldDone(false, "It did not change as asked."), nil
+}
+
+// pressThreadedOS is the tests' fake OS: it lets the session time a press
+// call on a thread of its own. Windows keeps the press on its automation
+// thread and the parent process enforces the limit instead.
+type pressThreadedOS interface {
+	pressThreaded() bool
+}
+
+func pressableType(t int32) bool {
+	switch t {
+	case uiaButton, uiaSplitButton, uiaHyperlink, uiaTabItem, uiaMenuItem:
+		return true
+	}
+	return false
+}
+
+// pickPressControl prefers the enabled control with the wanted name and kind
+// whose middle is nearest to the place, since /controls gave that middle, then
+// falls back to the smallest one at the place.
+func pickPressControl(cs []liveControl, name, kind string, px, py float64) (int, bool) {
+	best, bestFar, bestArea := -1, 0.0, 0.0
+	off, matchOff := false, false
+	for i := range cs {
+		r := cs[i].raw
+		if !r.Enabled {
+			off = true
+			if pcFieldSameControl(r, name, kind) {
+				matchOff = true
+			}
+			continue
+		}
+		area := (r.Right - r.Left) * (r.Bottom - r.Top)
+		if area <= 0 || !pcFieldSameControl(r, name, kind) {
+			continue
+		}
+		far := math.Hypot((r.Left+r.Right)/2-px, (r.Top+r.Bottom)/2-py)
+		if best < 0 || far < bestFar-1 || (far <= bestFar+1 && area < bestArea) {
+			best, bestFar, bestArea = i, far, area
+		}
+	}
+	if best >= 0 {
+		return best, true
+	}
+	if matchOff {
+		return -1, true
+	}
+	if i, anyEnabled := pickSmallest(cs); i >= 0 {
+		return i, anyEnabled
+	}
+	return -1, off
+}
+
+// pressFailed is the answer when the call was made and came back with an error.
+// A button that closes its own window often does that, so it may have worked.
+func pressFailed() FieldResult { return fieldDone(false, pcFieldSayPressSlow) }
+
+// runPress runs the one press call and then gives the pattern back. Windows
+// keeps the call on the helper's already ready COM thread and tells its parent
+// "sent" first, so no second COM apartment is needed; the parent answers and
+// ends the child after pcPressWait. The fake OS has no COM thread, so the
+// session lets it run in a goroutine and uses the same timer here.
+func (s *fieldSession) runPress(p unsafe.Pointer, run func() (FieldResult, error)) (FieldResult, error) {
+	if h, ok := s.os.(pressThreadedOS); ok && h.pressThreaded() {
+		type answer struct {
+			res FieldResult
+			err error
+		}
+		done := make(chan answer, 1)
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			defer s.r.release(p)
+			var res FieldResult
+			var err error
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						res, err = FieldResult{}, errors.New("the action broke off")
+					}
+				}()
+				res, err = run()
+			}()
+			done <- answer{res, err}
+		}()
+		timer := time.NewTimer(pcPressWait)
+		defer timer.Stop()
+		select {
+		case a := <-done:
+			if a.err != nil {
+				return pressFailed(), nil
+			}
+			return a.res, nil
+		case <-timer.C:
+			return fieldDone(false, pcFieldSayPressSlow), nil
+		}
+	}
+	if _, err := os.Stdout.Write(pcFieldSentLine); err != nil {
+		s.r.release(p)
+		return FieldResult{}, err
+	}
+	defer s.r.release(p)
+	res, err := run()
+	if err != nil {
+		return pressFailed(), nil
+	}
+	return res, nil
+}
+
+func (s *fieldSession) pressSimple(c *liveControl, patternID uintptr, iid *pcGUID, slot int) (FieldResult, bool, error) {
+	p, ok, err := s.pattern(c.el, patternID, iid)
+	if err != nil || !ok {
+		return FieldResult{}, ok, err
+	}
+	if bad := s.verifyTarget(c.raw, c.el); bad != nil {
+		s.r.release(p)
+		return *bad, true, nil
+	}
+	res, err := s.runPress(p, func() (FieldResult, error) {
+		if err := s.noArg(p, slot); err != nil {
+			return FieldResult{}, err
+		}
+		return fieldDone(true, pcFieldSayPressed), nil
+	})
+	return res, true, err
+}
+
+func (s *fieldSession) pressExpand(c *liveControl, alwaysExpand bool) (FieldResult, bool, error) {
+	p, ok, err := s.pattern(c.el, uiaPatternExpandCollapse, &uiaIidExpandCollapsePattern)
+	if err != nil || !ok {
+		return FieldResult{}, ok, err
+	}
+	slot := expandExpand
+	if !alwaysExpand {
+		state, err := s.intCall(p, expandGetState)
+		if err != nil {
+			s.r.release(p)
+			return FieldResult{}, true, err
+		}
+		switch state {
+		case uiaExpandCollapsed:
+			slot = expandExpand
+		case uiaExpandExpanded, uiaExpandPartially:
+			slot = expandCollapse
+		default:
+			s.r.release(p)
+			return FieldResult{}, false, nil
+		}
+	}
+	if bad := s.verifyTarget(c.raw, c.el); bad != nil {
+		s.r.release(p)
+		return *bad, true, nil
+	}
+	res, err := s.runPress(p, func() (FieldResult, error) {
+		if err := s.noArg(p, slot); err != nil {
+			return FieldResult{}, err
+		}
+		return fieldDone(true, pcFieldSayPressed), nil
+	})
+	return res, true, err
+}
+
+func (s *fieldSession) pressTab(c *liveControl) (FieldResult, error) {
+	si, ok, err := s.pattern(c.el, uiaPatternSelectionItem, &uiaIidSelectionItemPattern)
+	if err != nil {
+		return FieldResult{}, err
+	}
+	if ok {
+		selected, err := s.currentBool(si, selectionItemGetIsSelected)
+		if err != nil {
+			s.r.release(si)
+			return FieldResult{}, err
+		}
+		if selected {
+			s.r.release(si)
+			return fieldDone(true, pcFieldSayPressed), nil
+		}
+		if bad := s.verifyTarget(c.raw, c.el); bad != nil {
+			s.r.release(si)
+			return *bad, nil
+		}
+		res, err := s.runPress(si, func() (FieldResult, error) {
+			if err := s.noArg(si, selectionItemSelect); err != nil {
+				return FieldResult{}, err
+			}
+			got, err := s.currentBool(si, selectionItemGetIsSelected)
+			if err != nil {
+				return FieldResult{}, err
+			}
+			if got {
+				return fieldDone(true, pcFieldSayPressed), nil
+			}
+			return fieldDone(false, "Pressed it; it does not show as selected."), nil
+		})
+		return res, err
+	}
+	res, ok, err := s.pressSimple(c, uiaPatternInvoke, &uiaIidInvokePattern, invokeInvoke)
+	if err != nil {
+		return FieldResult{}, err
+	}
+	if !ok {
+		return fieldUnsupported(pcFieldSayPressNo), nil
+	}
+	return res, nil
+}
+
+func (s *fieldSession) pressMenu(c *liveControl) (FieldResult, error) {
+	res, ok, err := s.pressSimple(c, uiaPatternInvoke, &uiaIidInvokePattern, invokeInvoke)
+	if err != nil {
+		return FieldResult{}, err
+	}
+	if ok {
+		return res, nil
+	}
+	res, ok, err = s.pressExpand(c, true)
+	if err != nil {
+		return FieldResult{}, err
+	}
+	if ok {
+		return res, nil
+	}
+	return fieldUnsupported(pcFieldSayPressNo), nil
+}
+
+func (s *fieldSession) pressButton(c *liveControl) (FieldResult, error) {
+	res, ok, err := s.pressSimple(c, uiaPatternInvoke, &uiaIidInvokePattern, invokeInvoke)
+	if err != nil {
+		return FieldResult{}, err
+	}
+	if ok {
+		return res, nil
+	}
+	res, ok, err = s.pressSimple(c, uiaPatternToggle, &uiaIidTogglePattern, toggleToggle)
+	if err != nil {
+		return FieldResult{}, err
+	}
+	if ok {
+		return res, nil
+	}
+	res, ok, err = s.pressExpand(c, false)
+	if err != nil {
+		return FieldResult{}, err
+	}
+	if ok {
+		return res, nil
+	}
+	return fieldUnsupported(pcFieldSayPressNo), nil
+}
+
+func (s *fieldSession) pressControl(fg uintptr, px, py float64) (FieldResult, error) {
+	keep := func(raw RawControl) bool {
+		return !raw.Offscreen && pcRectHas(raw, px, py) && pressableType(raw.Type)
+	}
+	cands, err := s.scanWindows(fg, keep)
+	if err != nil {
+		return FieldResult{}, err
+	}
+	best, anyEnabled := pickPressControl(cands, s.req.Name, s.req.Kind, px, py)
+	if best < 0 {
+		s.releaseAll(cands)
+		if anyEnabled {
+			return fieldRefuse(http.StatusConflict, pcFieldSayOff), nil
+		}
+		return fieldRefuse(http.StatusNotFound, pcFieldSayPressNone), nil
+	}
+	c := s.keepOne(cands, best)
+	defer s.r.release(c.el)
+	if bad := s.verifyTarget(c.raw, c.el); bad != nil {
+		return *bad, nil
+	}
+	if c.raw.Password {
+		return fieldRefuse(http.StatusForbidden, pcFieldSayPassword), nil
+	}
+	switch c.raw.Type {
+	case uiaTabItem:
+		return s.pressTab(c)
+	case uiaMenuItem, uiaSplitButton:
+		return s.pressMenu(c)
+	default:
+		return s.pressButton(c)
+	}
 }
 
 func runFieldAction(os fieldOS, req FieldRequest, until time.Time) (res FieldResult, err error) {
@@ -1193,7 +1992,7 @@ func runFieldAction(os fieldOS, req FieldRequest, until time.Time) (res FieldRes
 	if os.hung(fg) {
 		return FieldResult{}, errPCSlow
 	}
-	if !pcWindowMatches(req.Window, title) {
+	if !pcFieldWindowMatches(req, title) {
 		return fieldRefuse(http.StatusConflict, pcFieldSayMoved), nil
 	}
 	if os.above(fg) {
@@ -1204,11 +2003,16 @@ func runFieldAction(os fieldOS, req FieldRequest, until time.Time) (res FieldRes
 		return FieldResult{}, err
 	}
 	defer os.call(uia, comRelease)
-	sess, err := startFieldSession(os, uia, version2, until)
+	kinds := uiaFieldKinds
+	if req.Act == "press_control" {
+		kinds = uiaPressKinds
+	}
+	sess, err := startFieldSession(os, uia, version2, kinds, until)
 	if err != nil {
 		return FieldResult{}, err
 	}
 	defer sess.close()
+	sess.req, sess.fg = req, fg
 	px, py := req.X*float64(w), req.Y*float64(h)
 	switch req.Act {
 	case "fill_field":
@@ -1217,6 +2021,8 @@ func runFieldAction(os fieldOS, req FieldRequest, until time.Time) (res FieldRes
 		return sess.pickOption(fg, px, py, req.Text)
 	case "set_tick":
 		return sess.setTick(fg, px, py, req.On)
+	case "press_control":
+		return sess.pressControl(fg, px, py)
 	}
 	return FieldResult{}, errors.New("unknown act")
 }

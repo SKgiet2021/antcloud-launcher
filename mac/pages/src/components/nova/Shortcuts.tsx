@@ -55,6 +55,7 @@ const MAC_APP_KEYS: Keys = [
   ["Settings", "⌘,"],
   ["Ask Vega", "⌘K"],
   ["Ask Vega to do something", "⌃⌥Space"],
+  ["Mute or unmute the microphone in a talk", "⌃⌥M"],
   ["Go back", "⌘["],
   ["Go home", "esc"],
   ["Full screen on or off", "⌃⌘F"],

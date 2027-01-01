@@ -38,8 +38,21 @@ public enum AgentCloseUp {
     /// The close-up as JPEG data for this view, or nil when no area makes sense or the picture cannot be read.
     public static func closeUp(view: AgentView, previous: AgentView?, focus: CGPoint?) -> Data? {
         guard let rect = area(view: view, previous: previous, focus: focus) else { return nil }
-        if let source = view.source, let data = render(source, area: rect) { return data }
-        return render(jpeg: view.sight.jpeg, area: rect)
+        return closeUp(view: view, area: rect)
+    }
+
+    /// A fixed close-up of a third of the screen's width and height around a place, moved inside the screen at its edges.
+    static func fixedArea(around point: CGPoint) -> CGRect {
+        let side: CGFloat = 1 / 3
+        let x = min(max(point.x - side / 2, 0), 1 - side)
+        let y = min(max(point.y - side / 2, 0), 1 - side)
+        return CGRect(x: x, y: y, width: side, height: side)
+    }
+
+    /// The close-up of exactly this area, from the raw picture when it is there, never enlarged.
+    static func closeUp(view: AgentView, area: CGRect) -> Data? {
+        if let source = view.source, let data = render(source, area: area) { return data }
+        return render(jpeg: view.sight.jpeg, area: area)
     }
 
     /// Crops the area from a raw picture in memory. Never upscales and is never wider than 1280 px.

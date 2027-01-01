@@ -1,5 +1,10 @@
 #pragma once
 
+// Origin of the display the second display window belongs on. With two or
+// more displays it is never the one showing the main stream's window. Call
+// from the main thread.
+bool macSecondDisplayTargetDisplay(int* outX, int* outY);
+
 // Hides or shows the Antcloud windows through AppKit without closing them.
 // Called by the IPC "visible" command. Safe from any thread; AppKit calls are
 // run on the main thread.

@@ -277,9 +277,9 @@ enum OpenAILiveWire {
         case audioDelta(itemId: String, pcm: Data)
         case itemAdded(itemId: String, type: String)
         case speechStarted(itemId: String)
-        case functionCall(Call)
-        case responseCreated
-        case responseDone(status: String, calls: [Call])
+        case functionCall(Call, responseId: String)
+        case responseCreated(id: String)
+        case responseDone(id: String, status: String, calls: [Call])
         case serverError(code: String?, type: String?, message: String, about: String?)
     }
 
@@ -316,9 +316,13 @@ enum OpenAILiveWire {
             guard let item = root["item"] as? [String: Any], let id = item["id"] as? String, !id.isEmpty else { return [] }
             return [.itemAdded(itemId: id, type: item["type"] as? String ?? "")]
         case "response.function_call_arguments.done":
-            return [.functionCall(call(from: root, itemId: root["item_id"] as? String ?? ""))]
+            return [.functionCall(
+                call(from: root, itemId: root["item_id"] as? String ?? ""),
+                responseId: root["response_id"] as? String ?? ""
+            )]
         case "response.created":
-            return [.responseCreated]
+            let response = root["response"] as? [String: Any]
+            return [.responseCreated(id: response?["id"] as? String ?? "")]
         case "response.done":
             let response = root["response"] as? [String: Any]
             var calls: [Call] = []
@@ -327,7 +331,11 @@ enum OpenAILiveWire {
                     calls.append(call(from: item, itemId: item["id"] as? String ?? ""))
                 }
             }
-            return [.responseDone(status: response?["status"] as? String ?? "completed", calls: calls)]
+            return [.responseDone(
+                id: response?["id"] as? String ?? "",
+                status: response?["status"] as? String ?? "completed",
+                calls: calls
+            )]
         case "error":
             let error = root["error"] as? [String: Any] ?? [:]
             return [.serverError(
@@ -376,19 +384,27 @@ public actor OpenAILiveTalk {
     private static let pongWait: Duration = .seconds(10)
     private static let backoff: [Duration] = [.milliseconds(500), .seconds(1), .seconds(2)]
 
+    private struct Answer: Sendable {
+        let id = UUID()
+        let name: String
+        let result: String
+    }
+
     private struct Outbound: Sendable {
         let data: Data
         let reliable: Bool
         let response: Bool
         let historyRole: String?
         let historyText: String?
+        let answer: Answer?
 
-        init(data: Data, reliable: Bool, response: Bool = false, historyRole: String? = nil, historyText: String? = nil) {
+        init(data: Data, reliable: Bool, response: Bool = false, historyRole: String? = nil, historyText: String? = nil, answer: Answer? = nil) {
             self.data = data
             self.reliable = reliable
             self.response = response
             self.historyRole = historyRole
             self.historyText = historyText
+            self.answer = answer
         }
     }
 
@@ -460,7 +476,6 @@ public actor OpenAILiveTalk {
     private var asking: String?
     private var responseSentOnWire = false
     private var responseOnServer = false
-    private var responseSpoke = false
     private var pendingResponses = 0
     private var responseInterrupted = false
     private var playingItemId: String?
@@ -468,10 +483,20 @@ public actor OpenAILiveTalk {
     /// When everything handed to the app will have been played. Sound comes faster than it plays, so an answer
     /// is often still heard long after OpenAI is done with it.
     private var soundEnds: ContinuousClock.Instant?
+    /// Answers sent on the wire that no completed response has covered yet, oldest first.
+    private var openAnswers: [Answer] = []
+    /// The answers that were before the response now on the wire; dropped from `openAnswers` when it completes.
+    private var responseAnswers: [Answer] = []
+    private var includeTranscripts = false
     private var heardItems: [String: String] = [:]
     private var saidItems: [String: String] = [:]
     private var saidOrder: [String] = []
     private var calledIds: Set<String> = []
+    /// Calls the current session has made; a new session knows none of the old ones.
+    private var sessionCalls: Set<String> = []
+    /// Calls whose arguments finished, held by response id until that response completes.
+    private var heldCalls: [String: [OpenAILiveWire.Call]] = [:]
+    private var activeResponseId: String?
     private var history = OpenAIConversationHistory()
     private var resampler = PCMResampler()
 
@@ -522,6 +547,12 @@ public actor OpenAILiveTalk {
         probeOnly = true
     }
 
+    /// Approval needs the final words even when there is nothing new to display.
+    public func startWithTranscripts() async -> AsyncThrowingStream<LiveEvent, any Error> {
+        if continuation == nil { includeTranscripts = true }
+        return start()
+    }
+
     /// Start talking. Dropping, finishing or cancelling the stream closes the socket.
     public func start() -> AsyncThrowingStream<LiveEvent, any Error> {
         let (newStream, continuation) = AsyncThrowingStream<LiveEvent, any Error>.makeStream()
@@ -556,7 +587,14 @@ public actor OpenAILiveTalk {
     /// cancels what is being said first, and WHEN_IDLE waits until no response is running.
     public func answer(id: String, name: String, result: String, when: String = "WHEN_IDLE") {
         guard !closed else { return }
-        reliable(OpenAILiveWire.functionCallOutput(callId: id, output: result))
+        if sessionCalls.contains(id) {
+            reliable(OpenAILiveWire.functionCallOutput(callId: id, output: result),
+                     answer: Answer(name: name, result: result))
+        } else {
+            // The current session never made this call; give the voice the result as a report.
+            reliable(OpenAILiveWire.message(Self.reportText(name: name, result: result)),
+                     answer: Answer(name: name, result: result))
+        }
         switch when.uppercased() {
         case "SILENT":
             break
@@ -568,6 +606,15 @@ public actor OpenAILiveTalk {
         default:
             requestResponse()
         }
+    }
+
+    /// A report for the voice, like the ones LiveTalk sends.
+    private static func reportText(name: String, result: String) -> String {
+        let flat = result
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: .newlines)
+            .joined(separator: " ")
+        return "[From the app, not the owner] " + (name.isEmpty ? flat : "\(name): \(flat)")
     }
 
     /// Ends the stream and stops everything. Nothing reconnects afterwards.
@@ -599,9 +646,9 @@ public actor OpenAILiveTalk {
 
     // MARK: Sending
 
-    private func reliable(_ data: Data, historyRole: String? = nil, historyText: String? = nil) {
+    private func reliable(_ data: Data, historyRole: String? = nil, historyText: String? = nil, answer: Answer? = nil) {
         guard !closed else { return }
-        let item = Outbound(data: data, reliable: true, historyRole: historyRole, historyText: historyText)
+        let item = Outbound(data: data, reliable: true, historyRole: historyRole, historyText: historyText, answer: answer)
         if ready, socket != nil {
             append(item)
         } else if waiting.count < Self.maxWaiting {
@@ -659,7 +706,6 @@ public actor OpenAILiveTalk {
         clientResponsePending = true
         responseSentOnWire = false
         responseOnServer = false
-        responseSpoke = false
         let id = "ask-" + UUID().uuidString
         asking = id
         append(Outbound(data: OpenAILiveWire.responseCreate(id: id), reliable: true, response: true))
@@ -693,12 +739,14 @@ public actor OpenAILiveTalk {
         outbox.removeAll()
         sending = nil
         waiting.removeAll()
+        openAnswers.removeAll()
+        responseAnswers.removeAll()
+        sessionCalls.removeAll()
         pendingResponses = 0
         responseActive = false
         clientResponsePending = false
         responseSentOnWire = false
         responseOnServer = false
-        responseSpoke = false
         let ending = continuation
         continuation = nil
         if let error { ending?.finish(throwing: error) } else { ending?.finish() }
@@ -733,7 +781,11 @@ public actor OpenAILiveTalk {
                 do {
                     try await task.send(.string(String(decoding: item.data, as: UTF8.self)))
                     guard !closed, ready, socket === task else { return }
-                    if item.response { responseSentOnWire = true }
+                    if item.response {
+                        responseSentOnWire = true
+                        if activeResponseId == nil { responseAnswers = openAnswers }
+                    }
+                    if let answer = item.answer { openAnswers.append(answer) }
                     if let role = item.historyRole, let text = item.historyText {
                         history.add(role: role, text: text)
                     }
@@ -828,7 +880,6 @@ public actor OpenAILiveTalk {
         clientResponsePending = false
         responseSentOnWire = false
         responseOnServer = false
-        responseSpoke = false
         responseInterrupted = false
         playingItemId = nil
         playedBytes = 0
@@ -852,15 +903,19 @@ public actor OpenAILiveTalk {
         lengthTimer?.cancel()
         lengthTimer = nil
         if socket === task { keepUnsent(including: sending) }
+        orphanAnswers()
+        orphanSentAnswers()
         if clientResponsePending {
             // A response we asked for was cut off by the lost connection; ask again once ready.
             if responseSentOnWire { requeueResponse() }
             clientResponsePending = false
+        } else if responseActive, responseOnServer, !responseInterrupted, pendingResponses == 0 {
+            // The server began this answer by itself; the new session must answer the owner again.
+            requeueResponse()
         }
         responseActive = false
         responseSentOnWire = false
         responseOnServer = false
-        responseSpoke = false
         stopPump()
         ready = false
         if !closed, !probeOnly { preserveUnfinishedHistory() }
@@ -970,12 +1025,14 @@ public actor OpenAILiveTalk {
                     }
                 case .heardDelta(let itemId, let text):
                     heardItems[itemId, default: ""] += text
-                    emit(.heard(text))
+                    emit(includeTranscripts ? .transcript(itemId: itemId, piece: text, final: nil) : .heard(text))
                 case .heardCompleted(let itemId, let transcript):
                     let accumulated = heardItems[itemId] ?? ""
                     heardItems[itemId] = nil
                     let remaining = Self.remaining(final: transcript, accumulated: accumulated)
-                    if !remaining.isEmpty { emit(.heard(remaining)) }
+                    if includeTranscripts {
+                        emit(.transcript(itemId: itemId, piece: remaining, final: transcript))
+                    } else if !remaining.isEmpty { emit(.heard(remaining)) }
                     let final = transcript.isEmpty ? accumulated : transcript
                     if !final.isEmpty { history.add(role: "user", text: final) }
                 case .saidDelta(let itemId, let text):
@@ -983,7 +1040,6 @@ public actor OpenAILiveTalk {
                     saidItems[itemId, default: ""] += text
                     if !responseInterrupted {
                         emit(.said(text))
-                        responseSpoke = true
                     }
                     markResponseActive()
                 case .saidDone(let itemId, let transcript):
@@ -992,7 +1048,6 @@ public actor OpenAILiveTalk {
                     let remaining = Self.remaining(final: transcript, accumulated: accumulated)
                     if !responseInterrupted, !remaining.isEmpty {
                         emit(.said(remaining))
-                        responseSpoke = true
                     }
                     saidItems[itemId] = transcript.isEmpty ? accumulated : transcript
                     markResponseActive()
@@ -1006,13 +1061,12 @@ public actor OpenAILiveTalk {
                     playedBytes += pcm.count
                     let now = ContinuousClock.now
                     soundEnds = max(now, soundEnds ?? now) + .milliseconds(Self.milliseconds(pcm.count))
-                    responseSpoke = true
                     emit(.sound(pcm))
                 case .itemAdded:
                     markResponseActive()
                 case .speechStarted:
                     let left = soundEnds.map { ContinuousClock.now.duration(to: $0) } ?? .zero
-                    if !responseInterrupted, responseActive && responseSpoke || left > .zero {
+                    if !responseInterrupted, responseOnServer || left > .zero {
                         responseInterrupted = responseActive
                         emit(.interrupted)
                         // Tell OpenAI how much was really heard, so it does not believe the rest was said too.
@@ -1026,28 +1080,43 @@ public actor OpenAILiveTalk {
                         playedBytes = 0
                         soundEnds = nil
                     }
-                case .functionCall(let call):
+                case .functionCall(let call, let responseId):
                     markResponseActive()
-                    emitCall(call)
-                case .responseCreated:
+                    holdCall(call, responseId: responseId)
+                case .responseCreated(let id):
                     markResponseActive()
+                    // A new response means the one before it is over: its held calls must not run now.
+                    activeResponseId = id.isEmpty ? nil : id
+                    heldCalls.removeAll()
                     responseInterrupted = false
-                    responseSpoke = false
                     playingItemId = nil
                     playedBytes = 0
-                case .responseDone(let status, let calls):
-                    // A cancelled or cut-off response can hold half a call; only a finished response is run.
-                    if status == "completed" {
-                        for call in calls where !calledIds.contains(call.callId) {
+                    if !responseSentOnWire { responseAnswers = openAnswers }
+                case .responseDone(let id, let status, let calls):
+                    // A cancelled or cut-off response can hold half a call; only a finished response runs
+                    // the calls held for it, together with those in its final list, each exactly once.
+                    for call in calls where !call.callId.isEmpty { sessionCalls.insert(call.callId) }
+                    let key = id.isEmpty ? (activeResponseId ?? "") : id
+                    var held = heldCalls.removeValue(forKey: key) ?? []
+                    if let orphan = heldCalls.removeValue(forKey: "") { held += orphan }
+                    heldCalls.removeAll()
+                    activeResponseId = nil
+                    // The owner can cut in while a call is being written, before any sound.
+                    if status == "completed", !responseInterrupted {
+                        for call in held + calls where !calledIds.contains(call.callId) {
                             emitCall(call)
                         }
                     }
                     recordAssistantHistory()
+                    if status == "completed" {
+                        let done = Set(responseAnswers.map(\.id))
+                        openAnswers.removeAll { done.contains($0.id) }
+                    }
+                    responseAnswers.removeAll()
                     responseActive = false
                     clientResponsePending = false
                     responseSentOnWire = false
                     responseOnServer = false
-                    responseSpoke = false
                     responseInterrupted = false
                     emit(.turnDone)
                     startNextResponseIfIdle()
@@ -1068,6 +1137,7 @@ public actor OpenAILiveTalk {
         asking = nil
         clientResponsePending = false
         responseSentOnWire = false
+        responseAnswers.removeAll()
         if code == "conversation_already_has_active_response" {
             // The person spoke at the same moment. Ask again when that answer is done.
             responseActive = true
@@ -1090,9 +1160,18 @@ public actor OpenAILiveTalk {
         if !saidOrder.contains(itemId) { saidOrder.append(itemId) }
     }
 
+    private func holdCall(_ call: OpenAILiveWire.Call, responseId: String) {
+        if !call.callId.isEmpty { sessionCalls.insert(call.callId) }
+        let key = responseId.isEmpty ? (activeResponseId ?? "") : responseId
+        // A late call from another response must never run with the one that is active now.
+        if let active = activeResponseId, !active.isEmpty, !key.isEmpty, active != key { return }
+        heldCalls[key, default: []].append(call)
+    }
+
     private func emitCall(_ call: OpenAILiveWire.Call) {
         guard !calledIds.contains(call.callId) else { return }
         calledIds.insert(call.callId)
+        if !call.callId.isEmpty { sessionCalls.insert(call.callId) }
         emit(.call(id: call.callId, name: call.name, arguments: OpenAILiveWire.arguments(call.arguments)))
     }
 
@@ -1103,6 +1182,29 @@ public actor OpenAILiveTalk {
         }
         saidItems.removeAll()
         saidOrder.removeAll()
+    }
+
+    /// Still an answer: until a completed response covers it, a second lost connection does not lose it either.
+    private static func report(of answer: Answer) -> Outbound {
+        Outbound(data: OpenAILiveWire.message(reportText(name: answer.name, result: answer.result)), reliable: true, answer: answer)
+    }
+
+    /// Unsent answers from the lost session become reports for the next one, which never made those calls.
+    private func orphanAnswers() {
+        for index in waiting.indices {
+            guard let answer = waiting[index].answer else { continue }
+            waiting[index] = Self.report(of: answer)
+        }
+    }
+
+    /// Answers that went out on the lost session but had no completed response after them also become
+    /// reports for the new session, once each and in order, before anything queued meanwhile.
+    private func orphanSentAnswers() {
+        let reports = openAnswers.map(Self.report(of:))
+        openAnswers.removeAll()
+        responseAnswers.removeAll()
+        guard !reports.isEmpty else { return }
+        waiting = Array((reports + waiting).prefix(Self.maxWaiting))
     }
 
     private func preserveUnfinishedHistory() {
@@ -1117,10 +1219,15 @@ public actor OpenAILiveTalk {
         responseInterrupted = false
         playingItemId = nil
         playedBytes = 0
+        openAnswers.removeAll()
+        responseAnswers.removeAll()
         heardItems.removeAll()
         saidItems.removeAll()
         saidOrder.removeAll()
         calledIds.removeAll()
+        sessionCalls.removeAll()
+        heldCalls.removeAll()
+        activeResponseId = nil
     }
 
     private func replayRecentConversation() {
@@ -1129,10 +1236,15 @@ public actor OpenAILiveTalk {
         }
     }
 
-    private static func remaining(final: String, accumulated: String) -> String {
+    /// What still has to be sent after a final transcript. When the final text corrects what
+    /// came before, the whole final text is sent again so a refusal can win in the reader.
+    static func remaining(final: String, accumulated: String) -> String {
         if accumulated.isEmpty { return final }
         if final.hasPrefix(accumulated) { return String(final.dropFirst(accumulated.count)) }
-        return ""
+        // Only commas or capitals differ: these words were sent already.
+        func plain(_ text: String) -> [String] { text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init) }
+        if plain(final) == plain(accumulated) { return "" }
+        return " " + final
     }
 
     private func pingLoop(_ task: URLSessionWebSocketTask) async -> AttemptOutcome {
@@ -1177,13 +1289,13 @@ public actor OpenAILiveTalk {
         if setupTimedOut {
             return Failure(reason: "OpenAI did not finish setup within 15 seconds.")
         }
-        var status = delegate.status(for: task) ?? (task.response as? HTTPURLResponse)?.statusCode
+        var status = delegate.refusal(for: task)
         var close = delegate.close(for: task)
         if status == nil && close == nil && !closed && !Task.isCancelled && !isOffline(error) {
             // The close frame and the receive error can arrive on different queues; give the reason a moment.
             for _ in 0..<10 where !closed && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(5))
-                status = delegate.status(for: task) ?? (task.response as? HTTPURLResponse)?.statusCode
+                status = delegate.refusal(for: task)
                 close = delegate.close(for: task)
                 if status != nil || close != nil { break }
             }
@@ -1217,7 +1329,7 @@ public actor OpenAILiveTalk {
         if all.contains("quota") || all.contains("billing") || all.contains("credit") { return true }
         if failure.status == 404 || all.contains("model_not_found") { return true }
         if all.contains("api key") || all.contains("api_key") || all.contains("api-key") || all.contains("invalid_api_key") || all.contains("authentication") || all.contains("unauthorized") { return true }
-        if let status = failure.status, [400, 401, 403].contains(status) { return true }
+        if let status = failure.status, [400, 401, 402, 403].contains(status) { return true }
         if failure.status == 429 || all.contains("rate_limit") || all.contains("rate limit") { return true }
         return false
     }
@@ -1226,7 +1338,7 @@ public actor OpenAILiveTalk {
     private func sentence(for failure: Failure) -> String {
         let reason = redact(failure.reason)
         let lower = (reason + " " + (failure.errorCode ?? "") + " " + (failure.errorType ?? "")).lowercased()
-        if lower.contains("insufficient_quota") || lower.contains("insufficient quota") || lower.contains("quota") || lower.contains("billing") || lower.contains("credit") {
+        if lower.contains("insufficient_quota") || lower.contains("insufficient quota") || lower.contains("quota") || lower.contains("billing") || lower.contains("credit") || failure.status == 402 {
             return "Your OpenAI account has no credit left."
         }
         let modelProblem = lower.contains("model_not_found") || lower.contains("model not found")
@@ -1243,6 +1355,9 @@ public actor OpenAILiveTalk {
         }
         if failure.status == 429 || lower.contains("rate_limit") || lower.contains("rate limit") || lower.contains("too many requests") {
             return "OpenAI's limit is reached for the moment. Try again in a minute."
+        }
+        if let status = failure.status, (500...599).contains(status) {
+            return "OpenAI has a problem right now. Try again in a minute."
         }
         if failure.noConnection {
             return "I can't reach OpenAI right now. Check your internet."

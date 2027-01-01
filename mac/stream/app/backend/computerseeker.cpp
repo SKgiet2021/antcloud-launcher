@@ -1,5 +1,6 @@
 #include "computerseeker.h"
 #include "computermanager.h"
+#include "seconddisplay.h"
 #include <QTimer>
 
 ComputerSeeker::ComputerSeeker(ComputerManager *manager, QString computerName, QObject *parent)
@@ -7,9 +8,12 @@ ComputerSeeker::ComputerSeeker(ComputerManager *manager, QString computerName, Q
       m_TimeoutTimer(new QTimer(this))
 {
     // If we know this computer, send a WOL packet to wake it up in case it is asleep.
-    for (NvComputer * computer: m_ComputerManager->getComputers()) {
-        if (this->matchComputer(computer)) {
-            computer->wake();
+    // The second display only uses the ports its host reports; no wake packets.
+    if (!SecondDisplay::isEnabled()) {
+        for (NvComputer * computer: m_ComputerManager->getComputers()) {
+            if (this->matchComputer(computer)) {
+                computer->wake();
+            }
         }
     }
 
@@ -28,7 +32,11 @@ void ComputerSeeker::start(int timeout)
     // address) and by polling it using mDNS, hopefully one of these methods
     // would find the host
     m_ComputerManager->addNewHostManually(m_ComputerName);
-    m_ComputerManager->startPolling();
+    // The second display has one link. Saved PC addresses can be unreachable
+    // from the Mac, and even an interrupted poll must finish before exit.
+    if (!SecondDisplay::isEnabled()) {
+        m_ComputerManager->startPolling();
+    }
 }
 
 void ComputerSeeker::onComputerUpdated(NvComputer *computer)
@@ -37,7 +45,9 @@ void ComputerSeeker::onComputerUpdated(NvComputer *computer)
         return;
     }
     if (matchComputer(computer) && isOnline(computer)) {
-        m_ComputerManager->stopPollingAsync();
+        if (!SecondDisplay::isEnabled()) {
+            m_ComputerManager->stopPollingAsync();
+        }
         m_TimeoutTimer->stop();
         emit computerFound(computer);
     }
@@ -46,6 +56,11 @@ void ComputerSeeker::onComputerUpdated(NvComputer *computer)
 bool ComputerSeeker::matchComputer(NvComputer *computer) const
 {
     QString value = m_ComputerName.toLower();
+
+    if (SecondDisplay::isEnabled()) {
+        return computer->activeAddress.toString().toLower() == value ||
+                computer->activeAddress.address().toLower() == value;
+    }
 
     if (computer->name.toLower() == value || computer->uuid.toLower() == value) {
         return true;
@@ -68,6 +83,8 @@ bool ComputerSeeker::isOnline(NvComputer *computer) const
 void ComputerSeeker::onTimeout()
 {
     m_TimeoutTimer->stop();
-    m_ComputerManager->stopPollingAsync();
+    if (!SecondDisplay::isEnabled()) {
+        m_ComputerManager->stopPollingAsync();
+    }
     emit errorTimeout();
 }

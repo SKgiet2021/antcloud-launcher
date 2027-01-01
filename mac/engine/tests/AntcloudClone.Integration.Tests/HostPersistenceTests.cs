@@ -51,6 +51,20 @@ public sealed class SettingsStoreRegressionTests : IDisposable
     }
 
     [Fact]
+    public void Every_stream_setting_survives_the_store()
+    {
+        // The store copies the settings one by one: a forgotten one goes back to its default at once.
+        var value = new UiStreamSettings();
+        var switches = typeof(UiStreamSettings).GetProperties()
+            .Where(p => p is { CanWrite: true, CanRead: true } && p.PropertyType == typeof(bool)).ToArray();
+        var before = switches.ToDictionary(p => p.Name, p => (bool)p.GetValue(value)!);
+        foreach (var p in switches) p.SetValue(value, !before[p.Name]);
+        var clone = typeof(HostSettingsStore).GetMethod("Clone", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var copy = clone.Invoke(null, [value])!;
+        Assert.Empty(switches.Where(p => (bool)p.GetValue(copy)! == before[p.Name]).Select(p => p.Name));
+    }
+
+    [Fact]
     public void Review_a_saved_PC_address_is_private_even_after_an_upgrade()
     {
         if (OperatingSystem.IsWindows()) return;
@@ -389,6 +403,76 @@ public sealed class HistoryStoreRegressionTests : IDisposable
     private string PathFor() => Path.Combine(_directory, "history.json");
 
     [Fact]
+    public void A_failed_save_or_restore_keeps_the_checkpoint_until_the_history_can_be_written()
+    {
+        var path = PathFor();
+        var store = new HostSessionHistoryStore(path);
+        store.SaveRunning(new UiSessionRecord { Id = "first", Minutes = 5 });
+        Directory.CreateDirectory(path); // Only the final rename fails.
+        try
+        {
+            store.Add(new UiSessionRecord { Id = "first", Minutes = 6 });
+            Assert.True(File.Exists(path + ".running"));
+            var retry = new HostSessionHistoryStore(path);
+            Assert.Equal("first", Assert.Single(retry.Snapshot()).Id);
+            retry.SaveRunning(new UiSessionRecord { Id = "next" });
+            Assert.True(File.Exists(path + ".running"));
+        }
+        finally
+        {
+            Directory.Delete(path);
+        }
+
+        Assert.Equal("first", Assert.Single(new HostSessionHistoryStore(path).Snapshot()).Id);
+        Assert.False(File.Exists(path + ".running"));
+        Assert.Equal("first", Assert.Single(new HostSessionHistoryStore(path).Snapshot()).Id);
+    }
+
+    [Fact]
+    public void Flush_saves_the_history_once_the_disk_works_again()
+    {
+        var path = PathFor();
+        var store = new HostSessionHistoryStore(path);
+        store.SaveRunning(new UiSessionRecord { Id = "first", Minutes = 5 });
+        Directory.CreateDirectory(path); // Only the final rename fails.
+        try
+        {
+            store.Add(new UiSessionRecord { Id = "first", Minutes = 6 });
+            Assert.True(File.Exists(path + ".running"));
+            store.Flush();
+            Assert.True(File.Exists(path + ".running"));
+        }
+        finally
+        {
+            Directory.Delete(path);
+        }
+
+        store.Flush();
+
+        Assert.False(File.Exists(path + ".running"));
+        var saved = Assert.Single(new HostSessionHistoryStore(path).Snapshot());
+        Assert.Equal(("first", 6), (saved.Id, saved.Minutes));
+    }
+
+    [Fact]
+    public void Held_spans_survive_a_checkpoint_and_old_records_without_them_still_load()
+    {
+        var path = PathFor();
+        File.WriteAllText(path, """[{"id":"old","held":5}]""");
+        var start = new DateTimeOffset(2026, 12, 22, 23, 30, 0, TimeSpan.Zero);
+        var span = new UiHeldSpan(start, start.AddMinutes(30));
+        new HostSessionHistoryStore(path).SaveRunning(new UiSessionRecord
+        {
+            Id = "new", Start = start.ToString("O"), Minutes = 90, Held = 30, HeldSpans = [span]
+        });
+
+        var records = new HostSessionHistoryStore(path).Snapshot();
+        Assert.Equal(span, Assert.Single(records[0].HeldSpans!));
+        Assert.Null(records[1].HeldSpans);
+        Assert.Equal(span, Assert.Single(new HostSessionHistoryStore(path).Snapshot()[0].HeldSpans!));
+    }
+
+    [Fact]
     public void A_session_that_never_ended_properly_is_in_the_history_after_the_next_start()
     {
         var path = PathFor();
@@ -565,6 +649,12 @@ public sealed class HistoryStoreRegressionTests : IDisposable
         if (type == typeof(bool))
         {
             return true;
+        }
+
+        if (type == typeof(UiHeldSpan[]))
+        {
+            var start = DateTimeOffset.UnixEpoch.AddMinutes(index);
+            return new[] { new UiHeldSpan(start, start.AddMinutes(5)) };
         }
 
         if (type == typeof(UiSessionSettings))

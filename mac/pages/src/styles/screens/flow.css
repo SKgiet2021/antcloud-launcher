@@ -397,6 +397,9 @@
 }
 .stream-left .second-display {
   align-items: flex-start;
+}
+/* Only the plain button moves out, so that its words line up. Text and the pairing card would be cut off. */
+.stream-left .second-display .sd-card > .btn-ghost {
   margin-left: -10px;
 }
 .ka-picture {

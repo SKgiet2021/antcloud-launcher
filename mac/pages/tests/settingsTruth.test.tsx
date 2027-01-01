@@ -539,6 +539,8 @@ describe("logs feedback and copy", () => {
       </MemoryRouter>,
     );
 
+    expect(document.body.textContent).toContain("1 of 1 line");
+
     clipboardWrite.mockResolvedValueOnce(undefined);
     await clickButton("Copy");
     expect(clipboardWrite).toHaveBeenCalledWith(expect.stringContaining("session ready"));

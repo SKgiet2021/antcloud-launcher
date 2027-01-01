@@ -54,8 +54,16 @@ public enum Instant {
         return nil
     }
 
+    /// A letter can type into a private field or answer a dialog.
+    public static func checkedKey(_ step: Step) -> KeyPress? {
+        guard case .press(let keys) = step.move else { return nil }
+        if AgentOwner.protectedKey(keys) != nil || keys.key == "enter" || keys.key == "space" { return keys }
+        return keys.modifiers.contains("alt") && keys.key.count == 1 ? keys : nil
+    }
+
     /// Does it at once. Only what `step` can return.
     public static func run(_ step: Step, on pc: any PC) async throws {
+        guard checkedKey(step) == nil else { throw PilotError.cant("That needs a look at the screen first.") }
         switch step.move {
         case .press(let keys): try await pc.press(keys)
         case .scroll(let point, let down, let notches): try await pc.scroll(at: point, down: down, notches: notches)

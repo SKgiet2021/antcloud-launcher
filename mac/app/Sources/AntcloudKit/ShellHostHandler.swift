@@ -9,10 +9,15 @@ public struct ShellHostHandler: HostMethodHandler {
         self.service = service
     }
 
-    /// Web pages over https, and the support address. Nothing else, so a bad
-    /// link can never open a file or another app.
+    /// The programs with a page of their own that the private link brings to this Mac
+    /// ("Use my PC's graphics card"), the same ports as in mac/link/share_ports.go.
+    private nonisolated static let sharedPages: Set<Int> = [8188, 28188, 7860, 27860, 8888, 28888]
+
+    /// Web pages over https, the support address, and the pages of the PC's own AI programs.
+    /// Nothing else, so a bad link can never open a file or another app.
     public nonisolated static func isAllowed(_ url: URL) -> Bool {
         if url.absoluteString == "mailto:support@antcloud.co" { return true }
+        if let port = url.port, sharedPages.contains(port), url.absoluteString == "http://127.0.0.1:\(port)" { return true }
         return url.scheme?.lowercased() == "https" && !(url.host ?? "").isEmpty
     }
 

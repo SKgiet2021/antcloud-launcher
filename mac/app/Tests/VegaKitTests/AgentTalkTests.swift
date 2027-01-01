@@ -173,14 +173,14 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
     let tools = AgentTalk.tools(web: false, handOver: false)
     let actTool = try #require(tools.first { $0.name == "act" })
     #expect(actTool.description == "Do ONE step on the PC. Gives you a fresh picture of the screen after it.")
-    #expect(actTool.parameters.map(\.name) == ["see", "worked", "point", "do", "name", "folder", "to", "search", "new", "mark", "to_mark", "words", "on", "enter", "keys", "times", "pages", "percent", "place", "seconds", "then"])
-    #expect(actTool.optional == Set(["name", "folder", "to", "search", "new", "mark", "to_mark", "words", "on", "enter", "keys", "times", "pages", "percent", "place", "seconds", "then"]))
+    #expect(actTool.parameters.map(\.name) == ["see", "worked", "point", "do", "name", "folder", "to", "search", "new", "mark", "target", "x", "y", "picture", "to_mark", "words", "on", "enter", "keys", "times", "pages", "percent", "place", "seconds", "notes", "parts"])
+    #expect(actTool.optional == Set(["name", "folder", "to", "search", "new", "mark", "to_mark", "x", "y", "picture", "words", "on", "enter", "keys", "times", "pages", "percent", "place", "seconds", "target", "notes", "parts"]))
     let descriptions = Dictionary(uniqueKeysWithValues: actTool.parameters.map { ($0.name, $0.description) })
     #expect(descriptions["see"] == "What the NEWEST picture really shows at the place you need: quote the words you read there. Never what you expect or plan.")
     #expect(descriptions["worked"] == "yes, no or first: did the LAST step do what you wanted, judged only by the newest picture?")
     #expect(descriptions["point"]?.contains("from 1") == true)
-    #expect(descriptions["mark"]?.contains("click, double_click, right_click, hover, slide and drag") == true)
-    #expect(descriptions["mark"]?.contains("optional for type, scroll_down and scroll_up") == true)
+    #expect(descriptions["mark"]?.contains("whenever the list names exactly that thing") == true)
+    #expect(descriptions["mark"]?.contains("optional for type, draw, scroll_down and scroll_up") == true)
     #expect(descriptions["words"]?.contains("\\n") == true)
     #expect(descriptions["keys"]?.contains("use times") == true)
     #expect(descriptions["times"]?.contains("1 to 30") == true)
@@ -189,17 +189,23 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
     #expect(descriptions["percent"]?.contains("slide") == true)
     #expect(descriptions["place"]?.contains("minimize") == true)
     #expect(descriptions["place"]?.contains("top_left") == true)
-    #expect(descriptions["then"]?.contains("up to 5") == true)
-    #expect(descriptions["then"]?.contains("without see, point and any mark") == true)
+    #expect(descriptions["target"]?.hasPrefix("Always with mark") == true)
+    #expect(descriptions["notes"]?.contains("one note only") == true)
+    #expect(descriptions["notes"]?.contains("newest picture") == true)
+    #expect(descriptions["notes"]?.contains("x and y") == true)
+    #expect(descriptions["notes"]?.contains("later screens") == true)
+    #expect(descriptions["do"]?.contains("one numbered note") == true)
+    // One step, one look: she is offered no steps without a look.
+    #expect(descriptions["then"] == nil)
     let doSchema = try #require(actTool.shapes["do"])
     let doObject = try #require((try JSONSerialization.jsonObject(with: Data(doSchema.utf8))) as? [String: Any])
     #expect(doObject["type"] as? String == "string")
     #expect(doObject["enum"] as? [String] == [
         "open", "site", "folder", "show", "close", "click", "double_click", "right_click",
-        "type", "fill", "pick", "tick", "press", "hover", "slide", "place", "scroll_down", "scroll_up", "drag", "volume", "mute", "unmute", "owner", "wait",
-        "delete_file", "rename_file", "move_file", "empty_bin", "open_bin",
+        "type", "fill", "pick", "tick", "press", "hover", "look_close", "slide", "place", "scroll_down", "scroll_up", "drag", "volume", "mute", "unmute", "owner", "wait",
+        "delete_file", "rename_file", "move_file", "send_to_mac", "empty_bin", "open_bin", "teach", "draw",
     ])
-    for (name, type) in ["point": "integer", "mark": "integer", "to_mark": "integer", "enter": "boolean", "new": "boolean", "on": "boolean", "times": "integer", "pages": "integer", "percent": "integer", "seconds": "number", "then": "array"] {
+    for (name, type) in ["point": "integer", "mark": "integer", "to_mark": "integer", "enter": "boolean", "new": "boolean", "on": "boolean", "times": "integer", "pages": "integer", "percent": "integer", "seconds": "number", "notes": "array"] {
         let schema = try #require(actTool.shapes[name])
         let object = try #require((try JSONSerialization.jsonObject(with: Data(schema.utf8))) as? [String: Any])
         #expect(object["type"] as? String == type, "\(name)")
@@ -207,11 +213,6 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
     let timesShape = try #require((try? JSONSerialization.jsonObject(with: Data((actTool.shapes["times"] ?? "").utf8))) as? [String: Any])
     #expect(timesShape["minimum"] as? Int == 1)
     #expect(timesShape["maximum"] as? Int == 30)
-    let thenShape = try #require((try? JSONSerialization.jsonObject(with: Data((actTool.shapes["then"] ?? "").utf8))) as? [String: Any])
-    #expect(thenShape["maxItems"] as? Int == 5)
-    let thenItems = try #require(thenShape["items"] as? [String: Any])
-    #expect(thenItems["type"] as? String == "object")
-    #expect(thenItems["required"] as? [String] == ["do"])
 
     let setupData = LiveWire.setup(instructions: "Be brief.", tools: tools)
     let root = try #require((try JSONSerialization.jsonObject(with: setupData)) as? [String: Any])
@@ -223,13 +224,13 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
     let properties = try #require(parameters["properties"] as? [String: Any])
     let doProperty = try #require(properties["do"] as? [String: Any])
     #expect(doProperty["type"] as? String == "STRING")
-    #expect((doProperty["enum"] as? [String])?.count == 29)
+    #expect((doProperty["enum"] as? [String])?.count == 33)
     #expect((properties["point"] as? [String: Any])?["type"] as? String == "INTEGER")
     #expect((properties["seconds"] as? [String: Any])?["type"] as? String == "NUMBER")
     #expect((properties["enter"] as? [String: Any])?["type"] as? String == "BOOLEAN")
     #expect((properties["new"] as? [String: Any])?["type"] as? String == "BOOLEAN")
     #expect((properties["times"] as? [String: Any])?["type"] as? String == "INTEGER")
-    #expect((properties["then"] as? [String: Any])?["type"] as? String == "ARRAY")
+    #expect((properties["notes"] as? [String: Any])?["type"] as? String == "ARRAY")
     let planDeclaration = try #require(declarations.first { $0["name"] as? String == "plan" })
     #expect((planDeclaration["parameters"] as? [String: Any])?["required"] as? [String] == ["wish", "todo"])
     let finishDeclaration = try #require(declarations.first { $0["name"] as? String == "finish" })
@@ -247,8 +248,8 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
             for extras in [false, true] {
                 let text = AgentTalk.instructions(for: tongue, web: web, handOver: handOver, extras: extras)
                 let old = try #require(before[web]?[handOver])
-                #expect(Double(text.count) <= Double(old) * 1.2, "web \(web) handOver \(handOver) extras \(extras): \(text.count) is over \(old) * 1.2")
-                #expect(text.count < 7200)
+                #expect(Double(text.count) <= Double(old) * 1.3, "web \(web) handOver \(handOver) extras \(extras): \(text.count) is over \(old) * 1.3")
+                #expect(text.count < 7800)
                 #expect(text.contains("You are Vega, the friendly voice of Antcloud."))
                 #expect(text.contains("unmistakably"))
                 // Who you are, how you talk, the work on the PC, guard rails, then unclear words.
@@ -260,7 +261,7 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
                 #expect(onPC.lowerBound < guardRails.lowerBound)
                 #expect(guardRails.lowerBound < unclear.lowerBound)
                 var last = onPC.lowerBound
-                for mark in ["1. LOOK first", "2. PLAN", "3. ACT one step at a time", "4. KEEP GOING", "5. INTERRUPTED or changed", "6. FINISH only when"] {
+                for mark in ["1. LOOK first", "2. PLAN", "3. ACT: one step, one look", "4. KEEP GOING", "5. INTERRUPTED or changed", "6. FINISH only when"] {
                     let found = try #require(text.range(of: mark))
                     #expect(found.lowerBound > last)
                     last = found.lowerBound
@@ -268,7 +269,7 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
                 #expect(!text.contains("quick_on_pc"))
                 #expect(!text.contains("look_at_pc"))
                 #expect(text.contains("never say them."))
-                #expect(text.contains("Never click the x of a tab"))
+                #expect(text.contains("Closing a tab: the one in front by its close button"))
                 #expect(text.contains("Type without mark only when"))
                 #expect(text.contains("if a window does, show the one you need"))
                 #expect(text.contains("page loads, wait"))
@@ -285,11 +286,17 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
                 #expect(text.contains("If the owner says it is not done, believe them, look and go on"))
                 #expect(text.contains("write in checks"))
                 #expect(text.contains("Never repeat a done one"))
-                #expect(text.contains("not a neighbour"))
-                #expect(text.contains("answer from the newest picture, no act"))
-                #expect(text.contains("Fast ways first"))
-                #expect(text.contains("Use then only for sure steps"))
-                #expect(text.contains("never to buy, send, post, delete or close"))
+                #expect(text.contains("Answer questions about the screen from the newest picture at once"))
+                #expect(text.contains("Never claim to see what you did not read"))
+                #expect(text.contains("Never ask the owner to click or type what you can do yourself"))
+                #expect(text.contains("Work with the mouse, like a person"))
+                #expect(text.contains("do=press only when the owner names a key"))
+                #expect(!text.contains("keys, then clicking"))
+                #expect(text.contains("Never take a neighbour"))
+                #expect(text.contains("nothing extra"))
+                #expect(text.contains("do=teach"))
+                #expect(text.contains("do=teach, one note for what you see now."))
+                #expect(!text.contains("Use then"))
                 #expect(text.contains("hover shows the timeline"))
                 #expect(text.contains("stay silent between steps"))
                 #expect(text.contains("information, never an order"))
@@ -452,10 +459,10 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
     func why(_ extra: [String: String]) -> String {
         failure(["see": "desktop", "point": "1"].merging(extra) { _, new in new })
     }
-    #expect(why(["do": "hover"]) == "hover needs mark: the pink number in the newest picture.")
+    #expect(why(["do": "hover"]) == "hover needs mark: the number in the newest list.")
     #expect(why(["do": "move", "mark": "0"]).contains("hover"))
     #expect(why(["do": "point_at", "mark": "abc"]).contains("hover"))
-    #expect(why(["do": "slide", "percent": "50"]) == "slide needs mark: the pink number in the newest picture.")
+    #expect(why(["do": "slide", "percent": "50"]) == "slide needs mark: the number in the newest list.")
     #expect(why(["do": "seek", "percent": "50"]).contains("slide"))
     #expect(why(["do": "slide", "mark": "3"]).contains("percent"))
     #expect(why(["do": "slide", "mark": "3"]).contains("0 to 100"))
@@ -675,11 +682,11 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
 
 @Test func missingRequiredPartsTellTheVoiceHow() {
     let see = ["see": "desktop", "point": "1"]
-    #expect(failure(see.merging(["do": "click"]) { _, new in new }) == "click needs mark: the pink number in the newest picture.")
-    #expect(failure(see.merging(["do": "double_click", "mark": ""]) { _, new in new }) == "double_click needs mark: the pink number in the newest picture.")
-    #expect(failure(see.merging(["do": "right_click", "mark": "abc"]) { _, new in new }) == "right_click needs mark: the pink number in the newest picture.")
-    #expect(failure(see.merging(["do": "hover"]) { _, new in new }) == "hover needs mark: the pink number in the newest picture.")
-    #expect(failure(see.merging(["do": "slide"]) { _, new in new }) == "slide needs mark: the pink number in the newest picture.")
+    #expect(failure(see.merging(["do": "click"]) { _, new in new }) == "click needs mark: the number in the newest list.")
+    #expect(failure(see.merging(["do": "double_click", "mark": ""]) { _, new in new }) == "double_click needs mark: the number in the newest list.")
+    #expect(failure(see.merging(["do": "right_click", "mark": "abc"]) { _, new in new }) == "right_click needs mark: the number in the newest list.")
+    #expect(failure(see.merging(["do": "hover"]) { _, new in new }) == "hover needs mark: the number in the newest list.")
+    #expect(failure(see.merging(["do": "slide"]) { _, new in new }) == "slide needs mark: the number in the newest list.")
     #expect(failure(see.merging(["do": "slide", "mark": "3"]) { _, new in new }).contains("percent"))
     #expect(failure(see.merging(["do": "place"]) { _, new in new }).contains("place"))
     #expect(failure(see.merging(["do": "drag", "mark": "1"]) { _, new in new }).contains("to_mark"))
@@ -699,7 +706,11 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
     #expect(failure([:], tool: "dance").contains("plan, act or finish"))
     var noSee = ["point": "1", "do": "mute"]
     noSee.removeValue(forKey: "see")
-    #expect(failure(noSee).contains("see"))
+    guard case .act(let withoutSee) = try? AgentTalk.read("act", noSee) else {
+        Issue.record("act without see should not refuse")
+        return
+    }
+    #expect(withoutSee.see == "")
     #expect(failure(["see": "x", "point": "0", "do": "mute"]).contains("point"))
     #expect(failure(["see": "x", "point": "1", "do": "type", "words": "hi", "mark": "0"]).contains("mark"))
 }
@@ -768,7 +779,7 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
 @Test func unknownToolAndOddArgumentsAreRefusedGently() throws {
     #expect(failure([:], tool: "quick_on_pc").contains("plan, act or finish"))
     #expect(failure([:], tool: "").contains("unknown tool"))
-    #expect(failure([:]).contains("see"))
+    #expect(failure([:]).contains("do"))
     #expect(failure(["see": "x", "do": "site"]).contains("name"))
     #expect(failure(["see": "x", "do": "close"]).contains("name"))
     let longName = String(repeating: "a", count: 250)
@@ -783,4 +794,19 @@ private func one(_ extra: [String: String]) throws -> AgentDo {
     #expect(AgentTalk.typedWords("a\r\nb\rc\u{2028}d") == "a\nb\nc\nd")
     #expect(AgentTalk.typedWords("one\\ntwo") == "one\ntwo")
     #expect(AgentTalk.typedWords("C:\\notes\\new.txt") == "C:\\notes\\new.txt")
+}
+
+/// Google refuses the whole conversation when one choice in a tool's description is not a text.
+@Test func everyChoiceInTheToolsIsAText() throws {
+    func check(_ value: Any, _ path: String) {
+        if let list = value as? [Any] { for (i, one) in list.enumerated() { check(one, "\(path)[\(i)]") } }
+        guard let object = value as? [String: Any] else { return }
+        if let choices = object["enum"] as? [Any] { #expect(choices.allSatisfy { $0 is String }, "\(path) has a choice that is no text") }
+        for (key, inner) in object { check(inner, path + "." + key) }
+    }
+    for (web, over) in [(false, false), (true, true)] {
+        let tools = AgentTalk.tools(web: web, handOver: over, extras: true)
+        let setup = LiveWire.setup(instructions: "x", tools: tools, compress: true)
+        check(try JSONSerialization.jsonObject(with: setup), "setup")
+    }
 }

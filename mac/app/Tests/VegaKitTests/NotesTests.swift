@@ -5,7 +5,9 @@ import Testing
 @testable import VegaKit
 
 private func folder() -> URL {
-    FileManager.default.temporaryDirectory.appendingPathComponent("notes-\(UUID().uuidString)", isDirectory: true)
+    let base = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0) }
+        ?? FileManager.default.temporaryDirectory
+    return base.appendingPathComponent("notes-\(UUID().uuidString)", isDirectory: true)
 }
 
 private func permissions(_ path: String) throws -> Int? {
@@ -112,8 +114,102 @@ private func permissions(_ path: String) throws -> Int? {
     #expect(Notes.privateWords("card number"))
     #expect(Notes.privateWords("a login code"))
     #expect(Notes.privateWords("anna@example.com"))
+    #expect(Notes.privateWords("Enter OTP 4821"))
+    #expect(Notes.privateWords("Enter the TOTP"))
+    #expect(Notes.privateWords("2FA 4821"))
+    #expect(Notes.privateWords("MFA 4821"))
+    #expect(Notes.privateWords("one-time 4821"))
+    #expect(Notes.privateWords("CVV 123"))
+    #expect(Notes.privateWords("CVC 123"))
+    #expect(Notes.privateWords("passcode 4821"))
     #expect(!Notes.privateWords("Turn on night light"))
     #expect(!Notes.privateWords("spin the wheel"))
+    #expect(!Notes.privateWords("open VS Code"))
+    #expect(!Notes.privateWords("Pin the folder"))
+    #expect(!Notes.privateWords("graphics card"))
+    #expect(!Notes.privateWords("open Explorer, then pin the folder"))
+    #expect(Notes.privateWords("My PIN"))
+    #expect(Notes.privateWords("open VS Code and type the code"))
+}
+
+@Test func notesTellOppositesAndNegationApart() throws {
+    let place = folder(), file = place.appendingPathComponent("notes.json")
+    defer { try? FileManager.default.removeItem(at: place) }
+    let notes = Notes(file: file)
+    notes.keep(task: "Turn on night light", steps: ["click \"Turn on now\""])
+    #expect(notes.find("Turn off night light") == nil)
+    #expect(notes.find("Do not turn on night light") == nil)
+    #expect(notes.find("Never turn on night light") == nil)
+    #expect(notes.find("Turn on night light without delay") == nil)
+    #expect(notes.find("Don’t turn on night light") == nil)
+    #expect(notes.find("Turn on night light") != nil)
+    notes.keep(task: "Turn off night light", steps: ["click \"Turn off\""])
+    #expect(notes.find("Turn on night light")?.contains("Turn on now") == true)
+    #expect(notes.find("Turn off night light")?.contains("Turn off") == true)
+    notes.keep(task: "Open the mail and close the browser", steps: ["click \"Mail\""])
+    #expect(notes.find("Open the mail and close the browser")?.contains("Mail") == true)
+
+    let pairs = [("Open the folder", "Close the folder"), ("Install Steam", "Uninstall Steam"),
+                 ("Start the music", "Stop the music"), ("Mute the sound", "Unmute the sound"),
+                 ("Show hidden files", "Hide hidden files"), ("Connect to Wi-Fi", "Disconnect from Wi-Fi"),
+                 ("Add a printer", "Remove a printer"), ("Lock the PC", "Unlock the PC"),
+                 ("Make the text bigger", "Make the text smaller"), ("Make the sound louder", "Make the sound quieter")]
+    for (left, right) in pairs {
+        let one = folder()
+        defer { try? FileManager.default.removeItem(at: one) }
+        let store = Notes(file: one.appendingPathComponent("notes.json"))
+        store.keep(task: left, steps: ["click \"Go\""])
+        #expect(store.find(right) == nil, "\(left) vs \(right)")
+    }
+
+    // Notes saved before today still load and follow the same rule.
+    let oldPlace = folder(), oldFile = oldPlace.appendingPathComponent("notes.json")
+    defer { try? FileManager.default.removeItem(at: oldPlace) }
+    try FileManager.default.createDirectory(at: oldPlace, withIntermediateDirectories: true)
+    let json = #"{"notes":[{"task":"Turn on night light","steps":["click \"Turn on now\""],"used":1}]}"#
+    try Data(json.utf8).write(to: oldFile)
+    let old = Notes(file: oldFile)
+    #expect(old.find("Turn on night light") != nil)
+    #expect(old.find("Turn off night light") == nil)
+}
+
+@Test func forgetAndKeepDoNotBringForgottenNotesBack() throws {
+    let place = folder(), file = place.appendingPathComponent("notes.json")
+    let templatePlace = folder(), template = templatePlace.appendingPathComponent("notes.json")
+    defer {
+        try? FileManager.default.removeItem(at: place)
+        try? FileManager.default.removeItem(at: templatePlace)
+    }
+    let filler = Notes(file: template)
+    for i in 0..<80 {
+        let task = "Task word\(i)x " + String(repeating: "a", count: 400)
+        filler.keep(task: task, steps: (1...8).map { "click \"Step \(i)-\($0)\" " + String(repeating: "b", count: 80) })
+    }
+    let manager = FileManager.default
+    try manager.createDirectory(at: place, withIntermediateDirectories: true)
+    for round in 0..<60 {
+        try? manager.removeItem(at: file)
+        try manager.copyItem(at: template, to: file)
+        let notes = Notes(file: file)
+        let target = "Turn on lamp round\(round)x"
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            notes.keep(task: target, steps: ["click \"On\""])
+            group.leave()
+        }
+        if round % 3 == 1 { usleep(20) }
+        group.enter()
+        DispatchQueue.global().async {
+            _ = try? notes.forget()
+            group.leave()
+        }
+        group.wait()
+        let inMemory = notes.find(target) != nil
+        let onDisk = Notes(file: file).find(target) != nil
+        #expect(inMemory == onDisk, "round \(round)")
+        if inMemory != onDisk { break }
+    }
 }
 
 @Test func stepLinesHaveNoTypedTextOrCoordinates() {
@@ -134,6 +230,30 @@ private func permissions(_ path: String) throws -> Int? {
     // A hover and a repeat: the repeated step is written once.
     let hover = Step(say: "", move: .hover(CGPoint(x: 0.2, y: 0.2), on: "Shape"), risk: nil, note: nil)
     #expect(Notes.lines(for: [insert, insert, hover]) == ["click \"Insert\"", "hover \"Shape\""])
+}
+
+@Test func aNoteOfAJobWithPressStepsGivesNoPressLines() throws {
+    let place = folder(), file = place.appendingPathComponent("notes.json")
+    defer { try? FileManager.default.removeItem(at: place) }
+    let actions: [AgentDo] = [
+        .press(KeyPress("ctrl+s")!, times: 1),
+        .click(mark: 3, double: false, right: false),
+        .press(KeyPress("enter")!, times: 1),
+        .type("hi", mark: nil, enter: true),
+    ]
+    #expect(Notes.lines(for: actions, marks: [3: "Save"]) == ["click \"Save\"", "press enter", "type the text and press enter"])
+    #expect(Notes.lines(for: [.press(KeyPress("ctrl+s")!, times: 1)]) == [])
+    #expect(Notes.lines(for: [.press(KeyPress("space")!, times: 2)]) == [])
+
+    // Older stored notes are cleaned when read back into a hint.
+    let notes = Notes(file: file)
+    notes.keep(task: "Turn on night light", steps: ["press ctrl+s", "click \"Turn on now\"", "press enter"])
+    let found = try #require(notes.find("Turn on night light"))
+    #expect(!found.contains("press ctrl+s"))
+    #expect(found.contains("click \"Turn on now\""))
+    #expect(found.contains("press enter"))
+    notes.keep(task: "Open calculator", steps: ["press ctrl+s"])
+    #expect(notes.find("Open calculator") == nil)
 }
 
 // MARK: Pilot with notes
@@ -224,7 +344,8 @@ private func run(_ task: String, lines: [String], notes: Notes? = nil, images: [
     limits.steps = 8
     limits.notes = notes
     let task = "Turn on night light"
-    let lines = [savePress, spacePress, doneLine]
+    let click = #"{"say":"Click the switch here","do":"click","x":1200,"y":680}"#
+    let lines = [click, savePress, spacePress, doneLine]
 
     let first = TestBrain(lines)
     let end = try await Pilot(pc: TestPC(pages()), brain: first, limits: limits)
@@ -239,8 +360,9 @@ private func run(_ task: String, lines: [String], notes: Notes? = nil, images: [
         .run(task, on: { _ in }, approve: { _, _ in true }, answer: { _ in nil })
     #expect(again == .done("Ready"))
     #expect(second.asked.first?.contains("You did a similar task before and it worked like this") == true)
-    #expect(second.asked.first?.contains("press ctrl+s") == true)
-    #expect(second.asked.first?.contains("press space") == true)
+    #expect(second.asked.first?.contains("Click the switch here") == true)
+    #expect(second.asked.first?.contains("press ctrl+s") == false)
+    #expect(second.asked.first?.contains("press space") == false)
 
     // Without notes nothing is shown.
     let plain = TestBrain(lines)

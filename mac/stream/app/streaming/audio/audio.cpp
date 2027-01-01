@@ -1,4 +1,5 @@
 #include "../session.h"
+#include "backend/seconddisplay.h"
 #include "renderers/renderer.h"
 #ifdef Q_OS_DARWIN
 #include "streaming/macrecorder.h"
@@ -27,6 +28,11 @@
 
 IAudioRenderer* Session::createAudioRenderer(const POPUS_MULTISTREAM_CONFIGURATION opusConfig)
 {
+    if (SecondDisplay::isEnabled()) {
+        // No sound in the second display: never open an audio device.
+        return nullptr;
+    }
+
     // Handle explicit ML_AUDIO setting and fail if the requested backend fails
     QString mlAudio = qgetenv("ML_AUDIO").toLower();
     if (mlAudio == "sdl") {
@@ -70,6 +76,9 @@ IAudioRenderer* Session::createAudioRenderer(const POPUS_MULTISTREAM_CONFIGURATI
 
 bool Session::initializeAudioRenderer()
 {
+    if (SecondDisplay::isEnabled()) {
+        return false;
+    }
     int error;
 
     SDL_assert(m_OriginalAudioConfig.channelCount > 0);
@@ -112,6 +121,9 @@ bool Session::initializeAudioRenderer()
 
 int Session::getAudioRendererCapabilities(int audioConfiguration)
 {
+    if (SecondDisplay::isEnabled()) {
+        return 0;
+    }
     // Build a fake OPUS_MULTISTREAM_CONFIGURATION to give
     // the renderer the channel count and sample rate.
     OPUS_MULTISTREAM_CONFIGURATION opusConfig = {};
@@ -133,6 +145,9 @@ int Session::getAudioRendererCapabilities(int audioConfiguration)
 
 bool Session::testAudio(int audioConfiguration)
 {
+    if (SecondDisplay::isEnabled()) {
+        return true;
+    }
     // Build a fake OPUS_MULTISTREAM_CONFIGURATION to give
     // the renderer the channel count and sample rate.
     OPUS_MULTISTREAM_CONFIGURATION opusConfig = {};
@@ -154,6 +169,9 @@ int Session::arInit(int /* audioConfiguration */,
                     const POPUS_MULTISTREAM_CONFIGURATION opusConfig,
                     void* /* arContext */, int /* arFlags */)
 {
+    if (SecondDisplay::isEnabled()) {
+        return 0;
+    }
     SDL_memcpy(&s_ActiveSession->m_OriginalAudioConfig, opusConfig, sizeof(*opusConfig));
     s_ActiveSession->initializeAudioRenderer();
     return 0;
@@ -161,6 +179,9 @@ int Session::arInit(int /* audioConfiguration */,
 
 void Session::arCleanup()
 {
+    if (SecondDisplay::isEnabled()) {
+        return;
+    }
     delete s_ActiveSession->m_AudioRenderer;
     s_ActiveSession->m_AudioRenderer = nullptr;
 
@@ -170,6 +191,9 @@ void Session::arCleanup()
 
 void Session::arDecodeAndPlaySample(char* sampleData, int sampleLength)
 {
+    if (SecondDisplay::isEnabled()) {
+        return;
+    }
     int samplesDecoded;
 
 #ifndef STEAM_LINK

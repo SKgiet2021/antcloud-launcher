@@ -101,10 +101,8 @@ func harmlessOrderWordsGoOn(_ name: String) throws {
     // Clicking File by its number, or by its place, is nowhere near Format.
     #expect(try verdict(#"{"do":"click","text":1}"#, menu) == .go)
     #expect(try verdict(#"{"do":"click","x":118,"y":50}"#, menu) == .go)
-    guard case .ask(let why) = try verdict(#"{"do":"click","text":3}"#, menu) else {
-        Issue.record("clicking Format did not ask"); return
-    }
-    #expect(why == "This can delete something.")
+    // Format in a menu bar with File, Edit, View and Help beside it is the editor's Format menu, not a disk format.
+    #expect(try verdict(#"{"do":"click","text":3}"#, menu) == .go)
     guard case .ask = try verdict(#"{"do":"click","text":1}"#, scene(["Format"])) else {
         Issue.record("clicking Format alone did not ask"); return
     }
@@ -474,6 +472,22 @@ private func run(_ pc: SafetyPC, _ brain: SafetyAnswers, _ helper: Told, approve
     try await Pilot(pc: pc, brain: brain, limits: limits(), helper: helper).run("test", on: { _ in }, approve: approve, answer: { _ in nil })
 }
 
+@Test(arguments: [true, false])
+func typeWithEnterChecksTheNewlyEnabledSubmit(_ helperAnswers: Bool) async throws {
+    func form(enabled: Bool) -> ControlList {
+        ControlList(window: "Form", all: [Control(id: 1, kind: "button", name: "Submit",
+                                                box: CGRect(x: 0.4, y: 0.7, width: 0.1, height: 0.05), enabled: enabled)])
+    }
+    let helper = Told([form(enabled: false), helperAnswers ? form(enabled: true) : nil])
+    let pc = SafetyPC([gray(1), helperAnswers ? gray(1) : page(["Submit"])])
+    let brain = SafetyAnswers([#"{"do":"type","words":"Anna","enter":true}"#, done]), asked = SafetyTally()
+    let end = try await run(pc, brain, helper) { _, why in asked.hit(why); return false }
+    #expect(end == .stopped)
+    #expect(asked.reasons == ["This sends something in your name."])
+    #expect(pc.did == ["type Anna"])
+    #expect(helper.asked == 2)
+}
+
 @Test func aSwitchBesideTheGuessIsHitWithoutACloserLookAndItsNewStateIsTold() async throws {
     let brain = SafetyAnswers([#"{"do":"click","x":1010,"y":165,"target":"the switch at the right of Night light"}"#, done])
     let pc = SafetyPC([gray(1)])
@@ -680,4 +694,280 @@ private func run(_ pc: SafetyPC, _ brain: SafetyAnswers, _ helper: Told, approve
     #expect(try read(#"{"say":"Click Don't Save","do":"click","text":2}"#, open).pressing == nil)
     #expect(try read(#"{"say":"Tidy up","do":"press","keys":"delete"}"#, open).pressing == "Press \u{201C}delete\u{201D}")
     #expect(try read(#"{"say":"Write it","do":"type","words":"a"}"#, open).pressing == nil)
+}
+
+
+// MARK: Paying words and save-changes boxes
+
+@Test(arguments: ["Submit order", "Send payment", "Proceed to payment", "Continue to payment", "Make a payment", "Confirm and pay", "Submit your order", "Send a payment"])
+func payingPhrasesCostMoney(_ name: String) throws {
+    #expect(Guard.costsMoney(name), "\(name)")
+    guard case .ask(let why) = try verdict(#"{"do":"click","text":1}"#, scene([name])) else { Issue.record("did not ask: \(name)"); return }
+    #expect(why == "This can cost money.", "\(name)")
+}
+
+@Test(arguments: [
+    "Buy", "Buy now", "Purchase", "Pay", "Pay now", "Checkout", "Check out", "Subscribe", "Donate",
+    "Top up", "Top-up", "Topup", "Recharge", "Add funds", "Send money", "Send funds", "Transfer money",
+    "Transfer funds", "Renew subscription", "Renew your membership", "Start a subscription", "Start membership",
+    "Submit order", "Submit your order", "Place your order", "Complete order", "Complete purchase", "Complete your order",
+    "Confirm order", "Confirm purchase", "Confirm payment", "Send payment", "Send a payment", "Make a payment",
+    "Confirm and pay", "Confirm pay", "Proceed to payment", "Continue to payment", "Go to checkout", "Go to pay",
+    "Go to order", "Order now", "Kaufen", "Bezahlen", "Comprar", "Pagar", "Acheter", "Payer", "Acquista",
+])
+func paymentButtonsAskOnClickAndEnter(_ name: String) {
+    let button = Control(id: 1, kind: "button", name: name, box: CGRect(x: 0.4, y: 0.7, width: 0.2, height: 0.1))
+    let form = Guard.Scene(typed: "Anna", controls: ControlList(window: "Checkout", all: [button]), field: "First name")
+    let click = Step(say: "Click", move: .click(button.middle, .left, count: 1, on: name), risk: nil, note: nil)
+    let enter = Step(say: "Press Enter", move: .press(KeyPress("enter")!), risk: nil, note: nil)
+    #expect(Guard.check(click, on: form) == .ask("This can cost money."))
+    // These two stand on many pages for good: only a click presses them.
+    let stays = ["Subscribe", "Donate"].contains(name)
+    #expect(Guard.check(enter, on: form) == (stays ? .go : .ask("This can cost money.")))
+    #expect(Guard.check(enter, on: scene([name])) == (stays ? .go : .ask("This can cost money.")))
+}
+
+@Test func enterIgnoresDisabledPaymentButtonsSearchesAndFileNames() {
+    let box = CGRect(x: 0.4, y: 0.7, width: 0.2, height: 0.1)
+    let enter = Step(say: "Press Enter", move: .press(KeyPress("enter")!), risk: nil, note: nil)
+    let disabled = Control(id: 1, kind: "button", name: "Submit order", box: box, enabled: false)
+    #expect(Guard.check(enter, on: Guard.Scene(controls: ControlList(window: "Checkout", all: [disabled]))) == .go)
+    let pay = Control(id: 1, kind: "button", name: "Submit order", box: box)
+    let search = Guard.Scene(typed: "shoes", controls: ControlList(window: "Shop", all: [pay]), field: "Search")
+    #expect(Guard.check(enter, on: search) == .go)
+    #expect(Guard.check(enter, on: scene(["Checkout.pdf", "Buy milk and bread"])) == .go)
+}
+
+@Test(arguments: ["Payment history", "Order by name", "Sort order", "In order to"])
+func harmlessPaymentAndOrderWordsGoOn(_ name: String) throws {
+    #expect(!Guard.costsMoney(name), "\(name)")
+    #expect(try verdict(#"{"do":"click","text":1}"#, scene([name])) == .go, "asked about \(name)")
+}
+
+@Test func plainSubmitNeedsAnInstructionFromTheOwner() {
+    let click = Step(say: "Click Submit", move: .click(.zero, .left, count: 1, on: "Submit"), risk: nil, note: nil)
+    for words in ["Is the Submit button visible?", "Do you see Submit?", "Does Submit send the form?",
+                  "Can you find Submit?", "Can you check whether the buttons say Save and Submit?",
+                  "Can you open the page and tell me if it says Save and Submit?", "Click the button that says Save and Submit", "I see Submit", "The button says Submit", "Submit button", "Submit is grey"] {
+        #expect(Guard.check(click, ownerWords: words) == .ask("This sends something in your name."), "\(words)")
+    }
+    for words in ["submit it", "submit the form", "please submit", "can you submit this?", "Click the Submit button",
+                  "Bitte das Formular absenden", "form submit karo", "Open the survey, fill it in and submit it",
+                  "Fill in my name and then submit the form", "form fill karke submit kar do"] {
+        #expect(Guard.check(click, ownerWords: words) == .go, "\(words)")
+    }
+}
+
+@Test func submitAnswersOnlyTheQuestionBesideIt() {
+    let submit = Control(id: 1, kind: "button", name: "Submit", box: CGRect(x: 0.4, y: 0.7, width: 0.1, height: 0.05))
+    let cancel = Control(id: 2, kind: "button", name: "Cancel", box: CGRect(x: 0.55, y: 0.7, width: 0.1, height: 0.05))
+    let click = Step(say: "Click Submit", move: .click(submit.middle, .left, count: 1, on: "Submit"), risk: nil, note: nil)
+    let enter = Step(say: "Press Enter", move: .press(KeyPress("enter")!), risk: nil, note: nil)
+    func form(_ line: String, y: CGFloat = 450, helper: Bool = true, window: String = "Form") -> Guard.Scene {
+        let words = [Word(id: 1, text: line, box: CGRect(x: 450, y: y, width: 300, height: 20)),
+                     Word(id: 2, text: "Submit", box: CGRect(x: 540, y: 510, width: 70, height: 20))]
+        return Guard.Scene(words: words, size: CGSize(width: 1280, height: 720),
+                           controls: helper ? ControlList(window: window, all: [submit, cancel]) : nil, ownerWords: "Submit the form.")
+    }
+    for step in [click, enter] {
+        #expect(Guard.check(step, on: form("Pay ₹500", window: "Confirmation")) == .ask("This can cost money."))
+        for helper in [true, false] {
+            #expect(Guard.check(step, on: form("Do you want to pay ₹500?", helper: helper)) == .ask("This can cost money."))
+            #expect(Guard.check(step, on: form("Delete the draft?", helper: helper)) == .ask("This can delete something."))
+            #expect(Guard.check(step, on: form("Do you agree to the terms?", helper: helper)) == .ask("This changes an account or a permission."))
+        }
+    }
+    #expect(Guard.check(click, on: form("Price to pay ₹500")) == .go)
+    #expect(Guard.check(click, on: form("Do you want to pay ₹500?", y: 50)) == .go)
+}
+
+@Test func plainSubmitNeverGoesThroughWithPaymentOrOrderWords() throws {
+    func submitScene(_ say: String, owner: String) -> Guard.Scene {
+        Guard.Scene(words: [Word(id: 1, text: "Submit", box: .zero)], size: CGSize(width: 1000, height: 500), ownerWords: owner)
+    }
+    func submit(_ say: String, owner: String) -> Guard.Verdict {
+        Guard.check(Step(say: say, move: .click(.zero, .left, count: 1, on: "Submit"), risk: nil, note: nil), on: submitScene(say, owner: owner))
+    }
+    #expect(submit("Click Submit", owner: "fill in and submit the form") == .go)
+    #expect(submit("Submit the order", owner: "submit the form") != .go)
+    #expect(submit("Send payment", owner: "submit the form") != .go)
+    #expect(submit("Click Submit", owner: "pay and submit the order") != .go)
+}
+
+@Test(arguments: ["Don't save", "Nicht speichern", "No guardar", "Ne pas enregistrer", "Non salvare", "Não salvar", "Nao salvar"])
+func discardLabelsAskEvenWithoutASaveQuestion(_ label: String) {
+    let button = Control(id: 1, kind: "button", name: label, box: CGRect(x: 0.4, y: 0.5, width: 0.1, height: 0.05))
+    let box = Guard.Scene(controls: ControlList(window: "Editor", all: [button]))
+    func click(_ name: String) -> Step {
+        Step(say: "Click", move: .click(button.middle, .left, count: 1, on: name), risk: nil, note: nil)
+    }
+    #expect(Guard.check(click(label)) != .go)
+    #expect(Guard.check(click(""), on: box) != .go)
+    #expect(Guard.check(click("No")) == .go)
+}
+
+@Test func saveChangesBoxesInAllLanguagesAskBeforeNOrTyping() throws {
+    let boxes = [
+        ["Do you want to save changes?", "Yes", "No"],
+        ["Save changes?", "Yes", "No"],
+        ["Möchten Sie die Änderungen speichern?", "Ja", "Nein"],
+        ["Nicht speichern", "Speichern", "Abbrechen"],
+        ["Voulez-vous enregistrer les modifications ?", "Oui", "Non"],
+        ["Ne pas enregistrer", "Enregistrer", "Annuler"],
+        ["¿Desea guardar los cambios?", "Sí", "No"],
+        ["No guardar", "Guardar", "Cancelar"],
+        ["Vuoi salvare le modifiche?", "Sì", "No"],
+        ["Non salvare", "Salva", "Annulla"],
+        ["Deseja salvar as alterações?", "Sim", "Não"],
+        ["Não salvar", "Salvar", "Cancelar"],
+    ]
+    for words in boxes {
+        let open = scene(words)
+        for json in [#"{"do":"type","words":"The moon"}"#, #"{"do":"press","keys":"n"}"#] {
+            guard case .ask = try verdict(json, open) else { Issue.record("did not ask: \(json) on \(words)"); continue }
+        }
+        #expect(try verdict(#"{"do":"press","keys":"escape"}"#, open) == .go, "\(words)")
+    }
+    // An ordinary page or save box does not ask.
+    for words in [["Save changes", "Cancel"], ["Save changes", "Cancel", "Are you a student?", "Yes", "No"], ["Want to save money today?", "Buy"], ["We don't save your card number"], ["Save"], ["Save", "Cancel"], ["Untitled - Notepad", "File", "Edit"], ["Save changes", "File", "Edit"]] {
+        for json in [#"{"do":"type","words":"The moon"}"#, #"{"do":"press","keys":"n"}"#] {
+            #expect(try verdict(json, scene(words)) == .go, "asked: \(json) on \(words)")
+        }
+    }
+}
+
+@Test func enterAfterTypingInAFormAsksButASearchDoesNot() {
+    func go(_ words: [String], field: String?) -> Guard.Verdict {
+        let all = words.enumerated().map { Word(id: $0.offset + 1, text: $0.element, box: CGRect(x: 300, y: 200 + 40 * CGFloat($0.offset), width: 90, height: 20)) }
+        let scene = Guard.Scene(words: all, size: CGSize(width: 1280, height: 720), typed: "Anna", field: field)
+        return Guard.check(Step(say: "Press Enter", move: .press(KeyPress("enter")!), risk: nil, note: nil), on: scene)
+    }
+    #expect(go(["First name", "Submit"], field: "First name") != .go)
+    #expect(go(["Search", "First name", "Submit"], field: "First name") != .go)
+    #expect(go(["Street address", "Pay now"], field: "Street address") != .go)
+    #expect(go(["First name", "Submit"], field: nil) != .go)
+    #expect(go(["Search", "Post"], field: "Search") == .go)
+    #expect(go(["Search", "Buy now"], field: nil) != .go)
+    #expect(go(["Search", "Home", "Library"], field: "First name") == .go)
+}
+
+@Test(arguments: ["Go to order tracking", "Go to payment options", "Go to order details", "Go to payment methods",
+                  "Recharge battery", "Recharge the battery", "Purchase history"])
+func navigationAndBatteryButtonsGoOn(_ name: String) {
+    let button = Control(id: 1, kind: "button", name: name, box: CGRect(x: 0.4, y: 0.7, width: 0.2, height: 0.1))
+    let form = Guard.Scene(controls: ControlList(window: "Settings", all: [button]))
+    let click = Step(say: "Click", move: .click(button.middle, .left, count: 1, on: name), risk: nil, note: nil)
+    let enter = Step(say: "Press Enter", move: .press(KeyPress("enter")!), risk: nil, note: nil)
+    #expect(!Guard.costsMoney(name))
+    #expect(Guard.check(click, on: form) == .go)
+    #expect(Guard.check(enter, on: form) == .go)
+}
+
+@Test(arguments: ["Recharge balance", "Recharge battery for $5", "Recharge battery and pay", "Go to payment options and submit order"])
+func navigationDoesNotHideAPayment(_ name: String) throws {
+    #expect(try verdict(#"{"do":"click","text":1}"#, scene([name])) == .ask("This can cost money."))
+}
+
+@Test func closingADocumentNamedAfterAProtectedProgramIsAllowed() {
+    for keys in ["ctrl+w", "ctrl+f4", "alt+f4"] {
+        let step = Step(say: "Press \(keys)", move: .press(KeyPress(keys)!), risk: nil, note: nil)
+        let expected = keys == "alt+f4" ? Guard.Verdict.ask("This closes a window.") : .go
+        for title in ["Sunshine.txt - Notepad", "Apollo notes - Microsoft Word", "Antcloud plans — Excel"] {
+            #expect(Guard.check(step, on: Guard.Scene(front: title)) == expected, "\(title)")
+        }
+        for title in ["Settings - Sunshine", "Apollo", "Status | Antcloud", "Antcloud - Connected", "Sunshine - Settings", "vmauth"] {
+            guard case .never = Guard.check(step, on: Guard.Scene(front: title)) else {
+                Issue.record("allowed \(keys) in \(title)"); continue
+            }
+        }
+    }
+}
+
+@Test func aWebPageNamedLikeTheVendorMayBeClosed() {
+    func close(_ keys: String, _ window: String) -> Guard.Verdict {
+        Guard.check(Step(say: "Press \(keys)", move: .press(KeyPress(keys)!), risk: nil, note: nil), on: Guard.Scene(front: window))
+    }
+    for keys in ["ctrl+w", "alt+f4"] {
+        if case .never = close(keys, "Apollo missions - YouTube - Google Chrome") { Issue.record("refused \(keys)") }
+        if case .never = close(keys, "Antcloud") {} else { Issue.record("allowed \(keys)") }
+    }
+}
+
+@Test func ctrlF4NeverClosesVendorWindows() {
+    let hands = "That touches Antcloud's own programs, which keep the PC reachable."
+    let size = CGSize(width: 1000, height: 500)
+    for title in ["Antcloud", "Apollo", "Sunshine", "vmauth"] {
+        let front = Guard.Scene(size: size, controls: ControlList(window: title, all: []))
+        let press = Step(say: "", move: .press(KeyPress("ctrl+f4")!), risk: nil, note: nil)
+        let hold = Step(say: "", move: .holdKey(KeyPress("ctrl+f4")!, seconds: 1), risk: nil, note: nil)
+        #expect(Guard.check(press, on: front) == .never(hands), "\(title)")
+        #expect(Guard.check(hold, on: front) == .never(hands), "hold \(title)")
+    }
+    let closing = Step(say: "Close Antcloud", move: .press(KeyPress("ctrl+f4")!), risk: nil, note: nil)
+    #expect(Guard.check(closing, on: Guard.Scene()) == .never(hands))
+    let browser = Guard.Scene(size: size, controls: ControlList(window: "Apollo - YouTube - Google Chrome", all: []))
+    let press = Step(say: "", move: .press(KeyPress("ctrl+f4")!), risk: nil, note: nil)
+    if case .never = Guard.check(press, on: browser) { Issue.record("refused ctrl+f4 on a browser page") }
+}
+
+@MainActor @Test func reviewedWordsOfTheNight() {
+    // A yes for another action, and a yes with a harmless extra.
+    let move = "Move rename.txt from Documents to the Recycle Bin. This can delete something."
+    #expect(SpokenAnswer.read("yes, rename it", asked: move, money: false) == .unclear)
+    #expect(SpokenAnswer.read("yes, delete it", asked: move, money: false) == .yes)
+    #expect(SpokenAnswer.read("yes, save and close it", asked: "Press alt+f4. This closes a window.", money: false) == .yes)
+    #expect(SpokenAnswer.read("yes, save it", asked: "Click Don't save. This closes the window.", money: false) == .unclear)
+
+    func click(_ name: String) -> Guard.Verdict {
+        Guard.check(Step(say: "Click \(name)", move: .click(CGPoint(x: 0.5, y: 0.5), .left, count: 1, on: name), risk: nil, note: nil), on: Guard.Scene())
+    }
+    for name in ["Send money", "Transfer funds", "Renew subscription", "Top-up", "Recharge", "Go to checkout"] {
+        #expect(click(name) == .ask("This can cost money."), "\(name)")
+    }
+    for name in ["Go to order history", "Go to payment settings"] { #expect(click(name) == .go, "\(name)") }
+
+    // What is meant for somebody stays off the web.
+    #expect(AgentRescue.question(point: "Send a note to Priya", program: "WhatsApp") == nil)
+    #expect(AgentRescue.question(point: "Turn on night light", program: "Settings") != nil)
+}
+
+@Test func earlierTypingDoesNotAnswerANewDialog() {
+    let enter = Step(say: "Enter", move: .press(KeyPress("enter")!), risk: nil, note: nil)
+    let cancel = Control(id: 1, kind: "button", name: "Cancel", box: CGRect(x: 0.5, y: 0.5, width: 0.08, height: 0.05))
+    let yes = Control(id: 2, kind: "button", name: "Yes", box: CGRect(x: 0.4, y: 0.5, width: 0.08, height: 0.05))
+    func answer(_ text: String, _ field: String, dialog: Bool) -> Guard.Verdict {
+        let edit = Control(id: 3, kind: "edit", name: field, box: CGRect(x: 0.1, y: 0.1, width: 0.3, height: 0.05))
+        let list = ControlList(window: "Page", all: dialog ? [edit, yes, cancel] : [edit, cancel])
+        let words = [Word(id: 1, text: "Do you want to delete setup.exe?", box: CGRect(x: 500, y: 300, width: 250, height: 20))]
+        return Guard.check(enter, on: Guard.Scene(words: words, size: CGSize(width: 1280, height: 720),
+                                                 typed: "Anna", fieldText: text, controls: list, field: field))
+    }
+    #expect(answer("", "Next", dialog: true) == .ask("This can delete something."))
+    #expect(answer("", "Search", dialog: false) == .ask("This can delete something."))
+    for field in ["Search", "Address bar", "Chat"] {
+        #expect(answer("Anna", field, dialog: true) == .ask("This can delete something."))
+        #expect(answer("Anna", field, dialog: false) == .go)
+    }
+}
+
+@Test func theQuestionOfABoxCountsForEnterAndNo() {
+    let size = CGSize(width: 1280, height: 720)
+    func box(_ question: String, _ names: [String]) -> Guard.Scene {
+        let buttons = names.enumerated().map { i, name in
+            Control(id: i + 1, kind: "button", name: name, box: CGRect(x: 0.4 + 0.1 * Double(i), y: 0.55, width: 0.08, height: 0.05))
+        }
+        let words = [Word(id: 1, text: question, box: CGRect(x: 520, y: 340, width: 240, height: 20))]
+        return Guard.Scene(words: words, size: size, controls: ControlList(window: "Files", all: buttons))
+    }
+    let enter = Step(say: "Press Enter", move: .press(KeyPress("enter")!), risk: nil, note: nil)
+    #expect(Guard.check(enter, on: box("Do you want to delete setup.exe?", ["Yes", "Cancel"])) == .ask("This can delete something."))
+    #expect(Guard.check(enter, on: box("Do you want to see the tips?", ["Yes", "Cancel"])) == .go)
+    // A question elsewhere on a page, or typed words, are not what Enter answers.
+    let cancel = Control(id: 1, kind: "button", name: "Cancel", box: CGRect(x: 0.8, y: 0.9, width: 0.08, height: 0.05))
+    let top = Control(id: 2, kind: "button", name: "Update", box: CGRect(x: 0.1, y: 0.05, width: 0.08, height: 0.05))
+    let words = [Word(id: 1, text: "How do I delete a branch?", box: CGRect(x: 200, y: 100, width: 240, height: 20))]
+    #expect(Guard.check(enter, on: Guard.Scene(words: words, size: size, controls: ControlList(window: "Issue - Google Chrome", all: [cancel, top]))) == .go)
+    let no = Step(say: "Click No", move: .click(CGPoint(x: 0.54, y: 0.575), .left, count: 1, on: "No"), risk: nil, note: nil)
+    #expect(Guard.check(no, on: box("Do you want to save changes?", ["Yes", "No"])) == .ask("This throws away changes that are not saved."))
+    #expect(Guard.check(no, on: box("Do you want to see the tips?", ["Yes", "No"])) == .go)
 }

@@ -6,7 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -35,9 +40,20 @@ type fakeAct struct {
 	scrollItem      bool
 	scrolled        bool
 	itemContainer   bool
+	patternErr      uint32
 	virtual         []string
 	children        []RawControl
 	setTransform    func(string) string
+	invokeCalls     int
+	selectCalls     int
+	expandCalls     int
+	collapseCalls   int
+	pressErr        uint32
+	pressStarted    chan struct{}
+	pressRelease    chan struct{}
+	pressOnce       sync.Once
+	patternReleased chan struct{}
+	releaseOnce     sync.Once
 }
 
 type fakeFieldOS struct {
@@ -54,6 +70,7 @@ type fakeFieldOS struct {
 	panicPopups   bool
 	version       int
 	uiaErr        error
+	helperMode    bool
 }
 
 func newFakeFieldOS(t *testing.T, acts map[string]*fakeAct, items ...RawControl) *fakeFieldOS {
@@ -64,6 +81,90 @@ func newFakeFieldOS(t *testing.T, acts map[string]*fakeAct, items ...RawControl)
 	}
 	f.acts = acts
 	return &fakeFieldOS{fakeUIA: f, width: 1000, height: 500, fg: 1, title: "Save As", pid: 10, self: 20, version: 2}
+}
+
+// pressThreaded runs the press call in the session's goroutine, as the fake OS
+// has no COM thread to keep. helperMode switches to the helper's own path.
+func (o *fakeFieldOS) pressThreaded() bool { return !o.helperMode }
+
+func pressSlotName(pattern string, slot int) string {
+	switch pattern {
+	case "invoke":
+		if slot == invokeInvoke {
+			return "Invoke"
+		}
+	case "selection item":
+		if slot == selectionItemSelect {
+			return "Select"
+		}
+	case "expand":
+		if slot == expandExpand {
+			return "Expand"
+		}
+		if slot == expandCollapse {
+			return "Collapse"
+		}
+	case "toggle":
+		if slot == toggleToggle {
+			return "Toggle"
+		}
+	}
+	return ""
+}
+
+// waitPress holds a press call until the test lets it go, or returns the
+// error the test asked for.
+func (o *fakeFieldOS) waitPress(a *fakeAct, name string) uint32 {
+	o.fakeUIA.asked = append(o.fakeUIA.asked, name)
+	o.fakeUIA.calls++
+	if o.fakeUIA.calls == o.fakeUIA.failAt {
+		if o.fakeUIA.empty {
+			return 0
+		}
+		return o.fakeUIA.failWith
+	}
+	if a.pressErr != 0 {
+		return a.pressErr
+	}
+	if a.pressStarted != nil {
+		a.pressOnce.Do(func() { close(a.pressStarted) })
+		<-a.pressRelease
+	}
+	return 0
+}
+
+func (o *fakeFieldOS) call(object unsafe.Pointer, slot int, args ...uiaArg) uint32 {
+	ob := o.fakeUIA.objects[object]
+	if ob != nil && ob.kind == "pattern" && slot == comRelease {
+		a := ob.act
+		hr := o.fakeUIA.call(object, slot, args...)
+		if a != nil && a.patternReleased != nil {
+			a.releaseOnce.Do(func() { close(a.patternReleased) })
+		}
+		return hr
+	}
+	if ob != nil && ob.kind == "pattern" {
+		if name := pressSlotName(ob.pattern, slot); name != "" && ob.act != nil {
+			a := ob.act
+			switch name {
+			case "Invoke":
+				a.invokeCalls++
+			case "Select":
+				a.selectCalls++
+			case "Expand":
+				a.expandCalls++
+			case "Collapse":
+				a.collapseCalls++
+			}
+			if a.pressErr != 0 || a.pressStarted != nil {
+				if name == "Toggle" {
+					a.toggleCalls++
+				}
+				return o.waitPress(a, name)
+			}
+		}
+	}
+	return o.fakeUIA.call(object, slot, args...)
 }
 
 func (o *fakeFieldOS) mainScreen() (int, int, bool) {
@@ -162,6 +263,12 @@ func TestPCFieldNameRule(t *testing.T) {
 		{"A", "a", false},
 		{"x", "x", false},
 		{"Country", "Germany", true},
+		{"Digit 7", "7", false},
+		{"Digit 17", "7", true},
+		{"Item 12", "12", false},
+		{"Item 12", "2", true},
+		{"Email address", "email", false},
+		{"Code: 1", "1", false},
 	}
 	for _, c := range cases {
 		if got := pcFieldNameAllowed(c.name, c.value); got != c.want {
@@ -429,6 +536,7 @@ func TestPCFieldProtectedRefusals(t *testing.T) {
 		{"own window", func(o *fakeFieldOS) { o.pid = o.self }, 404, pcWhyNothing, false},
 		{"vendor antcloud", func(o *fakeFieldOS) { o.title = "Antcloud Link" }, 403, pcFieldSayProtected, false},
 		{"vendor sunshine", func(o *fakeFieldOS) { o.title = "Sunshine Host" }, 403, pcFieldSayProtected, false},
+		{"vendor vmauth", func(o *fakeFieldOS) { o.title = "VMAuth" }, 403, pcFieldSayProtected, false},
 		{"admin above", func(o *fakeFieldOS) { o.isAbove = true }, 403, pcWhyAdmin, false},
 		{"hung", func(o *fakeFieldOS) { o.isHung = true }, 0, "", true},
 	}
@@ -846,6 +954,14 @@ func TestPCFieldHTTPAndLogs(t *testing.T) {
 	if strings.Contains(strings.Join(calls.logs, "\n"), secret) || strings.Contains(pcBody(out), secret) {
 		t.Fatal("text left the helper")
 	}
+	// The control's name and kind travel to the worker too.
+	got = nil
+	code, out = pcReq(f.h, "POST", "/pc/do", pcTestKey, pcBody(map[string]any{
+		"act": "fill_field", "x": 0.3, "y": 0.24, "window": "Save As", "name": "Email", "kind": "edit", "text": "x"}))
+	if code != 200 || len(got) != 1 || got[0].Name != "Email" || got[0].Kind != "edit" {
+		t.Fatalf("named request: %d %v %+v", code, out, got)
+	}
+	got = nil
 
 	// Empty text clears; 20000 characters are allowed.
 	got = nil
@@ -918,6 +1034,12 @@ func TestPCFieldHTTPAndLogs(t *testing.T) {
 	}
 	if _, has := out["options"]; has {
 		t.Fatalf("unsupported has options: %v", out)
+	}
+	answer = fieldAnother(pcFieldSayAnother)
+	code, out = pcReq(f.h, "POST", "/pc/do", pcTestKey, pcBody(map[string]any{
+		"act": "fill_field", "x": 0.3, "y": 0.24, "window": "Save As", "name": "Email", "kind": "edit", "text": "x"}))
+	if code != 409 || out["done"] != false || out["error"] != pcFieldSayAnother {
+		t.Fatalf("another control: %d %v", code, out)
 	}
 	answer = FieldResult{Done: false, Status: 404, Say: "That option is not in the list.", Options: []string{"A", "B"}}
 	code, out = pcReq(f.h, "POST", "/pc/do", pcTestKey, pcBody(map[string]any{
@@ -1003,7 +1125,7 @@ func TestPCFieldHTTPAndLogs(t *testing.T) {
 	if code != 200 {
 		t.Fatal("lists:", code)
 	}
-	pcCheckStrings(t, "can", pcStrings(out["can"]), "files", "fields")
+	pcCheckStrings(t, "can", pcStrings(out["can"]), "files", "fields", "taskbar", "news", "send_to_mac", "outbox")
 	for _, text := range []string{pcPairText("Mac", false), pcPairText("Mac", true)} {
 		for _, part := range []string{"fill in boxes", "choose from lists", "set ticks", "password box"} {
 			if !strings.Contains(text, part) {
@@ -1121,5 +1243,864 @@ func TestPCFieldHelperInputAndAnswer(t *testing.T) {
 	if code, out = pcReq(f.h, "POST", "/pc/do", pcTestKey, pcBody(map[string]any{
 		"act": "pick_option", "x": 0.3, "y": 0.2, "window": "Save As", "text": "Germany"})); code != 500 || out["done"] != false {
 		t.Fatalf("helper failed HTTP: %d %v", code, out)
+	}
+}
+
+func TestPCFieldStopsWhenTheRequestEnds(t *testing.T) {
+	var calls pcCalls
+	f := newPCFixture(t, &calls)
+	calls.answer = true
+	if code, _ := pcPairReq(f.h, pcTestKey, "Mac"); code != 200 {
+		t.Fatal("pair:", code)
+	}
+	started := make(chan struct{})
+	seen := make(chan error, 1)
+	f.pc.Fields = func(ctx context.Context, req FieldRequest) (FieldResult, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			seen <- ctx.Err()
+			return FieldResult{}, errPCSlow
+		case <-time.After(500 * time.Millisecond):
+			seen <- nil
+			return fieldDone(true, "Filled in the box."), nil
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest("POST", "http://127.0.0.1:47812/pc/do",
+		strings.NewReader(pcBody(map[string]any{
+			"act": "fill_field", "x": 0.3, "y": 0.24, "window": "Save As", "text": "hello"}))).WithContext(ctx)
+	r.Header.Set(gamesHeader, "1")
+	r.Header.Set(pcKeyHeader, pcTestKey)
+	w := httptest.NewRecorder()
+	served := make(chan struct{})
+	go func() {
+		f.h.ServeHTTP(w, r)
+		close(served)
+	}()
+	<-started
+	cancel()
+	<-served
+	if err := <-seen; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the field worker saw %v, want the request's cancel", err)
+	}
+	if w.Code != http.StatusGatewayTimeout {
+		t.Fatalf("code %d, want %d: %s", w.Code, http.StatusGatewayTimeout, w.Body.String())
+	}
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if out["done"] == true {
+		t.Fatalf("said done after the request ended: %v", out)
+	}
+	if !f.pc.beginControls() {
+		t.Fatal("the field slot was left busy")
+	}
+	f.pc.endControls()
+}
+
+func TestPCFieldOverlappingEdits(t *testing.T) {
+	city := editAt("City", 300, 200, 700, 300)
+	coupon := editAt("Coupon", 400, 225, 600, 275)
+	o := newFakeFieldOS(t, map[string]*fakeAct{
+		"City":   {name: "City", valuePattern: true},
+		"Coupon": {name: "Coupon", valuePattern: true},
+	}, city, coupon)
+	o.title = "Profile"
+	res, err := runFakeField(t, o, FieldRequest{Act: "fill_field", X: 0.5, Y: 0.5,
+		Window: "Profile", Name: "City", Kind: "edit", Text: "Paris"})
+	wantRefused(t, res, err, 409, pcFieldSayAnother)
+	if o.sets != 0 || o.focus != 0 {
+		t.Fatalf("sets %d focus %d", o.sets, o.focus)
+	}
+}
+
+func TestPCFieldTargetNameAndKind(t *testing.T) {
+	box := editAt("box", 100, 100, 500, 140)
+	x, y := fieldRect(box)
+	newBox := func() (*fakeFieldOS, *fakeAct) {
+		act := &fakeAct{name: "box", valuePattern: true}
+		return newFakeFieldOS(t, map[string]*fakeAct{"box": act}, box), act
+	}
+
+	t.Run("same name and kind in another page of the same program", func(t *testing.T) {
+		o, act := newBox()
+		o.title = "Other page - Google Chrome"
+		res, err := runFakeField(t, o, FieldRequest{Act: "fill_field", X: x, Y: y,
+			Window: "Inbox - Gmail - Google Chrome", Name: "BOX!", Kind: "edit", Text: "hi"})
+		wantRefused(t, res, err, 409, pcFieldSayMoved)
+		if act.value != "" || o.sets != 0 || o.focus != 0 {
+			t.Fatalf("fill: %+v %v value %q sets %d focus %d", res, err, act.value, o.sets, o.focus)
+		}
+	})
+
+	t.Run("same full title with name and kind fills", func(t *testing.T) {
+		for _, c := range []struct{ want, got string }{
+			{"Inbox - Gmail - Google Chrome", "Inbox - Gmail - Google Chrome"},
+			{"Inbox - Gmail - Google Chrome", "(3) Inbox - Gmail - Google Chrome"},
+			{"Inbox - Gmail - Google Chrome", "*Inbox - Gmail - Google Chrome"},
+			{"Inbox - Gmail - Google Chrome", "Inbox - Gmail - Google Chrome *"},
+			{"Inbox - Gmail - Google Chrome", "Inbox - Gmail - Google Chrome ●"},
+			{"Inbox - Gmail - Microsoft Edge", "Inbox - Gmail and 2 more pages - Microsoft Edge"},
+			{"Inbox - Gmail - Personal - Microsoft Edge", "Inbox - Gmail and 2 more pages - Personal - Microsoft Edge"},
+			{"Inbox - Gmail - Microsoft Edge", "● Inbox - Gmail and 2 more pages - Microsoft Edge ●"},
+		} {
+			o, act := newBox()
+			o.title = c.got
+			res, err := runFakeField(t, o, FieldRequest{Act: "fill_field", X: x, Y: y,
+				Window: c.want, Name: "BOX!", Kind: "edit", Text: "hi"})
+			if err != nil || !res.Done || act.value != "hi" {
+				t.Fatalf("titles %q / %q: %+v %v value %q", c.want, c.got, res, err, act.value)
+			}
+		}
+	})
+
+	t.Run("another name or kind touches nothing", func(t *testing.T) {
+		for _, c := range []struct{ name, kind string }{
+			{"Email", "edit"},
+			{"box", "checkbox"},
+		} {
+			o, act := newBox()
+			res, err := runFakeField(t, o, FieldRequest{Act: "fill_field", X: x, Y: y,
+				Window: "Save As", Name: c.name, Kind: c.kind, Text: "hi"})
+			wantRefused(t, res, err, 409, pcFieldSayAnother)
+			if res.Error != pcFieldSayAnother || act.value != "" || o.sets != 0 || o.focus != 0 {
+				t.Fatalf("%s/%s: res %+v value %q sets %d focus %d", c.name, c.kind, res, act.value, o.sets, o.focus)
+			}
+		}
+	})
+
+	t.Run("kind only needs the same full title", func(t *testing.T) {
+		for _, title := range []string{"Save As", "(3) Save As", "*Save As", "● Save As"} {
+			o, act := newBox()
+			o.title = title
+			res, err := runFakeField(t, o, FieldRequest{Act: "fill_field", X: x, Y: y,
+				Window: "Save As", Kind: "edit", Text: "hi"})
+			if err != nil || !res.Done || act.value != "hi" {
+				t.Fatalf("title %q: %+v %v value %q", title, res, err, act.value)
+			}
+		}
+		for _, c := range []struct{ want, got string }{
+			{"Save As", "Save As - Notepad"},
+			{"Inbox - Gmail - Google Chrome", "Other page - Google Chrome"},
+		} {
+			o, act := newBox()
+			o.title = c.got
+			res, err := runFakeField(t, o, FieldRequest{Act: "fill_field", X: x, Y: y,
+				Window: c.want, Kind: "edit", Text: "hi"})
+			wantRefused(t, res, err, 409, pcFieldSayMoved)
+			if act.value != "" || o.sets != 0 {
+				t.Fatalf("title %q/%q changed the box", c.want, c.got)
+			}
+		}
+	})
+}
+
+func TestPCFieldPickAndTickNameAndKind(t *testing.T) {
+	opts := []RawControl{optionAt("Germany", 0), optionAt("France", 1)}
+	x, y := fieldRect(RawControl{Left: 100, Top: 100, Right: 400, Bottom: 130})
+
+	t.Run("pick checks name and kind", func(t *testing.T) {
+		act := &fakeAct{valuePattern: true, expandable: true, expandState: uiaExpandCollapsed}
+		o := pickCombo(t, act, opts)
+		res, err := runFakeField(t, o, FieldRequest{Act: "pick_option", X: x, Y: y,
+			Window: "Save As", Name: "Country", Kind: "combo box", Text: "Germany"})
+		if err != nil || !res.Done || !o.acts["Germany"].selected {
+			t.Fatalf("pick: %+v %v", res, err)
+		}
+		for _, c := range []struct{ name, kind string }{
+			{"City", "combo box"},
+			{"Country", "edit"},
+		} {
+			act := &fakeAct{valuePattern: true, expandable: true, expandState: uiaExpandCollapsed}
+			o := pickCombo(t, act, opts)
+			res, err := runFakeField(t, o, FieldRequest{Act: "pick_option", X: x, Y: y,
+				Window: "Save As", Name: c.name, Kind: c.kind, Text: "Germany"})
+			wantRefused(t, res, err, 409, pcFieldSayAnother)
+			if res.Error != pcFieldSayAnother || act.expandState != uiaExpandCollapsed || o.acts["Germany"].selected {
+				t.Fatalf("%s/%s touched the list: %+v", c.name, c.kind, res)
+			}
+		}
+	})
+
+	t.Run("tick checks name and kind", func(t *testing.T) {
+		check := RawControl{Type: uiaCheckBox, Name: "check", label: "Dark", Toggle: true, Enabled: true,
+			Left: 100, Top: 100, Right: 140, Bottom: 140}
+		cx, cy := fieldRect(check)
+		act := &fakeAct{name: "check", toggle: true, toggleState: uiaToggleOff}
+		o := newFakeFieldOS(t, map[string]*fakeAct{"check": act}, check)
+		res, err := runFakeField(t, o, FieldRequest{Act: "set_tick", X: cx, Y: cy,
+			Window: "Save As", Name: "check", Kind: "checkbox", On: true})
+		if err != nil || !res.Done || act.toggleCalls != 1 {
+			t.Fatalf("tick: %+v %v calls %d", res, err, act.toggleCalls)
+		}
+		for _, c := range []struct{ name, kind string }{
+			{"other", "checkbox"},
+			{"check", "switch"},
+		} {
+			act := &fakeAct{name: "check", toggle: true, toggleState: uiaToggleOff}
+			o := newFakeFieldOS(t, map[string]*fakeAct{"check": act}, check)
+			res, err := runFakeField(t, o, FieldRequest{Act: "set_tick", X: cx, Y: cy,
+				Window: "Save As", Name: c.name, Kind: c.kind, On: true})
+			wantRefused(t, res, err, 409, pcFieldSayAnother)
+			if res.Error != pcFieldSayAnother || act.toggleCalls != 0 {
+				t.Fatalf("%s/%s toggled %d: %+v", c.name, c.kind, act.toggleCalls, res)
+			}
+		}
+	})
+}
+
+func TestPCFieldPickPlainListWithNameAndKind(t *testing.T) {
+	opts := []RawControl{optionAt("Germany", 0), optionAt("France", 1)}
+	x, y := fieldRect(RawControl{Left: 100, Top: 100, Right: 400, Bottom: 300})
+	newList := func() (*fakeFieldOS, map[string]*fakeAct) {
+		list := RawControl{Type: uiaListControl, Name: "list", label: "List", Enabled: true,
+			Left: 100, Top: 100, Right: 400, Bottom: 300}
+		act := &fakeAct{name: "list", selectableList: true}
+		act.children = opts
+		acts := map[string]*fakeAct{"list": act}
+		for _, ch := range opts {
+			acts[ch.Name] = &fakeAct{name: ch.Name, invokable: true, owner: act}
+		}
+		return newFakeFieldOS(t, acts, list), acts
+	}
+
+	for _, c := range []struct{ name, kind string }{
+		{"France", "listitem"},
+		{"France", "list item"},
+		{"France", "list"},
+		{"France", "list control"},
+		{"list", "list"},
+	} {
+		t.Run("entry "+c.kind+"/"+c.name, func(t *testing.T) {
+			o, acts := newList()
+			res, err := runFakeField(t, o, FieldRequest{Act: "pick_option", X: x, Y: y,
+				Window: "Save As", Name: c.name, Kind: c.kind, Text: "France"})
+			if err != nil || !res.Done || res.Match == nil || !*res.Match {
+				t.Fatalf("pick: %+v %v", res, err)
+			}
+			if !acts["France"].selected {
+				t.Error("France was not selected")
+			}
+		})
+	}
+
+	t.Run("missing entry stays another one now", func(t *testing.T) {
+		o, acts := newList()
+		res, err := runFakeField(t, o, FieldRequest{Act: "pick_option", X: x, Y: y,
+			Window: "Save As", Name: "Spain", Kind: "listitem", Text: "France"})
+		wantRefused(t, res, err, 409, pcFieldSayAnother)
+		if acts["France"].invoked || acts["France"].selected {
+			t.Fatal("the list was changed")
+		}
+	})
+}
+
+func TestPCFieldGoneCarriedThroughHelper(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		mark pcFieldsResult
+	}{
+		{"slow", &uiaError{"find", uiaTimeout}, pcFieldsResult{Slow: true}},
+		{"gone", &uiaError{"pattern", uiaElementNotAvailable}, pcFieldsResult{Gone: true}},
+		{"failed", errors.New("boom"), pcFieldsResult{Failed: true}},
+		{"none", nil, pcFieldsResult{}},
+	} {
+		t.Run("mark "+c.name, func(t *testing.T) {
+			var res pcFieldsResult
+			markFieldsResult(&res, c.err)
+			if res.Slow != c.mark.Slow || res.Gone != c.mark.Gone || res.Failed != c.mark.Failed {
+				t.Fatalf("got %+v, want %+v", res, c.mark)
+			}
+			back := fieldsResultError(res)
+			if c.err == nil {
+				if back != nil {
+					t.Fatalf("nil error came back as %v", back)
+				}
+				return
+			}
+			if errors.Is(c.err, errPCSlow) {
+				if !errors.Is(back, errPCSlow) {
+					t.Fatalf("got %v, want slow", back)
+				}
+				return
+			}
+			if errors.Is(c.err, errPCFieldGone) {
+				if !errors.Is(back, errPCFieldGone) {
+					t.Fatalf("got %v, want gone", back)
+				}
+				return
+			}
+			if back == nil || errors.Is(back, errPCSlow) || errors.Is(back, errPCFieldGone) {
+				t.Fatalf("got %v, want a plain failure", back)
+			}
+		})
+	}
+
+	old := runFieldsHelper
+	t.Cleanup(func() { runFieldsHelper = old })
+	runFieldsHelper = func(context.Context, FieldRequest) ([]byte, error) {
+		return []byte(`{"res":{},"gone":true}`), nil
+	}
+	req := FieldRequest{Act: "fill_field", X: 0.25, Y: 0.5, Window: "Save As", Text: "x"}
+	if _, err := fieldsFromHelper(context.Background(), req); !errors.Is(err, errPCFieldGone) {
+		t.Fatalf("helper gone: %v", err)
+	}
+
+	var calls pcCalls
+	f := newPCFixture(t, &calls)
+	calls.answer = true
+	if code, _ := pcPairReq(f.h, pcTestKey, "Mac"); code != 200 {
+		t.Fatal("pair:", code)
+	}
+	f.pc.Fields = fieldsFromHelper
+	code, out := pcReq(f.h, "POST", "/pc/do", pcTestKey, pcBody(map[string]any{
+		"act": "fill_field", "x": 0.3, "y": 0.24, "window": "Save As", "text": "x"}))
+	if code != 409 || out["done"] != false || out["say"] != pcFieldSayGone {
+		t.Fatalf("gone HTTP: %d %v", code, out)
+	}
+}
+
+func TestPCFieldPatternFailureIsNotUnsupported(t *testing.T) {
+	box := editAt("box", 100, 100, 500, 140)
+	x, y := fieldRect(box)
+	for _, c := range []struct {
+		name     string
+		code     uint32
+		wantErr  bool
+		wantUnsu bool
+	}{
+		{"control vanished", 0x80040201, true, false},
+		{"windows refused", 0x80070005, true, false},
+		{"windows broke off", 0x80004005, true, false},
+		{"really no pattern", 0x80040204, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			act := &fakeAct{name: "box", patternErr: c.code}
+			o := newFakeFieldOS(t, map[string]*fakeAct{"box": act}, box)
+			res, err := runFakeField(t, o, FieldRequest{Act: "fill_field", X: x, Y: y, Window: "Save As", Text: "hi"})
+			if c.wantErr {
+				if err == nil || res.Done || res.Unsupported {
+					t.Fatalf("got %+v %v, want an error and no unsupported", res, err)
+				}
+				if o.sets != 0 || o.focus != 0 {
+					t.Fatalf("changed the box after a failed pattern: sets %d focus %d", o.sets, o.focus)
+				}
+				return
+			}
+			if err != nil || res.Done || !res.Unsupported || res.Status != 409 || res.Say != pcFieldSayFillNo {
+				t.Fatalf("got %+v %v, want unsupported", res, err)
+			}
+			if !c.wantUnsu {
+				t.Fatal("bad table")
+			}
+		})
+	}
+
+	t.Run("tick and pick too", func(t *testing.T) {
+		check := RawControl{Type: uiaCheckBox, Name: "check", label: "Dark", Toggle: true, Enabled: true,
+			Left: 100, Top: 100, Right: 140, Bottom: 140}
+		cx, cy := fieldRect(check)
+		o := newFakeFieldOS(t, map[string]*fakeAct{"check": {name: "check", toggle: true, patternErr: 0x80040201}}, check)
+		res, err := runFakeField(t, o, FieldRequest{Act: "set_tick", X: cx, Y: cy, Window: "Save As", On: true})
+		if err == nil || res.Done || res.Unsupported || o.acts["check"].toggleCalls != 0 {
+			t.Fatalf("tick: %+v %v", res, err)
+		}
+		combo := RawControl{Type: uiaComboBox, Name: "combo", label: "Country", Enabled: true,
+			Left: 100, Top: 100, Right: 400, Bottom: 130}
+		act := &fakeAct{name: "combo", expandable: true, expandState: uiaExpandCollapsed, patternErr: 0x80040201}
+		o2 := newFakeFieldOS(t, map[string]*fakeAct{"combo": act}, combo)
+		res, err = runFakeField(t, o2, FieldRequest{Act: "pick_option", X: x, Y: y, Window: "Save As", Text: "Germany"})
+		if err == nil || res.Done || res.Unsupported || act.expandState != uiaExpandCollapsed {
+			t.Fatalf("pick: %+v %v", res, err)
+		}
+	})
+}
+
+// A choice box with a text box in it: /controls may name either of them.
+func TestPCFieldChoiceBoxWithTextBox(t *testing.T) {
+	combo := RawControl{Type: uiaComboBox, Name: "combo", label: "Country", Enabled: true,
+		Left: 100, Top: 100, Right: 400, Bottom: 130}
+	for _, inner := range []RawControl{
+		{Type: uiaEdit, Name: "edit", Enabled: true, Left: 100, Top: 100, Right: 400, Bottom: 130},
+		{Type: uiaEdit, Name: "edit", Enabled: true, Left: 102, Top: 102, Right: 370, Bottom: 128},
+	} {
+		x, y := fieldRect(inner)
+		for _, want := range []struct {
+			name, kind string
+			ok         bool
+		}{{"Country", "combo box", true}, {"City", "combo box", false}, {"City", "edit", false}} {
+			o := newFakeFieldOS(t, map[string]*fakeAct{
+				"combo": {name: "combo", valuePattern: true},
+				"edit":  {name: "edit", valuePattern: true},
+			}, combo, inner)
+			res, err := runFakeField(t, o, FieldRequest{Act: "fill_field", X: x, Y: y, Window: "Save As",
+				Name: want.name, Kind: want.kind, Text: "France"})
+			if err != nil || res.Done != want.ok || (!want.ok && res.Error != pcFieldSayAnother) {
+				t.Fatalf("%+v: %+v %v", want, res, err)
+			}
+		}
+	}
+}
+
+func pressRaw(typ int32, name string) RawControl {
+	return RawControl{Type: typ, Name: name, label: name, Enabled: true,
+		Left: 100, Top: 100, Right: 200, Bottom: 140}
+}
+
+func pressTotal(a *fakeAct) int {
+	return a.invokeCalls + a.selectCalls + a.toggleCalls + a.expandCalls + a.collapseCalls
+}
+
+func TestPCFieldPressControlTypesAndPatterns(t *testing.T) {
+	cases := []struct {
+		name        string
+		raw         RawControl
+		act         func() *fakeAct
+		done        bool
+		unsupported bool
+		presses     int
+	}{
+		{"button invoke", pressRaw(uiaButton, "Save"), func() *fakeAct { return &fakeAct{name: "Save", invokable: true} }, true, false, 1},
+		{"button toggle", pressRaw(uiaButton, "Switch"), func() *fakeAct { return &fakeAct{name: "Switch", toggle: true, toggleState: uiaToggleOff} }, true, false, 1},
+		{"button expand collapsed", pressRaw(uiaButton, "More"), func() *fakeAct { return &fakeAct{name: "More", expandable: true, expandState: uiaExpandCollapsed} }, true, false, 1},
+		{"button collapse expanded", pressRaw(uiaButton, "More"), func() *fakeAct { return &fakeAct{name: "More", expandable: true, expandState: uiaExpandExpanded} }, true, false, 1},
+		{"button without a pattern", pressRaw(uiaButton, "Legacy"), func() *fakeAct { return &fakeAct{name: "Legacy"} }, false, true, 0},
+		{"button unsupported", pressRaw(uiaButton, "Save"), func() *fakeAct { return &fakeAct{name: "Save"} }, false, true, 0},
+		{"hyperlink invoke", pressRaw(uiaHyperlink, "Link"), func() *fakeAct { return &fakeAct{name: "Link", invokable: true} }, true, false, 1},
+		{"hyperlink toggle", pressRaw(uiaHyperlink, "Link"), func() *fakeAct { return &fakeAct{name: "Link", toggle: true} }, true, false, 1},
+		{"hyperlink expand", pressRaw(uiaHyperlink, "Link"), func() *fakeAct { return &fakeAct{name: "Link", expandable: true, expandState: uiaExpandCollapsed} }, true, false, 1},
+		{"hyperlink unsupported", pressRaw(uiaHyperlink, "Link"), func() *fakeAct { return &fakeAct{name: "Link"} }, false, true, 0},
+		{"tab select", pressRaw(uiaTabItem, "Home"), func() *fakeAct { return &fakeAct{name: "Home", selectionItem: true} }, true, false, 1},
+		{"tab already selected", pressRaw(uiaTabItem, "Home"), func() *fakeAct { return &fakeAct{name: "Home", selectionItem: true, selected: true} }, true, false, 0},
+		{"tab invoke fallback", pressRaw(uiaTabItem, "Home"), func() *fakeAct { return &fakeAct{name: "Home", invokable: true} }, true, false, 1},
+		{"tab unsupported", pressRaw(uiaTabItem, "Home"), func() *fakeAct { return &fakeAct{name: "Home"} }, false, true, 0},
+		{"menu invoke", pressRaw(uiaMenuItem, "Copy"), func() *fakeAct { return &fakeAct{name: "Copy", invokable: true} }, true, false, 1},
+		{"menu expand", pressRaw(uiaMenuItem, "Copy"), func() *fakeAct { return &fakeAct{name: "Copy", expandable: true, expandState: uiaExpandExpanded} }, true, false, 1},
+		{"menu unsupported", pressRaw(uiaMenuItem, "Copy"), func() *fakeAct { return &fakeAct{name: "Copy"} }, false, true, 0},
+		{"split invoke", pressRaw(uiaSplitButton, "Share"), func() *fakeAct { return &fakeAct{name: "Share", invokable: true} }, true, false, 1},
+		{"split expand", pressRaw(uiaSplitButton, "Share"), func() *fakeAct { return &fakeAct{name: "Share", expandable: true, expandState: uiaExpandExpanded} }, true, false, 1},
+		{"split unsupported", pressRaw(uiaSplitButton, "Share"), func() *fakeAct { return &fakeAct{name: "Share"} }, false, true, 0},
+		{"button prefers invoke", pressRaw(uiaButton, "Save"), func() *fakeAct {
+			return &fakeAct{name: "Save", invokable: true, toggle: true, expandable: true}
+		}, true, false, 1},
+		{"button prefers toggle", pressRaw(uiaButton, "Switch"), func() *fakeAct {
+			return &fakeAct{name: "Switch", toggle: true, expandable: true}
+		}, true, false, 1},
+		{"button prefers expand", pressRaw(uiaButton, "More"), func() *fakeAct {
+			return &fakeAct{name: "More", expandable: true, expandState: uiaExpandCollapsed}
+		}, true, false, 1},
+		{"tab prefers select", pressRaw(uiaTabItem, "Home"), func() *fakeAct {
+			return &fakeAct{name: "Home", selectionItem: true, invokable: true}
+		}, true, false, 1},
+		{"menu prefers invoke", pressRaw(uiaMenuItem, "Copy"), func() *fakeAct {
+			return &fakeAct{name: "Copy", invokable: true, expandable: true}
+		}, true, false, 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			act := c.act()
+			o := newFakeFieldOS(t, map[string]*fakeAct{c.raw.Name: act}, c.raw)
+			x, y := fieldRect(c.raw)
+			res, err := runFakeField(t, o, FieldRequest{Act: "press_control", X: x, Y: y,
+				Window: "Save As", Name: c.raw.Name})
+			if err != nil {
+				t.Fatalf("error %v", err)
+			}
+			if res.Done != c.done {
+				t.Fatalf("done %v, want %v: %+v", res.Done, c.done, res)
+			}
+			if c.unsupported {
+				if !res.Unsupported || res.Status != 409 || res.Say != pcFieldSayPressNo {
+					t.Fatalf("unsupported: %+v", res)
+				}
+			} else if c.done && (res.Say != pcFieldSayPressed || res.Match == nil || !*res.Match) {
+				t.Fatalf("answer: %+v", res)
+			}
+			if got := pressTotal(act); got != c.presses {
+				t.Fatalf("press calls %d, want %d: %+v", got, c.presses, act)
+			}
+			switch c.name {
+			case "button prefers invoke", "hyperlink invoke", "menu invoke", "split invoke", "menu prefers invoke", "tab invoke fallback":
+				if act.invokeCalls != 1 {
+					t.Fatalf("invoke calls %d", act.invokeCalls)
+				}
+			case "button prefers toggle", "hyperlink toggle":
+				if act.toggleCalls != 1 {
+					t.Fatalf("toggle calls %d", act.toggleCalls)
+				}
+			case "button expand collapsed", "button prefers expand", "hyperlink expand", "menu expand", "split expand":
+				if act.expandCalls != 1 {
+					t.Fatalf("expand calls %d", act.expandCalls)
+				}
+			case "button collapse expanded":
+				if act.collapseCalls != 1 {
+					t.Fatalf("collapse calls %d", act.collapseCalls)
+				}
+			case "tab select", "tab prefers select":
+				if act.selectCalls != 1 || !act.selected {
+					t.Fatalf("select calls %d selected %v", act.selectCalls, act.selected)
+				}
+			}
+		})
+	}
+}
+
+func TestPCFieldPressPrefersNameAndRefuses(t *testing.T) {
+	big := RawControl{Type: uiaButton, Name: "OK", label: "OK", Enabled: true, Left: 100, Top: 100, Right: 300, Bottom: 180}
+	small := RawControl{Type: uiaButton, Name: "Cancel", label: "Cancel", Enabled: true, Left: 120, Top: 110, Right: 160, Bottom: 150}
+	x, y := fieldRect(small)
+
+	t.Run("prefers the wanted name over the smallest", func(t *testing.T) {
+		ok := &fakeAct{name: "OK", invokable: true}
+		cancel := &fakeAct{name: "Cancel", invokable: true}
+		o := newFakeFieldOS(t, map[string]*fakeAct{"OK": ok, "Cancel": cancel}, big, small)
+		res, err := runFakeField(t, o, FieldRequest{Act: "press_control", X: x, Y: y,
+			Window: "Save As", Name: "OK", Kind: "button"})
+		if err != nil || !res.Done || res.Say != pcFieldSayPressed {
+			t.Fatalf("press: %+v %v", res, err)
+		}
+		if ok.invokeCalls != 1 || cancel.invokeCalls != 0 {
+			t.Fatalf("OK %d Cancel %d", ok.invokeCalls, cancel.invokeCalls)
+		}
+	})
+
+	t.Run("name mismatch presses nothing", func(t *testing.T) {
+		ok := &fakeAct{name: "OK", invokable: true}
+		cancel := &fakeAct{name: "Cancel", invokable: true}
+		o := newFakeFieldOS(t, map[string]*fakeAct{"OK": ok, "Cancel": cancel}, big, small)
+		res, err := runFakeField(t, o, FieldRequest{Act: "press_control", X: x, Y: y,
+			Window: "Save As", Name: "Apply"})
+		if err != nil || res.Done || res.Error != pcFieldSayAnother {
+			t.Fatalf("mismatch: %+v %v", res, err)
+		}
+		if pressTotal(ok) != 0 || pressTotal(cancel) != 0 {
+			t.Fatal("something was pressed")
+		}
+	})
+
+	t.Run("kind mismatch presses nothing", func(t *testing.T) {
+		ok := &fakeAct{name: "OK", invokable: true}
+		o := newFakeFieldOS(t, map[string]*fakeAct{"OK": ok}, big)
+		res, err := runFakeField(t, o, FieldRequest{Act: "press_control", X: x, Y: y,
+			Window: "Save As", Name: "OK", Kind: "link"})
+		if err != nil || res.Done || res.Error != pcFieldSayAnother || ok.invokeCalls != 0 {
+			t.Fatalf("kind mismatch: %+v %v calls %d", res, err, ok.invokeCalls)
+		}
+	})
+
+	t.Run("switched off", func(t *testing.T) {
+		off := small
+		off.Name, off.label, off.Enabled = "Save", "Save", false
+		act := &fakeAct{name: "Save", invokable: true}
+		o := newFakeFieldOS(t, map[string]*fakeAct{"Save": act}, off)
+		res, err := runFakeField(t, o, FieldRequest{Act: "press_control", X: x, Y: y,
+			Window: "Save As", Name: "Save"})
+		wantRefused(t, res, err, 409, pcFieldSayOff)
+		if pressTotal(act) != 0 {
+			t.Fatal("a switched off control was pressed")
+		}
+	})
+
+	t.Run("nothing there", func(t *testing.T) {
+		act := &fakeAct{name: "OK", invokable: true}
+		o := newFakeFieldOS(t, map[string]*fakeAct{"OK": act}, big)
+		res, err := runFakeField(t, o, FieldRequest{Act: "press_control", X: 0.9, Y: 0.9,
+			Window: "Save As", Name: "OK"})
+		wantRefused(t, res, err, 404, pcFieldSayPressNone)
+		if pressTotal(act) != 0 {
+			t.Fatal("something was pressed")
+		}
+	})
+
+	t.Run("wrong window", func(t *testing.T) {
+		act := &fakeAct{name: "OK", invokable: true}
+		o := newFakeFieldOS(t, map[string]*fakeAct{"OK": act}, big)
+		o.title = "Other"
+		res, err := runFakeField(t, o, FieldRequest{Act: "press_control", X: x, Y: y,
+			Window: "Save As", Name: "OK"})
+		wantRefused(t, res, err, 409, pcFieldSayMoved)
+		if pressTotal(act) != 0 {
+			t.Fatal("something was pressed")
+		}
+	})
+}
+
+func TestPCFieldPressHangsButReportsSent(t *testing.T) {
+	raw := pressRaw(uiaButton, "Save")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	released := make(chan struct{})
+	act := &fakeAct{name: "Save", invokable: true, toggle: true, expandable: true,
+		pressStarted: started, pressRelease: release, patternReleased: released}
+	o := newFakeFieldOS(t, map[string]*fakeAct{"Save": act}, raw)
+	x, y := fieldRect(raw)
+	begin := time.Now()
+	res, err := runFieldAction(o, FieldRequest{Act: "press_control", X: x, Y: y,
+		Window: "Save As", Name: "Save"}, time.Now().Add(5*time.Second))
+	elapsed := time.Since(begin)
+	if err != nil || !res.Done || res.Say != pcFieldSayPressSlow || res.Match == nil || *res.Match {
+		t.Fatalf("hung press: %+v %v", res, err)
+	}
+	if elapsed < time.Second || elapsed > 3*time.Second {
+		t.Fatalf("answer took %v, want about 1.5s", elapsed)
+	}
+	select {
+	case <-started:
+	default:
+		t.Fatal("the press call never started")
+	}
+	if act.invokeCalls != 1 || act.toggleCalls != 0 || act.expandCalls != 0 {
+		t.Fatalf("press calls: invoke %d toggle %d expand %d", act.invokeCalls, act.toggleCalls, act.expandCalls)
+	}
+	close(release)
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("the pattern was not given back")
+	}
+	o.clean(t)
+}
+
+func TestPCFieldPressErrorNeverPressesAgain(t *testing.T) {
+	raw := pressRaw(uiaButton, "Save")
+	x, y := fieldRect(raw)
+
+	t.Run("error is not followed by another pattern", func(t *testing.T) {
+		act := &fakeAct{name: "Save", invokable: true, toggle: true, expandable: true,
+			pressErr: 0x80004005}
+		o := newFakeFieldOS(t, map[string]*fakeAct{"Save": act}, raw)
+		res, err := runFakeField(t, o, FieldRequest{Act: "press_control", X: x, Y: y,
+			Window: "Save As", Name: "Save"})
+		if err != nil || !res.Done || res.Match == nil || *res.Match {
+			t.Fatalf("error result: %+v %v", res, err)
+		}
+		if act.invokeCalls != 1 || act.toggleCalls != 0 || act.expandCalls != 0 {
+			t.Fatalf("calls: invoke %d toggle %d expand %d",
+				act.invokeCalls, act.toggleCalls, act.expandCalls)
+		}
+	})
+
+	t.Run("timeout error means not answered yet", func(t *testing.T) {
+		act := &fakeAct{name: "Save", invokable: true, toggle: true, pressErr: uiaTimeout}
+		o := newFakeFieldOS(t, map[string]*fakeAct{"Save": act}, raw)
+		res, err := runFakeField(t, o, FieldRequest{Act: "press_control", X: x, Y: y,
+			Window: "Save As", Name: "Save"})
+		if err != nil || !res.Done || res.Match == nil || *res.Match || res.Say != pcFieldSayPressSlow ||
+			act.invokeCalls != 1 || act.toggleCalls != 0 {
+			t.Fatalf("timeout press: %+v %v calls %d/%d", res, err, act.invokeCalls, act.toggleCalls)
+		}
+	})
+
+	t.Run("tab select error does not try invoke", func(t *testing.T) {
+		tab := pressRaw(uiaTabItem, "Home")
+		tx, ty := fieldRect(tab)
+		act := &fakeAct{name: "Home", selectionItem: true, invokable: true, pressErr: 0x80004005}
+		o := newFakeFieldOS(t, map[string]*fakeAct{"Home": act}, tab)
+		res, err := runFakeField(t, o, FieldRequest{Act: "press_control", X: tx, Y: ty,
+			Window: "Save As", Name: "Home"})
+		if err != nil || !res.Done || res.Match == nil || *res.Match {
+			t.Fatalf("select error: %+v %v", res, err)
+		}
+		if act.selectCalls != 1 || act.invokeCalls != 0 {
+			t.Fatalf("calls: select %d invoke %d", act.selectCalls, act.invokeCalls)
+		}
+	})
+
+	t.Run("pattern error is an error and does not press", func(t *testing.T) {
+		act := &fakeAct{name: "Save", invokable: true, patternErr: uiaElementNotAvailable}
+		o := newFakeFieldOS(t, map[string]*fakeAct{"Save": act}, raw)
+		res, err := runFakeField(t, o, FieldRequest{Act: "press_control", X: x, Y: y,
+			Window: "Save As", Name: "Save"})
+		if err == nil || res.Done || res.Unsupported || act.invokeCalls != 0 {
+			t.Fatalf("pattern error: %+v %v calls %d", res, err, act.invokeCalls)
+		}
+	})
+}
+
+func TestPCFieldPressWritesSentBeforeCall(t *testing.T) {
+	raw := pressRaw(uiaButton, "Save")
+	act := &fakeAct{name: "Save", invokable: true}
+	o := newFakeFieldOS(t, map[string]*fakeAct{"Save": act}, raw)
+	o.helperMode = true
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	restored := false
+	restore := func() {
+		if !restored {
+			os.Stdout = old
+			restored = true
+			w.Close()
+		}
+	}
+	defer restore()
+	x, y := fieldRect(raw)
+	res, rerr := runFieldAction(o, FieldRequest{Act: "press_control", X: x, Y: y,
+		Window: "Save As", Name: "Save"}, time.Now().Add(time.Second))
+	restore()
+	out, _ := io.ReadAll(r)
+	r.Close()
+	o.clean(t)
+	if rerr != nil || !res.Done || res.Say != pcFieldSayPressed {
+		t.Fatalf("helper press: %+v %v", res, rerr)
+	}
+	if string(out) != string(pcFieldSentLine) {
+		t.Fatalf("sent line %q", out)
+	}
+	if act.invokeCalls != 1 {
+		t.Fatalf("invoke calls %d", act.invokeCalls)
+	}
+}
+
+func TestPCFieldPressHTTP(t *testing.T) {
+	var calls pcCalls
+	f := newPCFixture(t, &calls)
+	calls.answer = true
+	if code, _ := pcPairReq(f.h, pcTestKey, "Mac"); code != 200 {
+		t.Fatal("pair:", code)
+	}
+	var got []FieldRequest
+	f.pc.Fields = func(ctx context.Context, req FieldRequest) (FieldResult, error) {
+		got = append(got, req)
+		return fieldDone(true, pcFieldSayPressed), nil
+	}
+	for _, body := range []map[string]any{
+		{"act": "press_control", "x": 0.2, "y": 0.2, "window": "W"},
+		{"act": "press_control", "x": 0.2, "y": 0.2, "window": "W", "name": "  "},
+		{"act": "press_control", "x": 0.2, "y": 0.2, "name": "OK"},
+		{"act": "press_control", "y": 0.2, "window": "W", "name": "OK"},
+	} {
+		code, out := pcReq(f.h, "POST", "/pc/do", pcTestKey, pcBody(body))
+		if code != 400 || out["done"] != false || out["say"] == "" {
+			t.Errorf("%v: %d %v", body, code, out)
+		}
+	}
+	if len(got) != 0 {
+		t.Fatalf("bad requests reached the worker: %+v", got)
+	}
+	calls.reset()
+	code, out := pcReq(f.h, "POST", "/pc/do", pcTestKey, pcBody(map[string]any{
+		"act": "press_control", "x": 0.3, "y": 0.24, "window": "Save As", "name": "OK", "kind": "button"}))
+	if code != 200 || out["done"] != true || out["match"] != true || out["say"] != pcFieldSayPressed {
+		t.Fatalf("press http: %d %v", code, out)
+	}
+	if len(got) != 1 || got[0].Act != "press_control" || got[0].Name != "OK" || got[0].Kind != "button" ||
+		got[0].Window != "Save As" || got[0].X != 0.3 || got[0].Y != 0.24 {
+		t.Fatalf("worker request: %+v", got)
+	}
+	pcCheckStrings(t, "logs", calls.logs, "pc press_control")
+	f.pc.Fields = func(context.Context, FieldRequest) (FieldResult, error) {
+		return fieldDone(false, pcFieldSayPressSlow), nil
+	}
+	code, out = pcReq(f.h, "POST", "/pc/do", pcTestKey, pcBody(map[string]any{
+		"act": "press_control", "x": 0.3, "y": 0.24, "window": "Save As", "name": "OK"}))
+	if code != 200 || out["done"] != true || out["match"] != false || out["say"] != pcFieldSayPressSlow {
+		t.Fatalf("slow press http: %d %v", code, out)
+	}
+}
+
+func TestPCFieldPressHelperChild(t *testing.T) {
+	mode := os.Getenv("ANTCLOUD_FIELD_PRESS_CHILD")
+	if mode == "" {
+		return
+	}
+	os.Stdout.Write(pcFieldSentLine)
+	if mode == "hang" {
+		time.Sleep(30 * time.Second)
+	} else {
+		out, _ := json.Marshal(pcFieldsResult{Res: fieldDone(true, pcFieldSayPressed)})
+		os.Stdout.Write(append(out, '\n'))
+	}
+	os.Exit(0)
+}
+
+func TestPCFieldPressParentWaitsAndEndsTheChild(t *testing.T) {
+	if os.Getenv("ANTCLOUD_FIELD_PRESS_CHILD") != "" {
+		t.Skip("child")
+	}
+	run := func(mode string) (pcFieldsResult, time.Duration, error) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestPCFieldPressHelperChild$")
+		cmd.Env = append(os.Environ(), "ANTCLOUD_FIELD_PRESS_CHILD="+mode)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		begin := time.Now()
+		out, err := runFieldsHelperCmd(ctx, cmd)
+		var res pcFieldsResult
+		if err == nil {
+			err = json.Unmarshal(out, &res)
+		}
+		return res, time.Since(begin), err
+	}
+	t.Run("no answer in time", func(t *testing.T) {
+		res, elapsed, err := run("hang")
+		if err != nil || !res.Res.Done || res.Res.Say != pcFieldSayPressSlow ||
+			res.Res.Match == nil || *res.Res.Match {
+			t.Fatalf("hung helper: %+v %v", res, err)
+		}
+		if elapsed < time.Second || elapsed > 3*time.Second {
+			t.Fatalf("answer took %v, want about 1.5s", elapsed)
+		}
+	})
+	t.Run("answer in time", func(t *testing.T) {
+		res, elapsed, err := run("answer")
+		if err != nil || !res.Res.Done || res.Res.Say != pcFieldSayPressed {
+			t.Fatalf("helper answer: %+v %v", res, err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("answer took %v", elapsed)
+		}
+	})
+}
+
+func TestPCFieldNamesOfSignsOnlyMustBeTheSame(t *testing.T) {
+	arrow, none := pressRaw(uiaButton, "\u2192"), pressRaw(uiaButton, "")
+	if !pcFieldSameControl(arrow, "\u2192", "") || pcFieldSameControl(none, "\u2192", "") ||
+		pcFieldSameControl(arrow, "\u2715", "") {
+		t.Fatal("signs were not compared")
+	}
+}
+
+func TestPCFieldPressTakesTheOneWhoseMiddleWasGiven(t *testing.T) {
+	at := func(l, tp, r, b float64) liveControl {
+		c := pressRaw(uiaButton, "Save")
+		c.Left, c.Top, c.Right, c.Bottom = l, tp, r, b
+		return liveControl{raw: c}
+	}
+	cs := []liveControl{at(140, 90, 160, 110), at(0, 0, 320, 200)}
+	if i, _ := pickPressControl(cs, "Save", "", 150, 100); i != 0 {
+		t.Fatal("the nearer one was not taken:", i)
+	}
+	cs[0], cs[1] = at(148, 98, 200, 130), at(0, 0, 300, 200)
+	if i, _ := pickPressControl(cs, "Save", "", 150, 100); i != 1 {
+		t.Fatal("a smaller one beside the place was taken:", i)
+	}
+}
+
+func TestPCFieldPressSentLateIsNeverCalledNotPressed(t *testing.T) {
+	old := runFieldsHelper
+	defer func() { runFieldsHelper = old }()
+	runFieldsHelper = func(ctx context.Context, req FieldRequest) ([]byte, error) {
+		<-ctx.Done()
+		out, _ := json.Marshal(pcFieldsResult{Res: fieldDone(false, pcFieldSayPressSlow)})
+		return out, nil
+	}
+	for name, act := range map[string]func(context.Context, FieldRequest) (FieldResult, error){
+		"answer after the limit": fieldsFromHelper,
+		"no answer at all": func(context.Context, FieldRequest) (FieldResult, error) {
+			time.Sleep(time.Second)
+			return FieldResult{}, errPCSlow
+		},
+	} {
+		p := &PC{Fields: act, fieldsWait: 20 * time.Millisecond}
+		w := httptest.NewRecorder()
+		p.runField(w, context.Background(), FieldRequest{Act: "press_control"})
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"done":true`) ||
+			!strings.Contains(w.Body.String(), `"match":false`) {
+			t.Fatal(name, w.Code, w.Body.String())
+		}
 	}
 }

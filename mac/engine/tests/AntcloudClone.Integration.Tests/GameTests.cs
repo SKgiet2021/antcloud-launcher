@@ -269,6 +269,19 @@ public sealed class GameTests : IDisposable
     }
 
     [Fact]
+    public async Task A_long_game_name_is_shortened_without_cutting_a_character_in_half()
+    {
+        var longName = new string('a', 38) + "\U0001F600" + "tail";
+        _link.Games = [Cs with { Name = longName }, Dota, Chrome];
+        var games = await CreateWithGames();
+        games.OnState(SessionState.Streaming);
+
+        games.Play(Cs.Id);
+
+        await Until(() => _notes.Contains("Opening " + new string('a', 38) + "…"));
+    }
+
+    [Fact]
     public async Task The_requests_match_what_the_helper_expects()
     {
         var asked = new List<string>();
@@ -423,6 +436,30 @@ public sealed class GameTests : IDisposable
     }
 
     [Fact]
+    public async Task A_game_that_opens_just_after_the_stream_was_hidden_is_the_active_one()
+    {
+        var games = await CreateWithGames();
+        games.OnState(SessionState.Streaming);
+        games.Play(Cs.Id);
+        await Until(() => games.Current.Active?.Id == Cs.Id && games.Current.Pending is null);
+        var told = 0;
+        games.GameOpened = _ =>
+        {
+            told++;
+            return Task.CompletedTask;
+        };
+
+        _link.Reachable = false;
+        games.Play(Dota.Id);
+        games.OnState(SessionState.KeepAlive);
+        _link.Reachable = true;
+        await Until(() => games.Current.Pending is null);
+
+        Assert.Equal(Dota.Id, games.Current.Active?.Id);
+        Assert.Equal(0, told); // No picture is open, so there is no mouse to set.
+    }
+
+    [Fact]
     public async Task The_active_game_is_set_when_opened_and_cleared_when_the_stream_ends()
     {
         var games = await CreateWithGames();
@@ -446,10 +483,66 @@ public sealed class GameTests : IDisposable
         Assert.Equal(Cs.Id, games.Current.Active?.Id);
 
         games.OnState(SessionState.KeepAlive);
-        Assert.Null(games.Current.Active);
+        Assert.Equal(Cs.Id, games.Current.Active?.Id);
         games.OnState(SessionState.Streaming);
+        Assert.Equal(Cs.Id, games.Current.Active?.Id);
         games.OnState(SessionState.Idle);
         Assert.Null(games.Current.Active);
+    }
+
+    [Theory]
+    [InlineData(SessionState.KeepAlive)]
+    [InlineData(SessionState.Connecting)]
+    [InlineData(SessionState.Ready)]
+    public async Task The_active_game_stays_while_the_stream_is_hidden_or_reconnecting(SessionState next)
+    {
+        var games = await CreateWithGames();
+        games.OnState(SessionState.Streaming);
+        games.Play(Cs.Id);
+        await Until(() => games.Current.Active?.Id == Cs.Id && games.Current.Pending is null);
+
+        games.OnState(next);
+
+        Assert.Equal(Cs.Id, games.Current.Active?.Id);
+        Assert.Equal(Cs.Id, games.ActiveId);
+    }
+
+    [Theory]
+    [InlineData(SessionState.Idle)]
+    [InlineData(SessionState.Cooldown)]
+    [InlineData(SessionState.Error)]
+    [InlineData(SessionState.LoggedOut)]
+    [InlineData(SessionState.Starting)]
+    [InlineData(SessionState.Booting)]
+    public async Task The_active_game_is_cleared_when_the_pc_ends_or_restarts(SessionState end)
+    {
+        var games = await CreateWithGames();
+        games.OnState(SessionState.Streaming);
+        games.Play(Cs.Id);
+        await Until(() => games.Current.Active?.Id == Cs.Id && games.Current.Pending is null);
+
+        games.OnState(end);
+
+        Assert.Null(games.Current.Active);
+        Assert.Null(games.ActiveId);
+    }
+
+    [Fact]
+    public async Task A_shown_choice_that_cannot_be_saved_keeps_the_old_choice_and_says_why()
+    {
+        var games = await CreateWithGames();
+        games.SetShown(Cs.Id, false);
+        var file = Path.Combine(_directory, "games.json");
+        File.Delete(file);
+        Directory.CreateDirectory(file);
+
+        var error = Assert.Throws<NovaBridgeException>(() => games.SetShown(Cs.Id, true));
+        Assert.Equal("gameSettingsNotSaved", error.Code);
+        Assert.Equal("Your changes could not be saved. Check that your disk has space, then try again.", error.Message);
+        Assert.False(games.Current.Games.Single(game => game.Id == Cs.Id).Shown);
+
+        Assert.Throws<NovaBridgeException>(() => games.SetShown(Dota.Id, false));
+        Assert.True(games.Current.Games.Single(game => game.Id == Dota.Id).Shown);
     }
 
     [Fact]

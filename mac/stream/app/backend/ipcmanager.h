@@ -51,23 +51,22 @@ private slots:
     void onClientDisconnected();
 
 private:
+    void dropClient(QLocalSocket* client);
     void send(const QJsonObject& object, QLocalSocket* client);
     void broadcast(const QJsonObject& object);
 #ifdef Q_OS_DARWIN
     bool handleRecording(const QString& command, const QJsonObject& object);
-    bool handleVega(const QString& command, const QJsonObject& object, QLocalSocket* client);
+    bool handleVega(const QString& command, const QJsonObject& object, QLocalSocket* client, qint64 bytes);
     void sendVegaReply(QLocalSocket* client, const QString& id, bool ok,
                        const QJsonObject& extra = QJsonObject(),
                        const QString& error = QString());
     void endVegaRun();
     static void deliverVegaReply(QLocalSocket* client, const QString& id, bool ok,
                                  const QJsonObject& extra, const QString& error);
-    static void deliverVegaReplyOnMain(QLocalSocket* client, const QString& id, bool ok,
-                                       const QJsonObject& extra, const QString& error);
 
     QLocalSocket* m_VegaClient = nullptr;
     bool m_VegaActive = false;
-    bool m_VegaHandSent = false;
+    std::chrono::steady_clock::time_point m_VegaLastHand{};
     std::chrono::steady_clock::time_point m_VegaLastCommand{};
 #endif
 

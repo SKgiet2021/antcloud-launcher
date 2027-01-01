@@ -153,6 +153,85 @@ public class AntcloudApiClientTests
         Assert.Equal("Partial", maintenance.Message);
     }
 
+    public static TheoryData<int, string> LoginPagesInFrontOfTheService()
+    {
+        var data = new TheoryData<int, string>();
+        foreach (var status in new[] { 302, 307, 403, 511 })
+        {
+            data.Add(status, "<!DOCTYPE html><title>Sign in</title>");
+        }
+
+        data.Add(403, "  \uFEFF<html><body>Sign in</body></html>");
+        data.Add(511, string.Empty);
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(LoginPagesInFrontOfTheService))]
+    public async Task A_login_page_in_front_of_the_service_is_trouble_at_the_server(int status, string body)
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json(body, (HttpStatusCode)status));
+
+        var error = await Assert.ThrowsAsync<AntcloudApiException>(() => client.LoginAsync("a@b.com", "secret"));
+
+        Assert.Contains("(HTTP 502)", error.Message);
+        Assert.DoesNotContain("invalid", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("serverProblem", HostErrorMapper.FromException(error));
+    }
+
+    [Fact]
+    public async Task A_login_page_on_refresh_is_not_a_refused_sign_in()
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("<html><body>Sign in</body></html>", HttpStatusCode.Forbidden));
+
+        var error = await Assert.ThrowsAsync<AntcloudApiException>(() => client.RefreshAsync("refresh-1"));
+
+        Assert.Equal(502, error.StatusCode);
+        Assert.Equal("serverProblem", HostErrorMapper.FromException(error));
+    }
+
+    public static TheoryData<int, string> RefusalsOfTheService()
+    {
+        var data = new TheoryData<int, string>();
+        foreach (var status in new[] { 400, 401, 403 })
+        {
+            foreach (var body in new[] { string.Empty, "{\"errors\":[{\"message\":\"Wrong password\"}]}", "Refused" })
+            {
+                data.Add(status, body);
+            }
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(RefusalsOfTheService))]
+    public async Task A_refusal_keeps_its_status(int status, string body)
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json(body, (HttpStatusCode)status));
+
+        var error = await Assert.ThrowsAsync<AntcloudApiException>(() => client.LoginAsync("a@b.com", "secret"));
+
+        Assert.Equal(status, error.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(429)]
+    [InlineData(500)]
+    [InlineData(503)]
+    public async Task A_busy_or_broken_server_keeps_its_status_even_with_a_web_page(int status)
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("<html><body>Try later</body></html>", (HttpStatusCode)status));
+
+        var error = await Assert.ThrowsAsync<AntcloudApiException>(() => client.GetMeAsync("access-1"));
+
+        Assert.Equal(status, error.StatusCode);
+    }
+
     public static TheoryData<string, string> AnswersOfSomebodyElse()
     {
         var data = new TheoryData<string, string>();
@@ -189,6 +268,21 @@ public class AntcloudApiClientTests
         Assert.Contains("(HTTP 502)", error.Message);
         Assert.DoesNotContain("invalid", error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(call == "vmIp" ? "vmissue" : "serverProblem", HostErrorMapper.FromException(error));
+    }
+
+    [Theory]
+    [InlineData(500, "<html>Unavailable</html>", false)]
+    [InlineData(500, """{"message":"server error"}""", false)]
+    [InlineData(500, """{"message":"VM is not running"}""", true)]
+    [InlineData(200, """{"vmip":null}""", true)]
+    [InlineData(200, "{}", false)]
+    public async Task The_VM_lookup_needs_a_clear_answer_from_the_second_address(int status, string body, bool absent)
+    {
+        var (client, handler) = Create();
+        handler.Responses.Enqueue(HttpResponses.Json("""{"vmip":""}"""));
+        handler.Responses.Enqueue(HttpResponses.Json(body, (HttpStatusCode)status));
+        var error = await Assert.ThrowsAsync<AntcloudApiException>(() => client.GetVmIpAsync("access-1"));
+        Assert.Equal(absent, error.VmAbsent);
     }
 
     [Fact]

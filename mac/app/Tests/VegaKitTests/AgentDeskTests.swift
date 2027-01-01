@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import VegaKit
@@ -32,6 +33,11 @@ import Testing
     var onChange: (@MainActor (AgentJob) async -> AgentReply)?
     var onAct: (@MainActor (AgentStep, AgentJob) async -> AgentReply)?
     var onFinish: (@MainActor (String, Bool, AgentJob) async -> Void)?
+    var web: (any WebLook)?
+    var notes: Notes?
+    var remembers = true
+    var checksDone = false
+    var lookView: AgentView?
     weak var desk: AgentDesk?
 
     var app: AgentApp {
@@ -54,7 +60,12 @@ import Testing
             finish: { [self] say, done, job in
                 finishes.append((say, done, job))
                 if let onFinish { await onFinish(say, done, job) }
-            }
+            },
+            look: { [self] in lookView },
+            web: { [self] in web },
+            notes: notes,
+            remembers: { [self] in remembers },
+            checksDone: checksDone
         )
     }
 }
@@ -121,6 +132,62 @@ struct AgentDeskTests {
         #expect(box.sent[3].when == "WHEN_IDLE")
         #expect(box.finishes.count == 1)
         #expect(box.finishes[0].say == "Notepad has the text." && box.finishes[0].done)
+        #expect(desk.job == nil)
+    }
+
+    @Test func doneIsCheckedOnceMoreWithTheNewestPicture() async throws {
+        let box = DeskBox()
+        box.checksDone = true
+        box.changeReply = AgentReply(text: "The screen now.", jpeg: Data([9]))
+        var dead = true
+        box.actReply = { _ in
+            defer { dead = false }
+            return dead ? AgentReply(text: "Clicked 4. Nothing changed.", jpeg: Data([3]), stuck: true) : AgentReply(text: "Acted.", jpeg: Data([4]))
+        }
+        let desk = makeDesk(box)
+        desk.ownerSpoke()
+        deskSend(desk, box, "p", .plan(wish: "Open Notepad", todo: ["Open Notepad"]))
+        try await until { box.sent.count == 1 }
+        deskSend(desk, box, "a1", step(1, .show("Notes")))
+        try await until { box.sent.count == 2 }
+        deskSend(desk, box, "a2", step(1, .open("Notepad")))
+        try await until { box.sent.count == 3 }
+
+        let done = AgentCall.finish(done: true, proof: "it is open", say: "Notepad is open.", checks: ["Notepad is open"])
+        deskSend(desk, box, "f1", done)
+        try await until { box.sent.count == 4 }
+        #expect(box.finishes.isEmpty)
+        #expect(box.sent[3].picture == Data([9]))
+        #expect(box.sent[3].result.contains("The screen now."))
+        #expect(box.sent[3].result.contains("Not closed yet"))
+        #expect(box.sent[3].result.contains("These steps changed nothing: "))
+
+        deskSend(desk, box, "f2", done)
+        try await until { box.sent.count == 5 }
+        #expect(box.finishes.count == 1)
+        #expect(desk.job == nil)
+    }
+
+    @Test func aFailedLastLookIsNoProofForDone() async throws {
+        let box = DeskBox()
+        box.checksDone = true
+        box.changeReply = AgentReply(text: "I could not look.", stuck: true)
+        let desk = makeDesk(box)
+        desk.ownerSpoke()
+        deskSend(desk, box, "p", .plan(wish: "Open Notepad", todo: ["Open Notepad"]))
+        try await until { box.sent.count == 1 }
+        deskSend(desk, box, "a", step(1, .open("Notepad")))
+        try await until { box.sent.count == 2 }
+        let done = AgentCall.finish(done: true, proof: "it is open", say: "Notepad is open.", checks: ["Notepad is open"])
+        deskSend(desk, box, "f1", done)
+        try await until { box.sent.count == 3 }
+        #expect(box.sent[2].picture == nil)
+        #expect(!box.sent[2].result.contains("newest picture"))
+        #expect(box.finishes.isEmpty)
+        box.changeReply = AgentReply(text: "The stream is gone.", over: true)
+        deskSend(desk, box, "f2", done)
+        try await until { box.sent.count == 4 }
+        #expect(box.finishes.isEmpty)
         #expect(desk.job == nil)
     }
 
@@ -214,7 +281,7 @@ struct AgentDeskTests {
         try await until { box.sent.count == 3 }
         deskSend(desk, box, "a3", step(1, act))
         try await until { box.sent.count == 4 }
-        #expect(box.sent[3].result == "Not done: this did not work twice. This is the same step again. Do it another way: click the field first, use the keyboard, or open the menu.")
+        #expect(box.sent[3].result == "Not done: this did not work twice. This is the same step again. Do it another way: click the field first, or open the menu.")
         #expect(box.sent[3].when == "WHEN_IDLE")
         #expect(box.acts.count == 2)
     }
@@ -253,7 +320,10 @@ struct AgentDeskTests {
         #expect(desk.job != nil)
         deskSend(desk, box, "f2", .finish(done: true, proof: "it shows", say: "Done."))
         try await until { box.sent.count == 4 }
-        #expect(box.sent[3].result == "The job is closed. Tell the owner in one short sentence. For a new wish, call plan first.")
+        #expect(box.sent[3].result.contains("point 2 (Write text)") && box.finishes.isEmpty)
+        deskSend(desk, box, "f3", .finish(done: true, proof: "it shows", say: "Done."))
+        try await until { box.sent.count == 5 }
+        #expect(box.sent[4].result == "The job is closed. Tell the owner in one short sentence. For a new wish, call plan first.")
         #expect(box.finishes.count == 1)
         #expect(desk.job == nil)
     }
@@ -291,6 +361,23 @@ struct AgentDeskTests {
         try await until { box.sent.count == 1 }
         #expect(box.sent[0].result == "For a new wish, call plan first. It gives you the picture and the list.")
         #expect(box.acts.isEmpty)
+    }
+
+    /// A second wish where she acts at once: the job opens with the owner's words, nothing runs yet, and it can't be forgotten.
+    @Test func actingAtOnceOpensTheJobAndRunsNothing() async throws {
+        let box = DeskBox(), desk = makeDesk(box)
+        desk.ownerWords = { "Click the\nsearch box" }
+        desk.ownerSpoke()
+        deskSend(desk, box, "a1", step(1))
+        try await until { box.sent.count == 1 }
+        #expect(box.sent[0].result.contains(AgentDesk.notYet))
+        #expect(box.acts.isEmpty)
+        #expect(desk.job?.todo.map(\.text) == ["Click the search box"])
+        deskSend(desk, box, "f", .finish(done: true, proof: "Clicked", say: "It is clicked.", checks: ["clicked"]))
+        try await until { box.sent.count == 2 }
+        #expect(box.finishes.isEmpty && desk.job != nil)
+        deskSend(desk, box, "a2", step(1))
+        try await until { box.acts.count == 1 }
     }
 
     @Test func stoppedEndsTheJobAndWaitsForTheOwner() async throws {
@@ -550,17 +637,23 @@ struct AgentDeskTests {
         #expect(box.acts.count == 3)
     }
 
-    @Test func finishAfterAStepThatDidNothingIsAskedOnce() async throws {
+    @Test func finishAfterAStepThatDidNothingIsRefusedThenClosedUnconfirmed() async throws {
         let box = DeskBox(), desk = try await started(box)
         box.actReply = { _ in AgentReply(text: "Clicked.", jpeg: Data([3]), stuck: true) }
         deskSend(desk, box, "a", step(1))
         try await until { box.sent.count == 2 }
-        deskSend(desk, box, "f", .finish(done: true, proof: "x", say: "Done.", checks: ["Text is there"]))
+        let finish = AgentCall.finish(done: true, proof: "x", say: "Done.", checks: ["Text is there"])
+        deskSend(desk, box, "f", finish)
         try await until { box.sent.count == 3 }
         #expect(box.sent[2].result.hasPrefix("Not finished: the last step changed nothing") && desk.job != nil)
-        deskSend(desk, box, "g", .finish(done: true, proof: "x", say: "Done.", checks: ["Text is there"]))
+        #expect(box.sent[2].result.contains("Point 1 (Write)") && box.sent[2].result.hasSuffix("Do not tell the owner it is done."))
+        deskSend(desk, box, "g", finish)
         try await until { box.sent.count == 4 }
-        #expect(desk.job == nil && box.finishes.count == 1)
+        #expect(box.sent[3].result.hasPrefix("Not finished: the last step changed nothing") && desk.job != nil)
+        deskSend(desk, box, "h", finish)
+        try await until { box.sent.count == 5 }
+        #expect(box.sent[4].result.hasPrefix("Closed, but the app could not confirm: point 1 (Write)."))
+        #expect(desk.job == nil && box.finishes.count == 1 && box.finishes[0].done == false)
     }
 
     @Test func aSilentVoiceIsRemindedOfAnOpenJob() async throws {
@@ -613,6 +706,29 @@ struct AgentDeskTests {
         #expect(box.acts.map(\.point) == [2])
         #expect(box.finishes.isEmpty && box.changes.isEmpty)
         #expect(desk.job?.todo.map(\.state) == [.open, .working])
+    }
+
+    @Test func queuedPlacesAndNotesBelongToThePictureTheyCameFrom() async throws {
+        let box = DeskBox(), desk = makeDesk(box)
+        desk.ownerSpoke()
+        deskSend(desk, box, "p", .plan(wish: "Go", todo: ["Next"]))
+        try await until { box.sent.count == 1 }
+        let actions: [AgentDo] = [
+            .point(AgentPoint(x: 400, y: 500, target: "Next")),
+            .point(AgentPoint(x: 400, y: 500, picture: 2, target: "Next")),
+            .lookClose(x: nil, y: nil, mark: 3), .lookClose(x: 400, y: 500, mark: nil),
+            .teach([AgentNote(mark: 3, words: "Click here")]), .draw("[]", mark: 3)
+        ]
+        deskSend(desk, box, "open", step(1, .open("Notes")))
+        for (i, action) in actions.enumerated() {
+            deskSend(desk, box, "old\(i)", step(1, action))
+        }
+        try await until { box.sent.count == actions.count + 2 }
+        #expect(box.acts.map(\.act) == [.open("Notes")])
+        #expect(box.sent.dropFirst(2).allSatisfy { $0.result.contains("Those numbers may have changed") })
+        deskSend(desk, box, "fresh", step(1, actions[0]))
+        try await until { box.sent.last?.id == "fresh" }
+        #expect(box.acts.last?.act == actions[0])
     }
 
     @Test func lostPlansAndNumberedActionsNeedTheNewestPicture() async throws {
@@ -782,7 +898,7 @@ struct AgentDeskTests {
 
     @Test func aNoIsLeftOutWithoutRetryOrEndingTheJob() async throws {
         for bySpeech in [true, false] {
-            let box = DeskBox(), desk = try await started(box, ["Close", "Read"])
+            let box = DeskBox(), desk = try await started(box, ["Close", "Write text"])
             let gate = DeskGate()
             var told: [String] = []
             desk.remind = { told.append($0) }
@@ -804,7 +920,11 @@ struct AgentDeskTests {
             #expect(result.contains("Do not try it another way") && !result.contains("did not work"))
             deskSend(desk, box, "f", .finish(done: true, proof: "Visible.", say: "I left it open.", checks: ["Left open", "Text visible"]))
             try await until { box.sent.last?.id == "f" }
-            #expect(box.finishes.count == 1 && desk.job == nil)
+            #expect(box.sent.last?.result.contains("point 2 (Write text)") == true)
+            #expect(box.finishes.isEmpty && desk.job != nil)
+            deskSend(desk, box, "f2", .finish(done: true, proof: "Visible.", say: "I left it open.", checks: ["Left open", "Text visible"]))
+            try await until { box.finishes.count == 1 && desk.job == nil }
+            #expect(box.finishes[0].done == true)
         }
     }
 
@@ -879,12 +999,15 @@ struct AgentDeskTests {
         deskSend(desk, box, "one", finish)
         deskSend(desk, box, "two", finish)
         deskSend(desk, box, "three", finish)
-        deskSend(desk, box, "four", step(1))
-        try await until({ box.sent.count == 6 }, timeout: .seconds(1))
+        deskSend(desk, box, "four", finish)
+        deskSend(desk, box, "five", step(1))
+        try await until({ box.sent.count == 7 }, timeout: .seconds(1))
         #expect(box.sent[2].result.contains("Point 2 (Read)"))
         #expect(box.sent[3].result.contains("last step changed nothing"))
-        #expect(box.sent[4].result.contains("closed") && box.sent[5].result.contains("new wish"))
-        #expect(box.acts.count == 1 && box.finishes.count == 1)
+        #expect(box.sent[4].result.contains("last step changed nothing") && box.sent[4].result.hasSuffix("Do not tell the owner it is done."))
+        #expect(box.sent[5].result.hasPrefix("Closed, but the app could not confirm: point 1 (Write)"))
+        #expect(box.sent[6].result.contains("new wish"))
+        #expect(box.acts.count == 1 && box.finishes.count == 1 && box.finishes[0].done == false)
     }
 
     @Test func stepLimitCountsTheWholeGroupBeforeItRuns() async throws {
@@ -1355,7 +1478,7 @@ struct AgentDeskTests {
         }
         #expect(!box.sent[1].result.contains("Three tries"))
         #expect(!box.sent[2].result.contains("Three tries"))
-        #expect(box.sent[3].result.contains("Three tries for this point came to nothing. Do it in a completely different way: open the program or folder by name, use the direct command for files, or use the keyboard."))
+        #expect(box.sent[3].result.contains("Three tries for this point came to nothing. Do it in a completely different way: open the program or folder by name, use the direct command for files, look closer at the place, or use the keyboard as the very last way."))
         #expect(box.acts.count == 3)
     }
 
@@ -1448,5 +1571,552 @@ struct AgentDeskTests {
         #expect(box.sent[4].result == "The job is closed. Tell the owner in one short sentence. For a new wish, call plan first.")
         #expect(box.sent.map(\.id) == ["p", "a1", "a2", "a3", "f"])
         #expect(box.acts.count == 3 && box.finishes.count == 1 && desk.job == nil)
+    }
+
+    @Test func aFillThenTabIsNoProofOfSending() async throws {
+        let box = DeskBox(), desk = try await started(box, ["Submit the form"])
+        box.actReply = { _ in AgentReply(text: "Filled in the box. The page changed.", jpeg: Data([4])) }
+        let step = AgentStep(see: "the form", point: 1, act: .fill("hello", mark: 3), then: [.press(KeyPress("tab")!, times: 1)])
+        deskSend(desk, box, "a", .act(step))
+        try await until { box.sent.count == 2 }
+        let finish = AgentCall.finish(done: true, proof: "Sent.", say: "Sent.", checks: ["The form was sent"])
+        deskSend(desk, box, "f", finish)
+        try await until { box.sent.count == 3 }
+        #expect(box.sent[2].result.hasPrefix("Not finished"))
+        #expect(box.sent[2].result.contains("submitting or sending"))
+        #expect(box.finishes.isEmpty && desk.job != nil)
+    }
+
+    /// Sending by pointing at the button is proof like a click by number; pointing at Cancel is not.
+    @Test(arguments: [("Send button", true), ("Cancel", false)])
+    func pointingAtSendProvesSending(target: String, proves: Bool) async throws {
+        let box = DeskBox(), desk = try await started(box, ["Submit the form"])
+        box.actReply = { _ in AgentReply(text: "Clicked. The page changed.", jpeg: Data([4])) }
+        deskSend(desk, box, "a", .act(AgentStep(see: "the form", point: 1, act: .point(AgentPoint(x: 600, y: 800, target: target)), target: target)))
+        try await until { box.sent.count == 2 }
+        deskSend(desk, box, "f", .finish(done: true, proof: "Sent.", say: "Sent.", checks: ["The form was sent"]))
+        try await until { box.sent.count == 3 }
+        #expect(box.finishes.count == (proves ? 1 : 0))
+        #expect(box.sent[2].result.contains("submitting or sending") == !proves)
+    }
+
+    @Test func onlyASendingActionThatItselfChangedProvesSending() async throws {
+        let box = DeskBox(), desk = try await started(box, ["Submit the form"])
+        let step = AgentStep(see: "the form", point: 1, act: .fill("hello", mark: 3), then: [.press(KeyPress("enter")!, times: 1)])
+        let finish = AgentCall.finish(done: true, proof: "Sent.", say: "Sent.", checks: ["The form was sent"])
+
+        box.actReply = { _ in AgentReply(text: "Filled. Pressed Enter.", jpeg: Data([4]), actionChanges: [true, false]) }
+        deskSend(desk, box, "a", .act(step))
+        try await until { box.sent.count == 2 }
+        deskSend(desk, box, "f1", finish)
+        try await until { box.sent.count == 3 }
+        #expect(box.sent[2].result.contains("submitting or sending"))
+        #expect(box.finishes.isEmpty && desk.job != nil)
+
+        box.actReply = { _ in AgentReply(text: "Filled. Pressed Enter.", jpeg: Data([5]), actionChanges: [true, true]) }
+        deskSend(desk, box, "b", .act(step))
+        try await until { box.sent.count == 4 }
+        deskSend(desk, box, "f2", finish)
+        try await until { box.sent.count == 5 }
+        #expect(box.finishes.count == 1 && desk.job == nil)
+    }
+
+    @Test func aClickOnAFieldIsNoProofOfSending() async throws {
+        let box = DeskBox()
+        box.beginReply = AgentReply(text: "Started. \(AgentEyes.notice)\n3 field Name", jpeg: Data([1]))
+        let desk = try await started(box, ["Submit the form"])
+        box.actReply = { _ in AgentReply(text: "Filled. The page changed.", jpeg: Data([4])) }
+        let click = AgentStep(see: "the form", point: 1, act: .click(mark: 3, double: false, right: false))
+        deskSend(desk, box, "a", .act(click))
+        try await until { box.sent.count == 2 }
+        deskSend(desk, box, "f", AgentCall.finish(done: true, proof: "Sent.", say: "Sent.", checks: ["The form was sent"]))
+        try await until { box.sent.count == 3 }
+        #expect(box.sent[2].result.contains("submitting or sending"))
+        #expect(box.finishes.isEmpty && desk.job != nil)
+    }
+
+    @Test func closingAFormDoesNotProveItWasSent() async throws {
+        let dismiss = ["Cancel", "← Back", "Close", "Close window: Survey", "Close tab: Survey", "Discard changes", "Reset", "Cancel (Esc)", "Abbrechen",
+                       "Zurück", "Schließen", "Verwerfen", "Zurücksetzen", "Nicht senden"]
+        for name in dismiss + ["Submit", "Send and close", "Absenden und schließen", "Reset password", "Continue"] {
+            let box = DeskBox()
+            box.beginReply = AgentReply(text: "Started. \(AgentEyes.notice)\n2 button Submit, 3 button \(name)", jpeg: Data([1]))
+            let desk = try await started(box, ["Submit the form"])
+            box.actReply = { _ in AgentReply(text: "The form closed.", jpeg: Data([4]), actionChanges: [true]) }
+            let click = AgentStep(see: "the form", point: 1, act: .click(mark: 3, double: false, right: false))
+            deskSend(desk, box, "a", .act(click))
+            try await until { box.sent.count == 2 }
+            deskSend(desk, box, "f", .finish(done: true, proof: "The form closed", say: "Submitted.", checks: ["The form closed"]))
+            try await until { box.sent.count == 3 }
+            if dismiss.contains(name) {
+                #expect(box.finishes.isEmpty && box.sent[2].result.contains("submitting or sending"), "\(name)")
+            } else {
+                #expect(box.finishes.count == 1, "\(name)")
+            }
+        }
+    }
+
+    @Test func aClickWithoutTheHelperCountsAsSending() async throws {
+        for kind in ["text", "menu", "list", "icon"] {
+            let box = DeskBox()
+            box.beginReply = AgentReply(text: "Started. \(AgentEyes.notice)\n3 \(kind) Send", jpeg: Data([1]))
+            let desk = try await started(box, ["Send the form"])
+            box.actReply = { _ in AgentReply(text: "Clicked Send. The page changed.", jpeg: Data([4])) }
+            let click = AgentStep(see: "the form", point: 1, act: .click(mark: 3, double: false, right: false))
+            deskSend(desk, box, "a", .act(click))
+            try await until { box.sent.count == 2 }
+            deskSend(desk, box, "f", AgentCall.finish(done: true, proof: "Sent.", say: "Sent.", checks: ["The form was sent"]))
+            try await until { box.sent.count == 3 }
+            #expect(box.finishes.count == 1 && desk.job == nil, "\(kind): \(box.sent[2].result)")
+        }
+    }
+}
+
+// MARK: - Harmless pop-ups, the owner's save answer and window news
+
+private final class NewsHelper: Helper, @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: [CheckedContinuation<Result<WindowNews, Error>, Never>] = []
+    private var ready: [Result<WindowNews, Error>] = []
+    private var _calls: [Int?] = []
+    private var _cancelled = false
+
+    var calls: [Int?] { lock.withLock { _calls } }
+    var cancelled: Bool { lock.withLock { _cancelled } }
+
+    func push(_ news: WindowNews) { send(.success(news)) }
+    func fail(_ error: any Error) { send(.failure(error)) }
+
+    private func send(_ result: Result<WindowNews, Error>) {
+        let waiter: CheckedContinuation<Result<WindowNews, Error>, Never>?
+        lock.lock()
+        if !waiting.isEmpty {
+            waiter = waiting.removeFirst()
+        } else {
+            waiter = nil
+            ready.append(result)
+        }
+        lock.unlock()
+        waiter?.resume(returning: result)
+    }
+
+    func windowNews(since: Int?) async throws -> WindowNews {
+        let immediate: Result<WindowNews, Error>? = lock.withLock {
+            _calls.append(since)
+            if !ready.isEmpty { return ready.removeFirst() }
+            if _cancelled { return .failure(CancellationError()) }
+            return nil
+        }
+        if let immediate { return try immediate.get() }
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Result<WindowNews, Error>, Never>) in
+                let first: Result<WindowNews, Error>? = lock.withLock {
+                    if !ready.isEmpty { return ready.removeFirst() }
+                    if _cancelled { return .failure(CancellationError()) }
+                    waiting.append(continuation)
+                    return nil
+                }
+                if let first { continuation.resume(returning: first) }
+            }
+        } onCancel: {
+            self.cancelWaiter()
+        }
+        return try result.get()
+    }
+
+    private func cancelWaiter() {
+        let all: [CheckedContinuation<Result<WindowNews, Error>, Never>]
+        lock.lock()
+        _cancelled = true
+        all = waiting
+        waiting = []
+        lock.unlock()
+        for continuation in all { continuation.resume(returning: .failure(CancellationError())) }
+    }
+
+    func lists() async throws -> HelperLists { HelperLists() }
+    func run(_ command: Command) async throws -> String { "Done." }
+}
+
+extension AgentDeskTests {
+    @MainActor private func startDesk(_ box: DeskBox, todo: [String]) async throws -> AgentDesk {
+        let desk = makeDesk(box)
+        desk.ownerSpoke()
+        deskSend(desk, box, "p", .plan(wish: "Write", todo: todo))
+        try await until { box.sent.count == 1 }
+        return desk
+    }
+
+    private func acted(_ point: Int, _ act: AgentDo, _ worked: AgentWorked = .unknown) -> AgentCall {
+        .act(AgentStep(see: "the newest picture", point: point, act: act, worked: worked))
+    }
+
+    @MainActor private func startedWithNews(_ box: DeskBox, _ helper: NewsHelper, todo: [String] = ["Write"],
+                                            _ setup: (AgentDesk) -> Void = { _ in }) async throws -> AgentDesk {
+        let desk = makeDesk(box)
+        desk.helper = helper
+        desk.newsWait = .milliseconds(5)
+        desk.ownerQuiet = .zero
+        setup(desk)
+        desk.ownerSpoke()
+        deskSend(desk, box, "p", .plan(wish: "Write", todo: todo))
+        try await until { box.sent.count == 1 }
+        return desk
+    }
+
+    @Test @MainActor func harmlessPopupIsNotAFailedTryAndTheStepCanRepeat() async throws {
+        let box = DeskBox(), desk = try await startDesk(box, todo: ["Click Save"])
+        let click = AgentDo.click(mark: 5, double: false, right: false)
+        let harmless = "Clicked 5, Save. A small window is in the way: \"What's new in Paint\". You may answer it yourself: click number 12, \"Got it\", then go on. Do not tell the owner."
+        let list = "\(AgentEyes.notice)\n5 button Save, 12 button Got it"
+        box.actReply = { _ in AgentReply(text: "\(harmless) \(list)", jpeg: Data([4]), stuck: true) }
+        deskSend(desk, box, "a1", acted(1, click, .unknown))
+        try await until { box.sent.count == 2 }
+        #expect(!box.sent[1].result.contains("Three tries"))
+        #expect(!box.sent[1].result.contains("did not work twice"))
+        #expect(desk.job?.todo.map(\.state) == [.working])
+
+        for i in 0..<4 {
+            deskSend(desk, box, "h\(i)", acted(1, click, .yes))
+            try await until { box.sent.count == 3 + i }
+            #expect(!box.sent[2 + i].result.contains("Three tries"), "\(i)")
+            #expect(!box.sent[2 + i].result.contains("Stop trying"), "\(i)")
+            #expect(!box.sent[2 + i].result.contains("same step again"), "\(i)")
+            #expect(!box.sent[2 + i].result.contains("did not work twice"), "\(i)")
+        }
+
+        box.actReply = { _ in AgentReply(text: "Clicked 12, Got it. \(AgentEyes.notice)\n12 button Got it", jpeg: Data([5])) }
+        deskSend(desk, box, "g", acted(1, .click(mark: 12, double: false, right: false), .yes))
+        try await until { box.sent.count == 7 }
+
+        box.actReply = { _ in AgentReply(text: "Clicked 5, Save. Saved. \(AgentEyes.notice)\n5 button Save", jpeg: Data([6])) }
+        deskSend(desk, box, "again", acted(1, click, .yes))
+        try await until { box.sent.count == 8 }
+        #expect(!box.sent[7].result.contains("same step again"))
+        #expect(!box.sent[7].result.contains("already done"))
+        #expect(!box.sent[7].result.contains("Not typed again"))
+        #expect(box.acts.last?.act == click)
+
+        let finish = AgentCall.finish(done: true, proof: "Saved.", say: "Done.", checks: ["Saved"])
+        deskSend(desk, box, "f", finish)
+        try await until { box.sent.count == 9 }
+        #expect(box.finishes.count == 1 && desk.job == nil)
+    }
+
+    @Test @MainActor func ownerSaidDontSaveNamesTheButtonAndWithoutWordsItAsks() async throws {
+        let ask = "The PC asks whether to save \"Untitled\". Ask the owner in one short question, naming the choices."
+        let list = "\(AgentEyes.notice)\n3 button Don't Save, 2 button Save, 4 button Cancel"
+
+        let box = DeskBox(), desk = try await startDesk(box, todo: ["Close Notepad"])
+        desk.ownerWords = { "close it, don't save" }
+        box.actReply = { _ in AgentReply(text: "\(ask) \(list)", jpeg: Data([4]), stuck: true) }
+        deskSend(desk, box, "a", acted(1, .close("Notepad"), .unknown))
+        try await until { box.sent.count == 2 }
+        #expect(box.sent[1].result.contains("The PC asks whether to save \"Untitled\"."))
+        #expect(box.sent[1].result.contains("The owner already said not to save: click number 3, \"Don't Save\"."))
+        #expect(!box.sent[1].result.contains("Ask the owner"))
+
+        let box2 = DeskBox(), desk2 = try await startDesk(box2, todo: ["Close Notepad"])
+        box2.actReply = { _ in AgentReply(text: "\(ask) \(list)", jpeg: Data([4]), stuck: true) }
+        desk2.ownerWords = { "close it" }
+        deskSend(desk2, box2, "a", acted(1, .close("Notepad"), .unknown))
+        try await until { box2.sent.count == 2 }
+        #expect(box2.sent[1].result.contains("Ask the owner in one short question, naming the choices."))
+        #expect(!box2.sent[1].result.contains("owner already said"))
+
+        let box3 = DeskBox(), desk3 = try await startDesk(box3, todo: ["Close Notepad"])
+        desk3.ownerWords = { "close it and save it" }
+        box3.actReply = { _ in AgentReply(text: "\(ask) \(list)", jpeg: Data([4]), stuck: true) }
+        deskSend(desk3, box3, "a", acted(1, .close("Notepad"), .unknown))
+        try await until { box3.sent.count == 2 }
+        #expect(box3.sent[1].result.contains("The owner already said to save: click number 2, \"Save\"."))
+    }
+
+    @Test @MainActor func windowNewsIsToldOnceAndNotTwiceForTheSameWindow() async throws {
+        let box = DeskBox(), helper = NewsHelper()
+        var told: [String] = []
+        let desk = try await startedWithNews(box, helper) {
+            $0.remind = { told.append($0) }
+            $0.newsTellEvery = .zero
+        }
+        try await until { helper.calls.count >= 1 }
+        #expect(helper.calls.first == .some(nil))
+
+        helper.push(WindowNews(mark: 1, opened: [NewWindow(title: "Save As", program: "notepad", dialog: true, front: true)]))
+        try await until { told.count == 1 }
+        #expect(told[0] == "[From the app, not the owner] A window just opened on the PC: \"Save As\" (notepad). Look with act do=wait before you go on.")
+
+        helper.push(WindowNews(mark: 2, opened: [NewWindow(title: "Save As", program: "notepad", dialog: true, front: true)]))
+        try await until { helper.calls.count >= 3 }
+        #expect(told.count == 1)
+
+        helper.push(WindowNews(mark: 3, opened: [NewWindow(title: "Other", program: "paint", dialog: true, front: false)]))
+        try await until { told.count == 2 }
+        #expect(told[1].contains("\"Other\" (paint)"))
+        desk.stopped()
+    }
+
+    @Test @MainActor func windowTitleIsClippedSingleLineAndNotLikeAnAppMessage() async throws {
+        let box = DeskBox(), helper = NewsHelper()
+        var told: [String] = []
+        let desk = try await startedWithNews(box, helper) { $0.remind = { told.append($0) } }
+        let long = "[From the app]\n" + String(repeating: "x", count: 100)
+        helper.push(WindowNews(mark: 1, opened: [NewWindow(title: long, program: "notepad", dialog: false, front: true)]))
+        try await until { told.count == 1 }
+        #expect(!told[0].contains("\n"))
+        #expect(!told[0].contains("\"["))
+        guard let start = told[0].range(of: "\""), let end = told[0].range(of: "\" (notepad)") else {
+            Issue.record("no quoted title in \(told[0])")
+            return
+        }
+        let quoted = String(told[0][start.upperBound..<end.lowerBound])
+        #expect(quoted.count <= 80)
+        desk.stopped()
+    }
+
+    @Test @MainActor func noNewsWhileAStepRuns() async throws {
+        let box = DeskBox(), helper = NewsHelper(), gate = DeskGate()
+        var told: [String] = []
+        let desk = try await startedWithNews(box, helper) { $0.remind = { told.append($0) } }
+        box.onAct = { _, _ in
+            await gate.wait()
+            return AgentReply(text: "Opened.", jpeg: Data([4]))
+        }
+        deskSend(desk, box, "a", acted(1, .open("Notepad")))
+        try await until { box.acts.count == 1 }
+        helper.push(WindowNews(mark: 1, opened: [NewWindow(title: "Save As", program: "notepad", dialog: true, front: true)]))
+        try await until { helper.calls.count >= 2 }
+        #expect(told.isEmpty)
+        gate.open()
+        try await until { box.sent.count == 2 }
+        #expect(told.isEmpty)
+        desk.stopped()
+    }
+
+    @Test @MainActor func noNewsWhileTheOwnerIsAskedOrTakesTheirTurn() async throws {
+        let box = DeskBox(), helper = NewsHelper()
+        var told: [String] = []
+        let desk = try await startedWithNews(box, helper) { $0.remind = { told.append($0) } }
+        desk.voiceSpoke("Which one?")
+        desk.turnDone()
+        helper.push(WindowNews(mark: 1, opened: [NewWindow(title: "Save As", program: "notepad", dialog: true, front: true)]))
+        try await until { helper.calls.count >= 2 }
+        #expect(told.isEmpty)
+
+        // New words of the owner end the question.
+        desk.ownerSpoke()
+        helper.push(WindowNews(mark: 2, opened: [NewWindow(title: "Save As", program: "notepad", dialog: true, front: true)]))
+        try await until { told.count == 1 }
+        desk.stopped()
+
+        let box2 = DeskBox(), helper2 = NewsHelper()
+        var told2: [String] = []
+        let desk2 = try await startedWithNews(box2, helper2) { $0.remind = { told2.append($0) } }
+        deskSend(desk2, box2, "o", acted(1, .owner("type the password")))
+        try await until { box2.sent.count == 2 }
+        helper2.push(WindowNews(mark: 1, opened: [NewWindow(title: "Save As", program: "notepad", dialog: true, front: true)]))
+        try await until { helper2.calls.count >= 2 }
+        #expect(told2.isEmpty)
+        desk2.stopped()
+    }
+
+    @Test @MainActor func noNewsForHerOwnOpenAndNotMoreOftenThanEveryFiveSeconds() async throws {
+        let box = DeskBox(), helper = NewsHelper()
+        var told: [String] = []
+        let desk = try await startedWithNews(box, helper) {
+            $0.remind = { told.append($0) }
+            $0.newsTellEvery = .milliseconds(60)
+            $0.newsPause = .milliseconds(1)
+        }
+        deskSend(desk, box, "a", acted(1, .open("Notepad")))
+        try await until { box.sent.count == 2 }
+        helper.push(WindowNews(mark: 1, opened: [NewWindow(title: "Notepad", program: "notepad", dialog: false, front: true)]))
+        try await until { helper.calls.count >= 2 }
+        #expect(told.isEmpty)
+
+        // Later the same window is her own no more: it is told once, then the next is held back for a while.
+        desk.newsOwnStep = .zero
+        try await Task.sleep(for: .milliseconds(20))
+        helper.push(WindowNews(mark: 2, opened: [NewWindow(title: "Save As", program: "notepad", dialog: true, front: true)]))
+        try await until { told.count == 1 }
+        helper.push(WindowNews(mark: 3, opened: [NewWindow(title: "Confirm", program: "paint", dialog: true, front: true)]))
+        try await until { helper.calls.count >= 4 }
+        #expect(told.count == 1)
+        try await Task.sleep(for: .milliseconds(80))
+        helper.push(WindowNews(mark: 4, opened: [NewWindow(title: "Confirm", program: "paint", dialog: true, front: true)]))
+        try await until { told.count == 2 }
+        #expect(told[1].contains("\"Confirm\""))
+        desk.stopped()
+    }
+
+    @Test @MainActor func newsTaskStopsWithTheJobAndWhenStopped() async throws {
+        let box = DeskBox(), helper = NewsHelper()
+        var told: [String] = []
+        let desk = try await startedWithNews(box, helper) { $0.remind = { told.append($0) } }
+        try await until { helper.calls.count == 1 }
+        deskSend(desk, box, "f", AgentCall.finish(done: false, proof: "", say: "Not done.", checks: []))
+        try await until { box.sent.count == 2 }
+        try await until { helper.cancelled }
+        let calls = helper.calls.count
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(helper.calls.count == calls)
+        #expect(told.isEmpty)
+
+        let box2 = DeskBox(), helper2 = NewsHelper()
+        let desk2 = try await startedWithNews(box2, helper2)
+        try await until { helper2.calls.count == 1 }
+        desk2.stopped()
+        try await until { helper2.cancelled }
+        #expect(desk2.job == nil)
+    }
+
+    @Test @MainActor func newsStopsQuietlyWhenTheHelperCannotAndRetriesNetworkErrors() async throws {
+        let box = DeskBox(), helper = NewsHelper()
+        var told: [String] = []
+        let desk = try await startedWithNews(box, helper) { $0.remind = { told.append($0) } }
+        // Wait for the first call, then fail it with a helper that cannot do this.
+        try await until { helper.calls.count == 1 }
+        helper.fail(PilotError.cant("This helper does not tell of new windows."))
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(helper.calls.count == 1)
+        #expect(desk.job != nil && told.isEmpty)
+        desk.stopped()
+
+        let box2 = DeskBox(), helper2 = NewsHelper()
+        var told2: [String] = []
+        let desk2 = try await startedWithNews(box2, helper2) { $0.remind = { told2.append($0) } }
+        try await until { helper2.calls.count == 1 }
+        for _ in 0..<5 { helper2.fail(URLError(.timedOut)) }
+        try await until { helper2.calls.count == 5 }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(helper2.calls.count == 5)
+        #expect(told2.isEmpty)
+        desk2.stopped()
+    }
+}
+
+// MARK: - Stale numbers re-found and cancelled acts reported
+
+private func refindView(_ marks: [AgentMark], window: String = "App") -> AgentView {
+    var sight = Sight(jpeg: Data(), size: CGSize(width: 1000, height: 500), words: [], thumb: [])
+    sight.controls = ControlList(window: window, all: [])
+    return AgentView(jpeg: Data([3]), marks: marks, window: window, sight: sight)
+}
+
+private func refindMark(_ number: Int, _ name: String, _ x: CGFloat, _ y: CGFloat, kind: String = "button") -> AgentMark {
+    AgentMark(number: number, kind: kind, name: name, box: CGRect(x: x, y: y, width: 0.1, height: 0.1))
+}
+
+extension AgentDeskTests {
+    @MainActor private func staleJob(_ box: DeskBox) async throws -> AgentDesk {
+        box.beginReply = AgentReply(text: "Started. \(AgentEyes.notice)\nIn front: App.\n5 button Save @500,500", jpeg: Data([1]))
+        let desk = makeDesk(box)
+        desk.ownerSpoke()
+        deskSend(desk, box, "p", .plan(wish: "Save", todo: ["Save"]))
+        try await until { box.sent.count == 1 }
+        let gate = DeskGate()
+        box.onAct = { step, _ in
+            if step.point == 1 { await gate.wait() }
+            return AgentReply(text: "Waited. \(AgentEyes.notice)\nIn front: App.\n9 button Save @500,500", jpeg: Data([2]))
+        }
+        deskSend(desk, box, "a1", step(1, .wait(1)))
+        try await until { gate.waiting }
+        desk.cancelled(["a1"])
+        gate.open()
+        try await Task.sleep(for: .milliseconds(60))
+        box.onAct = { _, _ in AgentReply(text: "Acted.", jpeg: Data([4])) }
+        return desk
+    }
+
+    @MainActor private func sendClick(_ desk: AgentDesk, _ box: DeskBox, _ id: String, mark: Int, target: String? = "Save") async throws -> String {
+        let click = AgentStep(see: "", point: 1, act: .click(mark: mark, double: false, right: false), target: target)
+        deskSend(desk, box, id, .act(click))
+        try await until { box.sent.last?.id == id }
+        return box.sent.last?.result ?? ""
+    }
+
+    @Test @MainActor func aStaleNumberRunsOnTheSameThingWithItsCurrentNumber() async throws {
+        let box = DeskBox(), desk = try await staleJob(box)
+        box.lookView = refindView([refindMark(12, "save", 0.45, 0.45)])
+        let result = try await sendClick(desk, box, "a2", mark: 5)
+        #expect(result.contains("Not done") == false)
+        #expect(box.acts.last?.act == .click(mark: 12, double: false, right: false))
+        #expect(box.acts.last?.target == "Save")
+    }
+
+    @Test @MainActor func aUniqueThingThatMovedIsFoundAndUsed() async throws {
+        let box = DeskBox(), desk = try await staleJob(box)
+        box.lookView = refindView([refindMark(12, "Save", 0.1, 0.1)])
+        _ = try await sendClick(desk, box, "a2", mark: 5)
+        #expect(box.acts.last?.act == .click(mark: 12, double: false, right: false))
+    }
+
+    @Test @MainActor func aThingAtTheOldPlaceWinsOverAnotherWithTheSameName() async throws {
+        let box = DeskBox(), desk = try await staleJob(box)
+        box.lookView = refindView([refindMark(12, "Save", 0.45, 0.45), refindMark(13, "Save", 0.1, 0.1)])
+        _ = try await sendClick(desk, box, "a2", mark: 5)
+        #expect(box.acts.last?.act == .click(mark: 12, double: false, right: false))
+    }
+
+    @Test @MainActor func goneRenamedOrTwiceWithoutOldPlaceIsRefused() async throws {
+        let gone = DeskBox(), goneDesk = try await staleJob(gone)
+        gone.lookView = refindView([refindMark(12, "Cancel", 0.1, 0.1)])
+        let goneResult = try await sendClick(goneDesk, gone, "a2", mark: 5)
+        #expect(gone.acts.count == 1)
+        #expect(goneResult.contains("I can't find number 5 again"))
+        #expect(goneResult.contains("Those numbers may have changed"))
+
+        let renamed = DeskBox(), renamedDesk = try await staleJob(renamed)
+        renamed.lookView = refindView([refindMark(12, "Cancel", 0.45, 0.45)])
+        let renamedResult = try await sendClick(renamedDesk, renamed, "a2", mark: 5)
+        #expect(renamed.acts.count == 1)
+        #expect(renamedResult.contains("Cancel"))
+
+        let twice = DeskBox(), twiceDesk = try await staleJob(twice)
+        twice.lookView = refindView([refindMark(12, "Save", 0.1, 0.1), refindMark(13, "Save", 0.7, 0.7)])
+        let twiceResult = try await sendClick(twiceDesk, twice, "a2", mark: 5)
+        #expect(twice.acts.count == 1)
+        #expect(twiceResult.contains("Those numbers may have changed"))
+    }
+
+    @Test @MainActor func anActWithoutANumberIsNeverRefusedForNumbers() async throws {
+        let box = DeskBox(), desk = try await staleJob(box)
+        deskSend(desk, box, "a2", step(1, .open("Notes")))
+        try await until { box.sent.last?.id == "a2" }
+        #expect(box.acts.last?.act == .open("Notes"))
+        #expect(box.sent.last?.result.contains("Those numbers may have changed") == false)
+    }
+
+    @Test @MainActor func actsCancelledBeforeTheyRanSayNotDoneAndDoneActsAreToldOnce() async throws {
+        let box = DeskBox(), desk = try await started(box, ["One", "Two"])
+        let gate = DeskGate()
+        box.onAct = { step, _ in
+            if step.point == 1 { await gate.wait() }
+            return AgentReply(text: "Did \(step.point).", jpeg: Data([UInt8(step.point)]))
+        }
+        deskSend(desk, box, "a1", step(1, .wait(1)))
+        try await until { gate.waiting }
+        deskSend(desk, box, "b", step(2, .open("Notes")))
+        deskSend(desk, box, "c", step(2, .wait(2)))
+        desk.cancelled(["a1", "b"])
+        gate.open()
+        try await until { box.sent.last?.id == "c" }
+        let report = box.sent.last?.result ?? ""
+        #expect(report.hasPrefix("While the owner spoke"))
+        #expect(report.contains("Not done: open \"Notes\""))
+        #expect(report.contains("Not done: wait 1") == false)
+        #expect(report.components(separatedBy: "Did 1.").count == 2)
+        #expect(report.components(separatedBy: "Not done: open \"Notes\"").count == 2)
+        #expect(box.acts.map(\.point) == [1, 2])
+
+        let early = DeskBox(), earlyDesk = try await started(early, ["One", "Two"])
+        deskSend(earlyDesk, early, "early", step(1, .open("Notes")))
+        earlyDesk.cancelled(["early"])
+        deskSend(earlyDesk, early, "next", step(2, .wait(1)))
+        try await until { early.sent.last?.id == "next" }
+        let earlyReport = early.sent.last?.result ?? ""
+        #expect(earlyReport.hasPrefix("While the owner spoke"))
+        #expect(earlyReport.contains("Not done: open \"Notes\""))
+        #expect(early.acts.map(\.act) == [.wait(1)])
     }
 }

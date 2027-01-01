@@ -578,6 +578,9 @@ int LiSendMouseMoveEvent(short deltaX, short deltaY);
 // referenceWidth and referenceHeight to your window width and height.
 int LiSendMousePositionEvent(short x, short y, short referenceWidth, short referenceHeight);
 
+// Keep this position in order with mouse buttons, without batching it.
+int LiSendMousePositionEventOrdered(short x, short y, short referenceWidth, short referenceHeight);
+
 // This function queues a mouse position update event to be sent to the remote server, so
 // all of the limitations of LiSendMousePositionEvent() mentioned above apply here too!
 //

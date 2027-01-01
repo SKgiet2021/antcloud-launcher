@@ -94,6 +94,7 @@ type Link struct {
 	TCP, UDP   []int
 	Games      *Library   // host only: answered from inside the link, on no local port
 	Files      *Files     // host only: receives files from the Mac
+	Outbox     *Outbox    // host only: hands files from the PC to the Mac
 	Downloads  *Downloads // host only: says whether Steam or Epic is downloading
 	GamesPort  int        // games list port for tests; 0 means gamesPort
 	Logf       func(string, ...any)
@@ -182,6 +183,11 @@ func (l *Link) setStatus(s Status) {
 
 // Run keeps the link up until ctx ends, following the off switch.
 func (l *Link) Run(ctx context.Context) error {
+	defer func() {
+		if l.Games != nil && l.Games.PC != nil {
+			l.Games.PC.Close()
+		}
+	}()
 	if err := os.MkdirAll(l.Dir, 0o700); err != nil {
 		return err
 	}
@@ -424,7 +430,22 @@ func (l *Link) openHost(ctx context.Context, srv *tsnet.Server, lc *local.Client
 			return d.DialContext(ctx, "tcp", target)
 		}, l.Logf)
 	}
-	if l.Games != nil || l.Files != nil || l.Downloads != nil {
+	for _, p := range sharedPrograms {
+		ln, err := srv.Listen("tcp", ":"+strconv.Itoa(p.Port))
+		if err != nil {
+			l.Logf("shared %s port %d skipped: %s", p.ID, p.Port, safeErr(err))
+			continue
+		}
+		keep(ln)
+		target := net.JoinHostPort(l.LocalAddr, strconv.Itoa(p.Port))
+		go serveTCP(ctx, ln, allow, func(ctx context.Context) (net.Conn, error) {
+			dctx, cancel := context.WithTimeout(ctx, sharedDialWait)
+			defer cancel()
+			var d net.Dialer
+			return d.DialContext(dctx, "tcp", target)
+		}, l.Logf)
+	}
+	if l.Games != nil || l.Files != nil || l.Outbox != nil || l.Downloads != nil {
 		port := l.GamesPort
 		if port == 0 {
 			port = gamesPort
@@ -434,6 +455,7 @@ func (l *Link) openHost(ctx context.Context, srv *tsnet.Server, lc *local.Client
 			return fmt.Errorf("games: %w", err)
 		}
 		web := gamesHTTPServer(hostHandler(l, allow, port))
+		web.BaseContext = func(net.Listener) context.Context { return ctx }
 		keep(web)
 		go web.Serve(limitListener(ln, tcpMaxConns))
 	}
@@ -441,20 +463,24 @@ func (l *Link) openHost(ctx context.Context, srv *tsnet.Server, lc *local.Client
 	if !ip4.IsValid() {
 		return errors.New("no address yet")
 	}
-	for _, port := range l.UDP {
+	for _, port := range l.filterUDP(l.UDP, "host") {
 		pc, err := srv.ListenPacket("udp", netip.AddrPortFrom(ip4, uint16(port)).String())
 		if err != nil {
 			return fmt.Errorf("udp %d: %w", port, err)
 		}
 		keep(pc)
 		target := net.JoinHostPort(l.LocalAddr, strconv.Itoa(port))
-		go serveUDP(ctx, pc, allow, func(ctx context.Context) (net.Conn, error) {
+		var gate *measureGate
+		if port == measurePort && l.Games != nil && l.Games.PC != nil {
+			gate = &l.Games.PC.measurement
+		}
+		go forwardUDP(ctx, pc, allow, func(ctx context.Context) (net.Conn, error) {
 			c, err := net.Dial("udp", target)
 			if err == nil {
 				_ = c.(*net.UDPConn).SetReadBuffer(localUDPBuffer)
 			}
 			return c, err
-		}, l.Logf)
+		}, l.Logf, gate)
 	}
 	return nil
 }
@@ -475,21 +501,29 @@ func (l *Link) openClient(ctx context.Context, srv *tsnet.Server, lc *local.Clie
 	for _, port := range l.TCP {
 		ln, err := net.Listen("tcp", net.JoinHostPort(l.LocalAddr, strconv.Itoa(port)))
 		if err != nil {
-			return fmt.Errorf("tcp %d: %w", port, err)
+			if requiredClientPort(port) {
+				return fmt.Errorf("tcp %d: %w", port, err)
+			}
+			l.Logf("tcp %d skipped: %s", port, safeErr(err))
+			continue
 		}
 		keep(ln)
 		go serveTCP(ctx, ln, anyone, dial("tcp", port), l.Logf)
 	}
-	for _, port := range l.UDP {
+	for _, port := range l.filterUDP(l.UDP, "client") {
 		pc, err := net.ListenPacket("udp", net.JoinHostPort(l.LocalAddr, strconv.Itoa(port)))
 		if err != nil {
-			return fmt.Errorf("udp %d: %w", port, err)
+			l.Logf("udp %d skipped: %s", port, safeErr(err))
+			continue
 		}
 		_ = pc.(*net.UDPConn).SetReadBuffer(localUDPBuffer)
 		_ = pc.(*net.UDPConn).SetWriteBuffer(localUDPBuffer)
 		keep(pc)
 		go serveUDP(ctx, pc, anyone, dial("udp", port), l.Logf)
 	}
+	gpu := newGPUShare(l, func(port int) dialFunc { return dial("tcp", port) })
+	keep(gpu)
+	gpu.start(ctx)
 	return nil
 }
 
@@ -604,6 +638,10 @@ func (c *limitConn) Close() error {
 	return err
 }
 
+// pipeRest is how long an answer may still take after the asking side closed.
+// Without an end, a program that hangs would keep its connection for ever.
+var pipeRest = 15 * time.Minute
+
 // pipe copies both ways and passes on a one-sided close.
 func pipe(a, b net.Conn) {
 	var wg sync.WaitGroup
@@ -614,7 +652,9 @@ func pipe(a, b net.Conn) {
 		if err != nil || !ok || cw.CloseWrite() != nil {
 			dst.Close()
 			src.Close()
+			return
 		}
+		_ = dst.SetReadDeadline(time.Now().Add(pipeRest))
 	}
 	wg.Add(2)
 	go half(a, b)
@@ -631,6 +671,10 @@ type udpSession struct {
 // their way back to the right one. A new sender is checked in the background:
 // its packets are dropped until the check is done, so the loop never waits.
 func serveUDP(ctx context.Context, pc net.PacketConn, allow func(net.Addr) bool, dial dialFunc, logf func(string, ...any)) {
+	forwardUDP(ctx, pc, allow, dial, logf, nil)
+}
+
+func forwardUDP(ctx context.Context, pc net.PacketConn, allow func(net.Addr) bool, dial dialFunc, logf func(string, ...any), gate *measureGate) {
 	ctx, cancel := context.WithCancel(ctx)
 	var mu sync.Mutex
 	sessions := map[string]*udpSession{}
@@ -659,7 +703,7 @@ func serveUDP(ctx context.Context, pc net.PacketConn, allow func(net.Addr) bool,
 		refused[key] = time.Now()
 	}
 
-	start := func(key string, from net.Addr) {
+	start := func(key string, from net.Addr, dial dialFunc) {
 		mu.Lock()
 		if pending[key] {
 			mu.Unlock()
@@ -781,7 +825,12 @@ func serveUDP(ctx context.Context, pc net.PacketConn, allow func(net.Addr) bool,
 			if waiting || (wasRefused && time.Since(refusedAt) < udpRefusedFor) {
 				continue // dropped until its check is done, or for 30 s
 			}
-			start(key, from)
+			open := dial
+			if gate != nil && isMeasureHello(buf[:n]) {
+				token := string(buf[:n])
+				open = func(context.Context) (net.Conn, error) { return gate.attach(from, token) }
+			}
+			start(key, from, open)
 			continue
 		}
 		if _, err := s.conn.Write(buf[:n]); errors.Is(err, net.ErrClosed) {

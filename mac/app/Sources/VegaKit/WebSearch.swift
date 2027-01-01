@@ -244,6 +244,11 @@ public actor Lookup {
         return String(one.prefix(most))
     }
 
+    /// Words the owner wants written or said to somebody. The app never looks such a wish up by itself.
+    static func forSomebody(_ words: String) -> Bool {
+        words.range(of: #"(?i)["“”„«»]|\b(saying|says|message|reply|tell|write|type|text|e-?mail|chat|post|comment|send|sends|sending|sent|mail|forward|invite|share\b.*\bwith|call(?! of)|ring|senden|schick\w*|bhej\w*|nachricht|schreib\w*|antwort\w*)\b"#, options: .regularExpression) != nil
+    }
+
     /// For look-ups the hands do on their own, where the owner did not choose the words: an e-mail address, a web address
     /// or a run of more than four digits. What the owner asks the voice to search for is not held back.
     static func privateWords(_ words: String) -> Bool {
@@ -251,6 +256,72 @@ public actor Lookup {
         let link = #"(?i)(https?://|www\.|\b[a-z0-9-]+\.(com|net|org|io|ai|co|uk|de|fr|ru|in|us|ca|au|info|biz|app|dev|me|tv|edu|gov)\b)"#
         if words.range(of: link, options: .regularExpression) != nil { return true }
         if words.range(of: #"[0-9]{5,}"#, options: .regularExpression) != nil { return true }
+        return false
+    }
+
+    /// Whether a program name is one the PC is known to use: a built-in name, a known browser, or one of the PC's own list.
+    static func knownProgram(_ name: String, apps: [String] = []) -> Bool {
+        let key = AgentHand.clean(name)
+        guard !key.isEmpty else { return false }
+        if AgentHand.browser(name) != nil { return true }
+        if AgentHand.appNames.contains(where: { $0.contains(key) }) { return true }
+        return apps.contains { AgentHand.clean($0) == key }
+    }
+
+    /// Words of the built-in Book of Windows help.
+    private static let bookWords: Set<String> = {
+        var words = Set<String>()
+        for page in Book.all {
+            words.formUnion(Book.tokens(page.title))
+            for word in page.words { words.formUnion(Book.tokens(word)) }
+            words.formUnion(Book.tokens(page.text))
+        }
+        return words
+    }()
+
+    /// Names of known programs, in words, for telling a program name from a person's or a file's name.
+    private static func knownWords(_ apps: [String]) -> Set<String> {
+        var words: Set<String> = ["chrome", "edge", "firefox", "brave", "opera", "vivaldi", "chromium", "google", "microsoft", "mozilla"]
+        for group in AgentHand.appNames {
+            for alias in group { words.formUnion(wordsIn(alias)) }
+        }
+        for app in apps { words.formUnion(wordsIn(app)) }
+        return words
+    }
+
+    private static func wordsIn(_ name: String) -> [String] {
+        AgentHand.clean(name).split { !($0.isLetter || $0.isNumber) }.map(String.init)
+    }
+
+    /// Whether an automatic look-up of this task could carry a private name to the web: a file name, a path,
+    /// a quoted text, or a capitalized word inside the sentence that is no known program or Windows word.
+    static func privateTask(_ task: String, apps: [String] = []) -> Bool {
+        if forSomebody(task) { return true }
+        if task.range(of: #"["“”„«»‘’]"#, options: .regularExpression) != nil { return true }
+        let file = #"(?<![\p{L}\p{N}_])[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.[\p{L}][\p{L}\p{N}]{0,7}(?![\p{L}\p{N}])"#
+        if task.range(of: file, options: .regularExpression) != nil { return true }
+        if task.contains("\\") { return true }
+        let path = #"(?:^|[\s"'(])(?:[A-Za-z]:|~|\.{1,2})?/[\p{L}\p{N}_.-]+|(?:^|[\s"'(])[\p{L}\p{N}_.-]+/[\p{L}\p{N}_.-]+"#
+        if task.range(of: path, options: .regularExpression) != nil { return true }
+        let known = knownWords(apps)
+        let ns = task as NSString
+        guard let re = try? NSRegularExpression(pattern: #"[\p{L}][\p{L}\p{M}'’-]*"#) else { return false }
+        let matches = re.matches(in: task, range: NSRange(location: 0, length: ns.length))
+        var previousEnd = 0
+        var sentenceStart = true
+        for match in matches {
+            let gap = ns.substring(with: NSRange(location: previousEnd, length: match.range.location - previousEnd))
+            if !sentenceStart, gap.rangeOfCharacter(from: CharacterSet(charactersIn: ".!?\n")) != nil { sentenceStart = true }
+            previousEnd = match.range.location + match.range.length
+            let word = ns.substring(with: match.range)
+            if sentenceStart { sentenceStart = false; continue }
+            guard let first = word.first, first.isUppercase else { continue }
+            let lower = word.lowercased()
+            if known.contains(lower) { continue }
+            let tokens = Book.tokens(word)
+            if tokens.isEmpty || tokens.allSatisfy({ bookWords.contains($0) }) { continue }
+            return true
+        }
         return false
     }
 

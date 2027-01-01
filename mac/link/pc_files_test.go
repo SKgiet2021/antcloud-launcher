@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 )
@@ -713,7 +717,7 @@ func TestPCEmptyBin(t *testing.T) {
 		f, calls := newFileFixture(t)
 		emptyCalls := 0
 		f.pc.BinCount = func() (int, error) { return 0, nil }
-		f.pc.EmptyBin = func() error { emptyCalls++; return nil }
+		f.pc.EmptyBin = func(string) error { emptyCalls++; return nil }
 		code, out := pcFileReq(t, f, map[string]any{"act": "empty_bin"})
 		if code != 200 || out["say"] != "The Recycle Bin is empty." || out["done"] != true || out["count"] != float64(0) {
 			t.Fatalf("code %d: %v", code, out)
@@ -728,7 +732,7 @@ func TestPCEmptyBin(t *testing.T) {
 		left := 3
 		emptyCalls := 0
 		f.pc.BinCount = func() (int, error) { return left, nil }
-		f.pc.EmptyBin = func() error { emptyCalls++; left = 0; return nil }
+		f.pc.EmptyBin = func(string) error { emptyCalls++; left = 0; return nil }
 		code, out := pcFileReq(t, f, map[string]any{"act": "empty_bin"})
 		if code != 200 || out["say"] != "The Recycle Bin is empty." || out["done"] != true || out["count"] != float64(3) {
 			t.Fatalf("code %d: %v", code, out)
@@ -740,7 +744,7 @@ func TestPCEmptyBin(t *testing.T) {
 	t.Run("stays non-empty", func(t *testing.T) {
 		f, _ := newFileFixture(t)
 		f.pc.BinCount = func() (int, error) { return 2, nil }
-		f.pc.EmptyBin = func() error { return nil }
+		f.pc.EmptyBin = func(string) error { return nil }
 		code, out := pcFileReq(t, f, map[string]any{"act": "empty_bin"})
 		if code != 500 || out["done"] == true {
 			t.Fatalf("code %d: %v", code, out)
@@ -752,7 +756,7 @@ func TestPCEmptyBin(t *testing.T) {
 	t.Run("empty error", func(t *testing.T) {
 		f, _ := newFileFixture(t)
 		f.pc.BinCount = func() (int, error) { return 2, nil }
-		f.pc.EmptyBin = func() error { return errors.New("nope") }
+		f.pc.EmptyBin = func(string) error { return errors.New("nope") }
 		code, out := pcFileReq(t, f, map[string]any{"act": "empty_bin"})
 		if code != 500 || out["done"] == true {
 			t.Fatalf("code %d: %v", code, out)
@@ -781,7 +785,7 @@ func TestPCListCanFilesAndNewActsNeedKey(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("lists: %d", code)
 	}
-	pcCheckStrings(t, "can", pcStrings(out["can"]), "files", "fields")
+	pcCheckStrings(t, "can", pcStrings(out["can"]), "files", "fields", "taskbar", "news", "send_to_mac", "outbox")
 	pcCheckStrings(t, "folders", pcStrings(out["folders"]), pcFolders...)
 
 	acts := []map[string]any{
@@ -798,7 +802,7 @@ func TestPCListCanFilesAndNewActsNeedKey(t *testing.T) {
 	f.pc.RenameFile = func(string, string) error { acted++; return nil }
 	f.pc.MoveFile = func(string, string) error { acted++; return nil }
 	f.pc.BinCount = func() (int, error) { acted++; return 1, nil }
-	f.pc.EmptyBin = func() error { acted++; return nil }
+	f.pc.EmptyBin = func(string) error { acted++; return nil }
 	for _, body := range acts {
 		for _, key := range []string{"", strings.Repeat("z", 40)} {
 			code, out := pcReq(f.h, "POST", "/pc/do", key, pcBody(body))
@@ -903,4 +907,937 @@ func TestPCShellStructLayout(t *testing.T) {
 		t.Fatalf("SHFILEOPSTRUCTW layout on 32-bit: size %d pFrom %d fFlags %d aborted %d",
 			unsafe.Sizeof(op), unsafe.Offsetof(op.pFrom), unsafe.Offsetof(op.fFlags), unsafe.Offsetof(op.fAnyOperationsAborted))
 	}
+}
+
+func TestPCReparseTagAllowedOnlyCloud(t *testing.T) {
+	for _, tag := range []uint32{0x9000001A, 0x9000101A, 0x9000201A, 0x9000301A, 0x9000F01A} {
+		if !pcReparseTagAllowed(tag) {
+			t.Errorf("cloud tag 0x%08X was refused", tag)
+		}
+	}
+	for _, tag := range []uint32{
+		0, 0x9000001B, 0x9001001A, 0x8000001A, 0xA000000C, 0xA0000003, 0x80000021,
+	} {
+		if pcReparseTagAllowed(tag) {
+			t.Errorf("reparse tag 0x%08X was allowed", tag)
+		}
+	}
+}
+
+func TestPCPathTooLongCountsUTF16(t *testing.T) {
+	if pcPathTooLong(strings.Repeat("a", 259)) {
+		t.Error("259 units plus the ending zero were refused")
+	}
+	if !pcPathTooLong(strings.Repeat("a", 260)) {
+		t.Error("260 units plus the ending zero were allowed")
+	}
+	if pcPathTooLong(strings.Repeat("a", 257) + "\U0001F600") {
+		t.Error("259 UTF-16 units were refused")
+	}
+	if !pcPathTooLong(strings.Repeat("a", 258) + "\U0001F600") {
+		t.Error("260 UTF-16 units were allowed")
+	}
+	if pcPathTooLong(strings.Repeat("\U0001F600", 129)) {
+		t.Error("258 UTF-16 units were refused")
+	}
+	if !pcPathTooLong(strings.Repeat("\U0001F600", 130)) {
+		t.Error("260 UTF-16 units were allowed")
+	}
+}
+
+func pcLongFolder(t *testing.T, base string) string {
+	t.Helper()
+	long := filepath.Join(base, strings.Repeat("a", 120), strings.Repeat("b", 120))
+	if err := os.MkdirAll(long, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !pcPathTooLong(filepath.Join(long, "x.txt")) {
+		t.Fatalf("test folder is too short: %d", len(long))
+	}
+	return long
+}
+
+func TestPCFileActionsRefusePathsTooLong(t *testing.T) {
+	t.Run("long source", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		long := pcLongFolder(t, filepath.Join(f.root, "Documents"))
+		pcMakeFile(t, filepath.Join(long, "alpha.txt"), time.Time{})
+		orig := f.pc.Folder
+		f.pc.Folder = func(name string) (string, error) {
+			if name == "Documents" {
+				return long, nil
+			}
+			return orig(name)
+		}
+		called := false
+		f.pc.Recycle = func(string) error { called = true; return nil }
+		f.pc.RenameFile = func(string, string) error { called = true; return nil }
+		f.pc.MoveFile = func(string, string) error { called = true; return nil }
+		for _, c := range []struct{ act, to string }{
+			{"delete_file", ""},
+			{"rename_file", "beta"},
+			{"move_file", "Downloads"},
+		} {
+			body := map[string]any{"act": c.act, "name": "alpha.txt", "folder": "Documents"}
+			if c.to != "" {
+				body["to"] = c.to
+			}
+			code, out := pcFileReq(t, f, body)
+			if code != 400 || called || out["done"] == true {
+				t.Fatalf("%s: code %d called %v: %v", c.act, code, called, out)
+			}
+			say, _ := out["say"].(string)
+			if !strings.Contains(say, "too long") || !strings.Contains(say, "alpha.txt") {
+				t.Fatalf("%s: say = %q", c.act, say)
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(long, "alpha.txt")); err != nil {
+			t.Fatal("file vanished:", err)
+		}
+	})
+
+	t.Run("long destination for move", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		long := pcLongFolder(t, filepath.Join(f.root, "Downloads"))
+		orig := f.pc.Folder
+		f.pc.Folder = func(name string) (string, error) {
+			if name == "Downloads" {
+				return long, nil
+			}
+			return orig(name)
+		}
+		called := false
+		f.pc.MoveFile = func(string, string) error { called = true; return nil }
+		code, out := pcFileReq(t, f, map[string]any{"act": "move_file", "name": "alpha.txt", "folder": "Documents", "to": "Downloads"})
+		if code != 400 || called || out["done"] == true {
+			t.Fatalf("code %d called %v: %v", code, called, out)
+		}
+		if say, _ := out["say"].(string); !strings.Contains(say, "too long") {
+			t.Fatalf("say = %q", say)
+		}
+		if _, err := os.Lstat(filepath.Join(f.root, "Documents", "alpha.txt")); err != nil {
+			t.Fatal("file vanished:", err)
+		}
+	})
+
+	t.Run("long destination for rename", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		dir := filepath.Join(f.root, "Documents")
+		for len(dir) < 240 {
+			n := 240 - len(dir) - 1
+			if n > 200 {
+				n = 200
+			}
+			if n <= 0 {
+				t.Fatalf("cannot pad folder: %d", len(dir))
+			}
+			dir = filepath.Join(dir, strings.Repeat("z", n))
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		pcMakeFile(t, filepath.Join(dir, "alpha.txt"), time.Time{})
+		if pcPathTooLong(filepath.Join(dir, "alpha.txt")) {
+			t.Fatalf("source path is too long: %d", len(dir))
+		}
+		orig := f.pc.Folder
+		f.pc.Folder = func(name string) (string, error) {
+			if name == "Documents" {
+				return dir, nil
+			}
+			return orig(name)
+		}
+		called := false
+		f.pc.RenameFile = func(string, string) error { called = true; return nil }
+		to := strings.Repeat("n", 20)
+		if !pcPathTooLong(filepath.Join(dir, to+".txt")) {
+			t.Fatalf("target path is not too long: %d", len(dir))
+		}
+		code, out := pcFileReq(t, f, map[string]any{"act": "rename_file", "name": "alpha.txt", "folder": "Documents", "to": to})
+		if code != 400 || called || out["done"] == true {
+			t.Fatalf("code %d called %v: %v", code, called, out)
+		}
+		if say, _ := out["say"].(string); !strings.Contains(say, "too long") {
+			t.Fatalf("say = %q", say)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "alpha.txt")); err != nil {
+			t.Fatal("file vanished:", err)
+		}
+	})
+}
+
+func pcFindID(t *testing.T, f *pcFixture, folder, name string) string {
+	t.Helper()
+	code, out := pcFileReq(t, f, map[string]any{"act": "find_file", "name": name, "folder": folder})
+	if code != 200 {
+		t.Fatalf("find %s: code %d: %v", name, code, out)
+	}
+	arr, _ := out["files"].([]any)
+	if len(arr) == 0 {
+		t.Fatalf("find %s: no files: %v", name, out)
+	}
+	m, _ := arr[0].(map[string]any)
+	id, _ := m["id"].(string)
+	if id == "" {
+		t.Fatalf("find %s: no id: %v", name, m)
+	}
+	return id
+}
+
+func TestPCFileIDAfterShellWait(t *testing.T) {
+	for _, act := range []string{"rename_file", "move_file", "delete_file"} {
+		t.Run(act, func(t *testing.T) {
+			// Wait for the previous job, then use a slot synctest can see.
+			slot := pcShellBusy
+			slot <- struct{}{}
+			defer func() {
+				pcShellBusy = slot
+				<-slot
+			}()
+			synctest.Test(t, func(t *testing.T) {
+				pcShellBusy = make(chan struct{}, 1)
+				pcShellBusy <- struct{}{}
+				f, _ := newFileFixture(t)
+				id := pcFindID(t, f, "Documents", "alpha.txt")
+				called := false
+				f.pc.RenameFile = func(string, string) error { called = true; return nil }
+				f.pc.MoveFile = f.pc.RenameFile
+				f.pc.Recycle = func(string) error { called = true; return nil }
+				body := map[string]any{"act": act, "folder": "Documents", "name": "alpha.txt", "id": id}
+				switch act {
+				case "rename_file":
+					body["to"] = "final.txt"
+				case "move_file":
+					body["to"] = "Downloads"
+				}
+				var code int
+				var out map[string]any
+				go func() { code, out = pcFileReq(t, f, body) }()
+				synctest.Wait()
+				path := filepath.Join(f.root, "Documents", "alpha.txt")
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+				pcWriteFile(t, path, "replacement")
+				<-pcShellBusy
+				synctest.Wait()
+				if called || code != 409 || out["done"] != false || out["error"] != "alpha.txt"+pcFileChanged {
+					t.Fatalf("called %v, code %d: %v", called, code, out)
+				}
+			})
+		})
+	}
+}
+
+func TestPCFileIDChecksBeforeChange(t *testing.T) {
+	t.Run("find gives a stable id", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		first := pcFindID(t, f, "Documents", "alpha.txt")
+		second := pcFindID(t, f, "Documents", "alpha.txt")
+		if first != second {
+			t.Fatalf("id changed for an unchanged file: %q then %q", first, second)
+		}
+	})
+	t.Run("delete refuses another file with the same name", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		target := filepath.Join(f.root, "Documents", "alpha.txt")
+		id := pcFindID(t, f, "Documents", "alpha.txt")
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		pcWriteFile(t, target, "a different file")
+		recycled := false
+		f.pc.Recycle = func(string) error { recycled = true; return nil }
+		code, out := pcFileReq(t, f, map[string]any{"act": "delete_file", "name": "alpha.txt", "folder": "Documents", "id": id})
+		if code != 409 || out["done"] != false || out["error"] != "alpha.txt has changed since you looked. Look again." {
+			t.Fatalf("stale delete: code %d: %v", code, out)
+		}
+		if recycled {
+			t.Fatal("a replaced file was recycled")
+		}
+		if _, err := os.Lstat(target); err != nil {
+			t.Fatal("the file vanished:", err)
+		}
+		// The new id works.
+		newID := pcFindID(t, f, "Documents", "alpha.txt")
+		f.pc.Recycle = os.RemoveAll
+		code, out = pcFileReq(t, f, map[string]any{"act": "delete_file", "name": "alpha.txt", "folder": "Documents", "id": newID})
+		if code != 200 || out["done"] != true {
+			t.Fatalf("fresh delete: code %d: %v", code, out)
+		}
+	})
+	t.Run("rename and move check the id too", func(t *testing.T) {
+		for _, act := range []string{"rename_file", "move_file"} {
+			f, _ := newFileFixture(t)
+			id := pcFindID(t, f, "Documents", "alpha.txt")
+			// Change the file without changing its name.
+			pcWriteFile(t, filepath.Join(f.root, "Documents", "alpha.txt"), "changed content")
+			called := false
+			f.pc.RenameFile = func(string, string) error { called = true; return nil }
+			f.pc.MoveFile = func(string, string) error { called = true; return nil }
+			body := map[string]any{"act": act, "name": "alpha.txt", "folder": "Documents", "id": id}
+			if act == "rename_file" {
+				body["to"] = "beta2"
+			} else {
+				body["to"] = "Downloads"
+			}
+			code, out := pcFileReq(t, f, body)
+			if code != 409 || out["done"] != false || out["error"] != "alpha.txt has changed since you looked. Look again." {
+				t.Fatalf("%s stale: code %d: %v", act, code, out)
+			}
+			if called {
+				t.Fatalf("%s touched a replaced file", act)
+			}
+			// A matching id goes ahead.
+			newID := pcFindID(t, f, "Documents", "alpha.txt")
+			f.pc.RenameFile = os.Rename
+			f.pc.MoveFile = os.Rename
+			body["id"] = newID
+			code, out = pcFileReq(t, f, body)
+			if code != 200 || out["done"] != true {
+				t.Fatalf("%s fresh: code %d: %v", act, code, out)
+			}
+		}
+	})
+	t.Run("vanished file with an id is a change", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		code, out := pcFileReq(t, f, map[string]any{"act": "delete_file", "name": "ghost.txt", "folder": "Documents", "id": "old"})
+		if code != 409 || out["error"] != "ghost.txt has changed since you looked. Look again." {
+			t.Fatalf("vanished with id: code %d: %v", code, out)
+		}
+		code, _ = pcFileReq(t, f, map[string]any{"act": "delete_file", "name": "ghost.txt", "folder": "Documents"})
+		if code != 404 {
+			t.Fatalf("vanished without id: code %d, want 404", code)
+		}
+	})
+	t.Run("my own rewrite changes the id", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		target := filepath.Join(f.root, "Documents", "alpha.txt")
+		id := pcFindID(t, f, "Documents", "alpha.txt")
+		pcWriteFile(t, target, "a much longer content")
+		newID := pcFindID(t, f, "Documents", "alpha.txt")
+		if newID == id {
+			t.Fatalf("id stayed %q after the file changed", id)
+		}
+	})
+	if _, err := pcFileID(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("a missing file gave an id")
+	}
+}
+
+func TestPCBinInfoBytesAndEmptyBinChecks(t *testing.T) {
+	t.Run("bin info carries bytes", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		f.pc.BinInfo = func() (int, int64, error) { return 2, 1234, nil }
+		code, out := pcFileReq(t, f, map[string]any{"act": "bin_info"})
+		if code != 200 || out["count"] != float64(2) || out["bytes"] != float64(1234) {
+			t.Fatalf("bin info: code %d: %v", code, out)
+		}
+	})
+	t.Run("matching items and bytes empty the bin", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		items, bytes := 2, int64(99)
+		emptyCalls := 0
+		f.pc.BinInfo = func() (int, int64, error) { return items, bytes, nil }
+		f.pc.EmptyBin = func(string) error {
+			emptyCalls++
+			items, bytes = 0, 0
+			return nil
+		}
+		code, out := pcFileReq(t, f, map[string]any{"act": "empty_bin", "items": 2, "bytes": 99})
+		if code != 200 || out["done"] != true || emptyCalls != 1 {
+			t.Fatalf("empty: code %d calls %d: %v", code, emptyCalls, out)
+		}
+	})
+	t.Run("a changed bin is refused and nothing is emptied", func(t *testing.T) {
+		for _, c := range []map[string]any{
+			{"items": 1, "bytes": 99},
+			{"items": 2, "bytes": 98},
+			{"items": 0},
+			{"bytes": 0},
+		} {
+			f, _ := newFileFixture(t)
+			emptyCalls := 0
+			f.pc.BinInfo = func() (int, int64, error) { return 2, 99, nil }
+			f.pc.EmptyBin = func(string) error { emptyCalls++; return nil }
+			body := map[string]any{"act": "empty_bin"}
+			for k, v := range c {
+				body[k] = v
+			}
+			code, out := pcFileReq(t, f, body)
+			if code != 409 || out["done"] != false || out["error"] != pcBinChanged || emptyCalls != 0 {
+				t.Fatalf("%v: code %d calls %d: %v", c, code, emptyCalls, out)
+			}
+		}
+	})
+	t.Run("bytes expected but unknown is refused", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		emptyCalls := 0
+		f.pc.BinCount = func() (int, error) { return 2, nil }
+		f.pc.EmptyBin = func(string) error { emptyCalls++; return nil }
+		code, out := pcFileReq(t, f, map[string]any{"act": "empty_bin", "items": 2, "bytes": 10})
+		if code != 409 || out["error"] != pcBinChanged || emptyCalls != 0 {
+			t.Fatalf("code %d calls %d: %v", code, emptyCalls, out)
+		}
+	})
+}
+
+func TestPCShellGivingUp(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var changed atomic.Bool
+	err := pcShellRun(40*time.Millisecond, func(job *pcShellJob) error {
+		close(started)
+		<-release
+		if err := job.check(); err != nil {
+			return err
+		}
+		if err := job.begin(); err != nil {
+			return err
+		}
+		changed.Store(true)
+		return nil
+	})
+	if !errors.Is(err, errPCTimeout) {
+		t.Fatalf("stage that gave up: %v", err)
+	}
+	<-started
+	close(release)
+	deadline := time.Now().Add(time.Second)
+	for {
+		err = pcShellRun(50*time.Millisecond, func(*pcShellJob) error { return nil })
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot not released: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if changed.Load() {
+		t.Fatal("a change was started after the caller gave up")
+	}
+
+	release2 := make(chan struct{})
+	begun := make(chan struct{})
+	err = pcShellRun(40*time.Millisecond, func(job *pcShellJob) error {
+		if err := job.begin(); err != nil {
+			return err
+		}
+		close(begun)
+		<-release2
+		return nil
+	})
+	if !errors.Is(err, errPCUncertain) {
+		t.Fatalf("change already begun: %v, want uncertain", err)
+	}
+	<-begun
+	close(release2)
+	deadline = time.Now().Add(time.Second)
+	for {
+		err = pcShellRun(50*time.Millisecond, func(*pcShellJob) error { return nil })
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot not released: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestPCBinSnapshotTimeout(t *testing.T) {
+	slot := pcSnapshotBusy
+	slot <- struct{}{}
+	defer func() {
+		pcSnapshotBusy = slot
+		<-slot
+	}()
+	synctest.Test(t, func(t *testing.T) {
+		pcSnapshotBusy = make(chan struct{}, 1)
+		f, _ := newFileFixture(t)
+		f.pc.BinCount = func() (int, error) { return 2, nil }
+		release := make(chan struct{})
+		defer close(release)
+		reads, emptied := 0, 0
+		f.pc.BinSnapshot = func() (string, error) {
+			reads++
+			<-release
+			return "old", nil
+		}
+		f.pc.EmptyBin = func(string) error { emptied++; return nil }
+		var code int
+		var out map[string]any
+		go func() { code, out = pcFileReq(t, f, map[string]any{"act": "bin_info"}) }()
+		synctest.Wait()
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		if code != 200 || out["snapshot"] != nil || reads != 1 {
+			t.Fatalf("blocked bin_info: code %d reads %d: %v", code, reads, out)
+		}
+		// Without an earlier list nothing is known to have changed: the answer says what is wrong.
+		for snap, say := range map[string]string{"old": pcBinChanged, "": "Windows could not show what is in the Recycle Bin, so nothing was emptied."} {
+			code, out = pcFileReq(t, f, map[string]any{"act": "empty_bin", "snapshot": snap})
+			if code != 409 || out["error"] != say || reads != 1 || emptied != 0 {
+				t.Fatalf("code %d reads %d emptied %d: %v", code, reads, emptied, out)
+			}
+		}
+	})
+}
+
+func TestPCBinSnapshotCancellation(t *testing.T) {
+	f, _ := newFileFixture(t)
+	f.pc.BinCount = func() (int, error) { return 1, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.pc.binSnapCtx = func(readCtx context.Context) (string, error) {
+		cancel()
+		<-readCtx.Done()
+		return "old", nil
+	}
+	f.pc.EmptyBin = func(string) error { t.Fatal("emptied after cancellation"); return nil }
+	w := httptest.NewRecorder()
+	f.pc.emptyBin(w, ctx, nil, nil, "old")
+	if w.Code != 409 {
+		t.Fatalf("canceled empty_bin: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPCBinSnapshot(t *testing.T) {
+	t.Run("folder reader hashes only $I entries, sorted", func(t *testing.T) {
+		dirA, dirB := t.TempDir(), t.TempDir()
+		put := func(dir, name string, size int, mod int64) {
+			t.Helper()
+			p := filepath.Join(dir, name)
+			if err := os.WriteFile(p, []byte(strings.Repeat("x", size)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			tm := time.Unix(1700000000+mod, 0)
+			if err := os.Chtimes(p, tm, tm); err != nil {
+				t.Fatal(err)
+			}
+		}
+		put(dirA, "$IAAAA", 10, 1)
+		put(dirA, "$RAAAA", 99, 1)
+		put(dirA, "notes.txt", 5, 1)
+		put(dirB, "$IBBBB", 20, 2)
+		s1, err := pcBinSnapshotFolders([]string{dirA, dirB})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(s1) != 64 {
+			t.Fatalf("snapshot length %d: %q", len(s1), s1)
+		}
+		for _, r := range s1 {
+			if !strings.ContainsRune("0123456789abcdef", r) {
+				t.Fatalf("snapshot is not hex: %q", s1)
+			}
+		}
+		s2, err := pcBinSnapshotFolders([]string{dirB, dirA})
+		if err != nil || s2 != s1 {
+			t.Fatalf("folder order changed the snapshot: %q %q %v", s1, s2, err)
+		}
+		put(dirA, "$RZZZZ", 10, 3)
+		put(dirA, "other.txt", 1, 4)
+		s3, err := pcBinSnapshotFolders([]string{dirA, dirB})
+		if err != nil || s3 != s1 {
+			t.Fatalf("other entries changed the snapshot: %q %q %v", s1, s3, err)
+		}
+		if err := os.Remove(filepath.Join(dirA, "$IAAAA")); err != nil {
+			t.Fatal(err)
+		}
+		put(dirA, "$IDDDD", 10, 1)
+		s4, err := pcBinSnapshotFolders([]string{dirA, dirB})
+		if err != nil || s4 == s1 {
+			t.Fatalf("a same-size replacement kept the snapshot: %q %q %v", s1, s4, err)
+		}
+		tm := time.Unix(1700000100, 0)
+		if err := os.Chtimes(filepath.Join(dirB, "$IBBBB"), tm, tm); err != nil {
+			t.Fatal(err)
+		}
+		s5, err := pcBinSnapshotFolders([]string{dirA, dirB})
+		if err != nil || s5 == s4 {
+			t.Fatalf("a changed time kept the snapshot: %q %q %v", s4, s5, err)
+		}
+		if _, err := pcBinSnapshotFolders([]string{filepath.Join(dirA, "missing")}); err != nil {
+			t.Fatalf("a folder that is not there: %v", err)
+		}
+	})
+	t.Run("bin_info carries the snapshot and leaves it out on error", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		const snap = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		f.pc.BinInfo = func() (int, int64, error) { return 2, 1234, nil }
+		f.pc.BinSnapshot = func() (string, error) { return snap, nil }
+		code, out := pcFileReq(t, f, map[string]any{"act": "bin_info"})
+		if code != 200 || out["snapshot"] != snap {
+			t.Fatalf("bin info: code %d: %v", code, out)
+		}
+		f.pc.BinSnapshot = func() (string, error) { return "", errors.New("nope") }
+		code, out = pcFileReq(t, f, map[string]any{"act": "bin_info"})
+		if _, there := out["snapshot"]; code != 200 || there {
+			t.Fatalf("unreadable snapshot: code %d: %v", code, out)
+		}
+	})
+	t.Run("a later snapshot cannot replace a missing first one", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		const say = "Windows could not show what is in the Recycle Bin, so nothing was emptied."
+		f.pc.BinInfo = func() (int, int64, error) { return 1, 100, nil }
+		f.pc.binSnapCtx = func(context.Context) (string, error) { return "", errPCTimeout }
+		code, out := pcFileReq(t, f, map[string]any{"act": "bin_info"})
+		if code != 200 || out["done"] != false || out["say"] != say || out["snapshot"] != nil {
+			t.Errorf("missing first snapshot: code %d: %v", code, out)
+		}
+		f.pc.binSnapCtx = func(context.Context) (string, error) { return strings.Repeat("b", 64), nil }
+		f.pc.EmptyBin = func(string) error { t.Fatal("emptied without the original snapshot"); return nil }
+		code, out = pcFileReq(t, f, map[string]any{"act": "empty_bin", "items": 1, "bytes": 100})
+		if code != 409 || out["done"] != false || out["error"] != say {
+			t.Fatalf("missing approval snapshot: code %d: %v", code, out)
+		}
+	})
+	t.Run("empty_bin refuses a changed or unreadable snapshot", func(t *testing.T) {
+		const snap = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		for _, c := range []struct {
+			name  string
+			read  func() (string, error)
+			asked string
+		}{
+			{"changed", func() (string, error) { return strings.Repeat("b", 64), nil }, snap},
+			{"unreadable", func() (string, error) { return "", errors.New("nope") }, snap},
+			{"no reader", nil, snap},
+		} {
+			f, _ := newFileFixture(t)
+			emptyCalls := 0
+			f.pc.BinInfo = func() (int, int64, error) { return 2, 99, nil }
+			f.pc.BinSnapshot = c.read
+			f.pc.EmptyBin = func(string) error { emptyCalls++; return nil }
+			code, out := pcFileReq(t, f, map[string]any{"act": "empty_bin",
+				"items": 2, "bytes": 99, "snapshot": c.asked})
+			if code != 409 || out["done"] != false || out["error"] != pcBinChanged || emptyCalls != 0 {
+				t.Fatalf("%s: code %d calls %d: %v", c.name, code, emptyCalls, out)
+			}
+		}
+	})
+	t.Run("matching snapshot empties and passes it on", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		items, bytes := 2, int64(99)
+		const snap = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+		var got string
+		f.pc.BinInfo = func() (int, int64, error) { return items, bytes, nil }
+		f.pc.BinSnapshot = func() (string, error) { return snap, nil }
+		f.pc.EmptyBin = func(want string) error {
+			got = want
+			items, bytes = 0, 0
+			return nil
+		}
+		code, out := pcFileReq(t, f, map[string]any{"act": "empty_bin",
+			"items": 2, "bytes": 99, "snapshot": snap})
+		if code != 200 || out["done"] != true || got != snap {
+			t.Fatalf("code %d got %q: %v", code, got, out)
+		}
+		f2, _ := newFileFixture(t)
+		items, bytes = 2, 99
+		f2.pc.BinInfo = func() (int, int64, error) { return items, bytes, nil }
+		f2.pc.EmptyBin = func(string) error { return errPCBinChanged }
+		code, out = pcFileReq(t, f2, map[string]any{"act": "empty_bin"})
+		if code != 409 || out["error"] != pcBinChanged || out["done"] != false {
+			t.Fatalf("recheck changed: code %d: %v", code, out)
+		}
+	})
+	t.Run("recheck right before emptying", func(t *testing.T) {
+		if err := pcCheckBinSnapshot("abc", func() (string, error) { return "abc", nil }); err != nil {
+			t.Fatalf("same snapshot: %v", err)
+		}
+		if err := pcCheckBinSnapshot("abc", func() (string, error) { return "def", nil }); !errors.Is(err, errPCBinChanged) {
+			t.Fatalf("changed snapshot: %v", err)
+		}
+		if err := pcCheckBinSnapshot("abc", func() (string, error) { return "", errors.New("nope") }); !errors.Is(err, errPCBinChanged) {
+			t.Fatalf("unreadable snapshot: %v", err)
+		}
+		if err := pcCheckBinSnapshot("", func() (string, error) { return "", errors.New("nope") }); err != nil {
+			t.Fatalf("no snapshot asked: %v", err)
+		}
+	})
+}
+
+func TestPCFileUncertainAnswer(t *testing.T) {
+	for _, act := range []string{"delete_file", "rename_file", "move_file", "empty_bin"} {
+		f, _ := newFileFixture(t)
+		body := map[string]any{"act": act, "name": "alpha.txt", "folder": "Documents"}
+		switch act {
+		case "rename_file":
+			body["to"] = "beta2"
+			f.pc.RenameFile = func(string, string) error { return errPCUncertain }
+		case "move_file":
+			body["to"] = "Downloads"
+			f.pc.MoveFile = func(string, string) error { return errPCUncertain }
+		case "delete_file":
+			f.pc.Recycle = func(string) error { return errPCUncertain }
+		case "empty_bin":
+			delete(body, "name")
+			delete(body, "folder")
+			f.pc.BinCount = func() (int, error) { return 1, nil }
+			f.pc.EmptyBin = func(string) error { return errPCUncertain }
+		}
+		code, out := pcFileReq(t, f, body)
+		say, _ := out["say"].(string)
+		if code != 500 || out["done"] == true || !strings.Contains(say, "Look whether it did.") {
+			t.Fatalf("%s: code %d: %v", act, code, out)
+		}
+	}
+}
+
+func TestPCNestedFolderPaths(t *testing.T) {
+	t.Run("both separators, case and outer spaces", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		pcMakeFile(t, filepath.Join(f.root, "Downloads", "From Mac", "press test 2.txt"), time.Time{})
+		for _, folder := range []string{
+			`Downloads\From Mac`,
+			"Downloads/From Mac",
+			` downloads \ from mac `,
+		} {
+			code, out := pcFileReq(t, f, map[string]any{"act": "find_file", "name": "press test 2.txt", "folder": folder})
+			if code != 200 {
+				t.Fatalf("%s: code %d: %v", folder, code, out)
+			}
+			pcCheckFiles(t, out, `Downloads\From Mac/press test 2.txt`)
+		}
+	})
+
+	t.Run("three levels and no ending", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		pcMakeFile(t, filepath.Join(f.root, "Documents", "Work", "Reports", "2026", "q1.txt"), time.Time{})
+		code, out := pcFileReq(t, f, map[string]any{"act": "find_file", "name": "q1", "folder": `Documents/Work\Reports/2026`})
+		if code != 200 {
+			t.Fatalf("code %d: %v", code, out)
+		}
+		pcCheckFiles(t, out, `Documents\Work\Reports\2026/q1.txt`)
+	})
+
+	t.Run("file without ending in a sub-folder", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		pcMakeFile(t, filepath.Join(f.root, "Downloads", "From Mac", "press test 2.txt"), time.Time{})
+		pcMakeFile(t, filepath.Join(f.root, "Downloads", "From Mac", "press test 2 notes.docx"), time.Time{})
+		code, out := pcFileReq(t, f, map[string]any{"act": "find_file", "name": "press test 2", "folder": `Downloads\From Mac`})
+		if code != 200 {
+			t.Fatalf("code %d: %v", code, out)
+		}
+		pcCheckFiles(t, out, `Downloads\From Mac/press test 2.txt`)
+	})
+
+	t.Run("missing part", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		pcMakeFile(t, filepath.Join(f.root, "Downloads", "From Mac", "a.txt"), time.Time{})
+		for _, folder := range []string{`Downloads\Nope`, `Downloads\From Mac\Nope`} {
+			for _, act := range []string{"find_file", "delete_file", "send_to_mac"} {
+				code, out := pcFileReq(t, f, map[string]any{"act": act, "name": "a.txt", "folder": folder})
+				if code != 404 {
+					t.Errorf("%s %s: code %d: %v", act, folder, code, out)
+				}
+				if say, _ := out["say"].(string); say == "" {
+					t.Errorf("%s %s: no say", act, folder)
+				}
+			}
+		}
+		code, out := pcFileReq(t, f, map[string]any{"act": "move_file", "name": "alpha.txt", "folder": "Documents", "to": `Downloads\From Mac\Nope`})
+		if code != 400 {
+			t.Fatalf("move to missing: code %d: %v", code, out)
+		}
+	})
+
+	t.Run("dot dot and dot dot escapes", func(t *testing.T) {
+		f, calls := newFileFixture(t)
+		outside := filepath.Join(f.root, "outside.txt")
+		pcMakeFile(t, outside, time.Time{})
+		called := false
+		f.pc.Recycle = func(string) error { called = true; return nil }
+		f.pc.RenameFile = func(string, string) error { called = true; return nil }
+		f.pc.MoveFile = func(string, string) error { called = true; return nil }
+		for _, folder := range []string{"..", `Downloads\..`, `Downloads\..\..`, `Documents/../Downloads`, `..\..\Windows`} {
+			for _, act := range []string{"find_file", "delete_file", "rename_file", "move_file", "send_to_mac"} {
+				body := map[string]any{"act": act, "name": "outside.txt", "folder": folder}
+				if act == "rename_file" {
+					body["to"] = "other"
+				}
+				if act == "move_file" {
+					body["to"] = "Downloads"
+				}
+				code, out := pcFileReq(t, f, body)
+				if code != 400 {
+					t.Errorf("%s %s: code %d: %v", act, folder, code, out)
+				}
+				if out["done"] == true {
+					t.Errorf("%s %s: said done: %v", act, folder, out)
+				}
+			}
+		}
+		if called {
+			t.Fatal("an escaping folder acted")
+		}
+		if len(calls.logs) != 0 {
+			t.Fatalf("a refused folder was logged: %q", calls.logs)
+		}
+		if _, err := os.Lstat(outside); err != nil {
+			t.Fatal("the file outside changed:", err)
+		}
+	})
+
+	t.Run("link part is refused", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		outside := t.TempDir()
+		victim := filepath.Join(outside, "victim.txt")
+		pcWriteFile(t, victim, "safe")
+		if err := os.Symlink(outside, filepath.Join(f.root, "Documents", "linked")); err != nil {
+			t.Skip("symlinks are not available:", err)
+		}
+		if err := os.Symlink(filepath.Join(f.root, "Downloads"), filepath.Join(f.root, "Documents", "inside-link")); err != nil {
+			t.Skip("symlinks are not available:", err)
+		}
+		f.pc.Recycle = func(string) error { t.Fatal("recycled through a link"); return nil }
+		for _, folder := range []string{`Documents\linked`, `Documents/inside-link`, "linked"} {
+			code, out := pcFileReq(t, f, map[string]any{"act": "find_file", "name": "victim.txt", "folder": folder})
+			if code != 403 {
+				t.Errorf("find %s: code %d: %v", folder, code, out)
+			}
+			code, out = pcFileReq(t, f, map[string]any{"act": "delete_file", "name": "victim.txt", "folder": folder})
+			if code != 403 {
+				t.Errorf("delete %s: code %d: %v", folder, code, out)
+			}
+		}
+		if _, err := os.Lstat(victim); err != nil {
+			t.Fatal("the file outside changed:", err)
+		}
+	})
+
+	t.Run("forbidden name in the middle", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		deep := filepath.Join(f.root, "Downloads", "Sunshine", "Deep")
+		pcMakeFile(t, filepath.Join(deep, "keep.txt"), time.Time{})
+		pcWriteFile(t, filepath.Join(f.root, "Documents", "desktop.ini", "keep.txt"), "x")
+		f.pc.Recycle = func(string) error { t.Fatal("recycled under a forbidden folder"); return nil }
+		for _, folder := range []string{`Downloads\Sunshine\Deep`, `Downloads\Sunshine`, "Documents/desktop.ini", "Sunshine"} {
+			for _, act := range []string{"find_file", "delete_file"} {
+				code, out := pcFileReq(t, f, map[string]any{"act": act, "name": "keep.txt", "folder": folder})
+				if code != 403 {
+					t.Errorf("%s %s: code %d: %v", act, folder, code, out)
+				}
+				if say, _ := out["say"].(string); say == "" {
+					t.Errorf("%s %s: no say", act, folder)
+				}
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(deep, "keep.txt")); err != nil {
+			t.Fatal("the file under a forbidden folder changed:", err)
+		}
+		pcMakeFile(t, filepath.Join(f.root, "Documents", "Work", "Sunshine.exe"), time.Time{})
+		code, out := pcFileReq(t, f, map[string]any{"act": "delete_file", "name": "Sunshine.exe", "folder": `Documents\Work`})
+		if code != 403 {
+			t.Fatalf("forbidden file in sub-folder: code %d: %v", code, out)
+		}
+	})
+
+	t.Run("ambiguous bare name names where and does nothing", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		pcMakeFile(t, filepath.Join(f.root, "Documents", "From Mac", "a.txt"), time.Time{})
+		pcMakeFile(t, filepath.Join(f.root, "Downloads", "From Mac", "a.txt"), time.Time{})
+		f.pc.Recycle = func(string) error { t.Fatal("ambiguous folder recycled"); return nil }
+		f.pc.RenameFile = func(string, string) error { t.Fatal("ambiguous folder renamed"); return nil }
+		f.pc.MoveFile = func(string, string) error { t.Fatal("ambiguous folder moved"); return nil }
+		for _, body := range []map[string]any{
+			{"act": "find_file", "name": "a.txt", "folder": "From Mac"},
+			{"act": "delete_file", "name": "a.txt", "folder": "from mac"},
+			{"act": "rename_file", "name": "a.txt", "folder": "From Mac", "to": "b"},
+			{"act": "move_file", "name": "a.txt", "folder": "From Mac", "to": "Music"},
+			{"act": "send_to_mac", "name": "a.txt", "folder": "From Mac"},
+			{"act": "move_file", "name": "alpha.txt", "folder": "Documents", "to": "From Mac"},
+		} {
+			code, out := pcFileReq(t, f, body)
+			if code != 409 {
+				t.Errorf("%v %v: code %d: %v", body["act"], body["folder"], code, out)
+			}
+			say, _ := out["say"].(string)
+			if !strings.Contains(say, "Documents") || !strings.Contains(say, "Downloads") || !strings.Contains(strings.ToLower(say), "from mac") {
+				t.Errorf("%v %v: say = %q", body["act"], body["folder"], say)
+			}
+			if out["done"] == true {
+				t.Errorf("%v %v: said done: %v", body["act"], body["folder"], out)
+			}
+			if _, there := out["files"]; there {
+				t.Errorf("%v %v: listed files: %v", body["act"], body["folder"], out)
+			}
+		}
+		for _, dir := range []string{"Documents", "Downloads"} {
+			if _, err := os.Lstat(filepath.Join(f.root, dir, "From Mac", "a.txt")); err != nil {
+				t.Fatalf("%s file changed: %v", dir, err)
+			}
+		}
+	})
+
+	t.Run("bare name found once", func(t *testing.T) {
+		f, calls := newFileFixture(t)
+		target := filepath.Join(f.root, "Downloads", "From Mac", "press test 2.txt")
+		pcMakeFile(t, target, time.Time{})
+		code, out := pcFileReq(t, f, map[string]any{"act": "find_file", "name": "press test 2", "folder": " From Mac "})
+		if code != 200 {
+			t.Fatalf("find: code %d: %v", code, out)
+		}
+		pcCheckFiles(t, out, `Downloads\From Mac/press test 2.txt`)
+		code, out = pcFileReq(t, f, map[string]any{"act": "send_to_mac", "name": "press test 2.txt", "folder": "from mac"})
+		if code != 200 || out["done"] != true {
+			t.Fatalf("send: code %d: %v", code, out)
+		}
+		if b, err := os.ReadFile(filepath.Join(f.root, "Downloads", "To Mac", "press test 2.txt")); err != nil || string(b) == "" {
+			t.Fatalf("sent copy missing: %q %v", b, err)
+		}
+		f.pc.Recycle = os.RemoveAll
+		code, out = pcFileReq(t, f, map[string]any{"act": "delete_file", "name": "press test 2.txt", "folder": "from mac"})
+		if code != 200 || out["done"] != true {
+			t.Fatalf("delete: code %d: %v", code, out)
+		}
+		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("file still there: %v", err)
+		}
+		pcCheckStrings(t, "logs", calls.logs, "pc find_file Downloads", "pc send_to_mac Downloads", "pc delete_file Downloads")
+	})
+
+	t.Run("rename and move inside sub-folders", func(t *testing.T) {
+		f, calls := newFileFixture(t)
+		srcDir := filepath.Join(f.root, "Documents", "Work", "2026")
+		dstDir := filepath.Join(f.root, "Downloads", "From Mac", "Done")
+		pcMakeFile(t, filepath.Join(srcDir, "alpha.txt"), time.Time{})
+		if err := os.MkdirAll(dstDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.pc.RenameFile = os.Rename
+		code, out := pcFileReq(t, f, map[string]any{"act": "rename_file", "name": "alpha.txt", "folder": `Documents\Work\2026`, "to": "gamma"})
+		if code != 200 || out["say"] != "Renamed alpha.txt to gamma.txt." {
+			t.Fatalf("rename: code %d: %v", code, out)
+		}
+		if _, err := os.Lstat(filepath.Join(srcDir, "gamma.txt")); err != nil {
+			t.Fatal("renamed file missing:", err)
+		}
+		f.pc.MoveFile = os.Rename
+		code, out = pcFileReq(t, f, map[string]any{"act": "move_file", "name": "gamma.txt", "folder": "Documents/Work/2026", "to": `Downloads\From Mac\Done`})
+		if code != 200 || out["say"] != `Moved gamma.txt to Downloads\From Mac\Done.` {
+			t.Fatalf("move: code %d: %v", code, out)
+		}
+		if _, err := os.Lstat(filepath.Join(dstDir, "gamma.txt")); err != nil {
+			t.Fatal("moved file missing:", err)
+		}
+		pcCheckStrings(t, "logs", calls.logs, "pc rename_file Documents", "pc move_file Documents")
+	})
+
+	t.Run("at most eight parts", func(t *testing.T) {
+		f, _ := newFileFixture(t)
+		code, out := pcFileReq(t, f, map[string]any{"act": "find_file", "name": "x.txt", "folder": `Downloads\a\b\c\d\e\f\g\h`})
+		if code != 400 {
+			t.Fatalf("nine parts: code %d: %v", code, out)
+		}
+		deep := filepath.Join(f.root, "Downloads", "a", "b", "c", "d", "e", "f", "g")
+		pcMakeFile(t, filepath.Join(deep, "x.txt"), time.Time{})
+		code, out = pcFileReq(t, f, map[string]any{"act": "find_file", "name": "x.txt", "folder": `Downloads\a\b\c\d\e\f\g`})
+		if code != 200 {
+			t.Fatalf("eight parts: code %d: %v", code, out)
+		}
+		pcCheckFiles(t, out, `Downloads\a\b\c\d\e\f\g/x.txt`)
+	})
 }

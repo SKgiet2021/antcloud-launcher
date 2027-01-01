@@ -83,7 +83,7 @@ public enum MouseButton: String, Sendable, Codable { case left, right, middle, b
 public struct KeyPress: Sendable, Equatable {
     public static let modifiers = ["ctrl", "alt", "shift", "win"]
     static let named: Set<String> = [
-        "enter", "escape", "tab", "space", "backspace", "delete", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "win",
+        "enter", "escape", "tab", "space", "backspace", "delete", "insert", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "win",
         "plus", "minus",
     ]
     public let modifiers: [String]

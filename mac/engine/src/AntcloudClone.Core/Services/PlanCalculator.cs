@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using AntcloudClone.Core.Models;
 
 namespace AntcloudClone.Core.Services;
@@ -24,6 +26,8 @@ public static class PlanCalculator
 
         return new PlanSnapshot
         {
+            AccountHash = string.IsNullOrWhiteSpace(user.Id) ? null
+                : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(user.Id))),
             AccountName = string.IsNullOrWhiteSpace(user.FirstName) ? null : user.FirstName.Trim(),
             AccountLastName = string.IsNullOrWhiteSpace(user.LastName) ? null : user.LastName.Trim(),
             AccountEmail = string.IsNullOrWhiteSpace(user.Email) ? null : user.Email.Trim(),

@@ -165,12 +165,95 @@ private let sfUploadControls = [
     Control(id: 3, kind: "button", name: "Cancel", box: CGRect(x: 0.6, y: 0.82, width: 0.12, height: 0.06)),
 ]
 
-private func sfUploadScene(ownerWords: String = "") -> Guard.Scene {
-    Guard.Scene(words: [sfWord(1, "report.pdf", 280, 300, 90, 18)],
+private func sfUploadScene(ownerWords: String = "", file: String = "report.pdf") -> Guard.Scene {
+    Guard.Scene(words: [sfWord(1, file, 280, 300, CGFloat(max(90, 12 * file.count)), 18)],
                 size: sfSize,
                 controls: ControlList(window: "Open", all: sfUploadControls),
                 previousWindow: "Inbox - Google Chrome",
                 ownerWords: ownerWords)
+}
+
+@Test func uploadUsesTheClickedFileEvenAfterTypingAnotherName() {
+    let dialog = Guard.Scene(words: [sfWord(1, "notes.pdf", 280, 300, 90, 18)], size: sfSize, typed: "notes.pdf",
+                             controls: ControlList(window: "Open", all: sfUploadControls),
+                             previousWindow: "Inbox - Google Chrome", ownerWords: "Upload notes.pdf")
+    func click(_ name: String, count: Int = 2) -> Step {
+        Step(say: "Click", move: .click(CGPoint(x: 0.3, y: 0.2), .left, count: count, on: name), risk: nil, note: nil)
+    }
+    let ask = Guard.Verdict.ask("This gives the file \"tax.pdf\" to the web site.")
+    #expect(Guard.check(click("tax.pdf"), on: dialog) == ask)
+    #expect(Guard.check(click("tax.pdf", count: 1), on: dialog) == ask)
+    #expect(Guard.check(click("notes.pdf"), on: dialog) == .go)
+    #expect(Guard.check(click(""), on: dialog) == .ask("This gives the file to the web site."))
+    #expect(Guard.check(click(""), on: dialog, ownerWords: "Upload the file") != .go)
+}
+
+@Test func uploadNeedsASelectionEvenIfTheRequestedFileIsVisible() {
+    let dialog = Guard.Scene(words: [sfWord(1, "notes.pdf", 280, 120, 90, 18)], size: sfSize, typed: "notes.pdf",
+                             controls: ControlList(window: "Open", all: sfUploadControls),
+                             previousWindow: "Inbox - Google Chrome", ownerWords: "Upload notes.pdf", field: "Search")
+    let enter = Step(say: "Press Enter", move: .press(KeyPress("enter")!), risk: nil, note: nil)
+    #expect(Guard.check(enter, on: dialog) == .ask("This gives the file to the web site."))
+    let type = Step(say: "Type", move: .type("tax.pdf", enter: true), risk: nil, note: nil)
+    #expect(Guard.check(type, on: dialog) != .go)
+    // The dialog opens with its file name box ready: the named file typed there goes, another one asks.
+    let fresh = Guard.Scene(size: sfSize, controls: ControlList(window: "Open", all: sfUploadControls),
+                            previousWindow: "Inbox - Google Chrome", ownerWords: "Upload notes.pdf")
+    let named = Step(say: "Type", move: .type("notes.pdf", enter: true), risk: nil, note: nil)
+    #expect(Guard.check(named, on: fresh) == .go)
+    #expect(Guard.check(type, on: fresh) == .ask("This gives the file \"tax.pdf\" to the web site."))
+}
+
+@Test func aNewlineInAnUploadDialogPressesEnter() {
+    func type(_ words: String, enter: Bool = false) -> Step {
+        Step(say: "Type", move: .type(words, enter: enter), risk: nil, note: nil)
+    }
+    let dialog = sfUploadScene(ownerWords: "Upload notes.pdf", file: "tax.pdf")
+    #expect(Guard.check(type("tax.pdf\n"), on: dialog) == .ask("This gives the file \"tax.pdf\" to the web site."))
+    #expect(Guard.check(type("notes.pdf\n"), on: dialog) == .go)
+    #expect(Guard.check(type("tax.pdf"), on: dialog) == .go)
+    for step in [type("tax.pdf\nnotes.pdf"), type("notes.pdf\n\n"), type("notes.pdf\n", enter: true)] {
+        guard case .never = Guard.check(step, on: dialog) else {
+            Issue.record("Typing must stop before the first Enter")
+            continue
+        }
+    }
+    for (window, before) in [("Chat - Google Chrome", "Inbox - Google Chrome"), ("Open", "Untitled - Notepad")] {
+        let scene = Guard.Scene(size: sfSize, controls: ControlList(window: window, all: []), previousWindow: before)
+        #expect(Guard.check(type("one\ntwo"), on: scene) == .go)
+    }
+}
+
+@Test func typingStaysInItsFieldAndWindow() async throws {
+    let first = sfMark(1, "field", "Name")
+    let second = sfMark(2, "field", "City", CGRect(x: 0.2, y: 0.6, width: 0.1, height: 0.06))
+    let browser = sfView(window: "Inbox - Google Chrome", marks: [first, second], jpeg: "a")
+    let hand = sfHand(source: SFSource([browser]))
+    _ = try await hand.look()
+    _ = try await hand.perform(sfStep(.type("notes.pdf", mark: 1, enter: false)))
+    #expect(await hand.fieldText == "notes.pdf")
+    _ = try await hand.perform(sfStep(.type("tax.pdf", mark: 2, enter: false)))
+    #expect(await hand.fieldText == "tax.pdf")
+    _ = try await hand.perform(sfStep(.click(mark: 1, double: false, right: false)))
+    #expect(await hand.fieldText == "")
+    _ = try await hand.perform(sfStep(.type("notes.pdf", mark: nil, enter: false)))
+    #expect(await hand.fieldText == "notes.pdf")
+    await hand.trackFront(sfView(window: "Open", jpeg: "b"))
+    #expect(await hand.fieldText == "")
+    // A command typed before a new title still counts as typed when Enter comes.
+    #expect(await hand.typed.hasSuffix("notes.pdf"))
+}
+
+@Test func approvalForAnUnknownFileIsOnlyForThatStep() async throws {
+    let log = SFLog()
+    let dialog = sfView(window: "Open", controls: sfUploadControls, jpeg: "a")
+    let hand = sfHand(source: SFSource([dialog]), log: log)
+    await hand.trackFront(sfView(window: "Inbox - Google Chrome", jpeg: "b"))
+    _ = try await hand.look()
+    for _ in 0..<2 {
+        _ = try await hand.perform(sfStep(.press(KeyPress("enter")!, times: 1)))
+    }
+    #expect(log.asked.count == 2)
 }
 
 @Test func choosingAFileInABrowserDialogAsksWithTheFileName() {
@@ -296,12 +379,12 @@ private func sfSubmitScene(ownerWords: String) -> Guard.Scene {
 @Test func formRulesCoverFormsAndStayShort() throws {
     let text = AgentTalk.instructions(for: Tongue(languages: ["en"], region: "US"), web: false, handOver: false)
     let start = try #require(text.range(of: "7. A form"))
-    let end = try #require(text.range(of: "- Asked what is on the screen"))
+    let end = try #require(text.range(of: "- Fresh pictures and lists"))
     let rules = String(text[start.lowerBound..<end.lowerBound])
     #expect(rules.count <= 900)
     for phrase in ["look at the whole form first", "scroll once to its end", "one list point for each group of boxes",
                    "never invent details", "all in one question", "fill, pick and tick", "read every box in the close-up",
-                   "press submit once", "red text or a thank-you", "correct what is marked",
+                   "click submit once", "red text or a thank-you", "correct what is marked",
                    "only say it is sent when the page says so", "\"reject\" or \"only necessary\"", "do=owner",
                    "check the title before going on"] {
         #expect(rules.contains(phrase), "missing: \(phrase)")
@@ -339,6 +422,9 @@ private func sfSubmitScene(ownerWords: String) -> Guard.Scene {
     try await until { box.sent.count == 5 }
     deskSend(desk, box, "f3", finish)
     try await until { box.sent.count == 6 }
+    #expect(box.sent[5].result.contains("point 1 (Fill the form)") && box.finishes.isEmpty)
+    deskSend(desk, box, "f4", finish)
+    try await until { box.sent.count == 7 }
     #expect(box.finishes.count == 1 && desk.job == nil)
 }
 
@@ -358,4 +444,82 @@ private func sfSubmitScene(ownerWords: String) -> Guard.Scene {
     deskSend(desk, box, "f", AgentCall.finish(done: true, proof: "It says hello.", say: "It says hello.", checks: ["The post says hello"]))
     try await until { box.sent.count == 3 }
     #expect(!box.sent[2].result.contains("submitting or sending"))
+}
+
+
+// MARK: Words that hold back submit and upload
+
+@Test func wordsThatHoldBackStopTheGoAheadForSubmitAndUpload() {
+    let ask = Guard.Verdict.ask("This sends something in your name.")
+    let upload = Step(say: "Click Open", move: .click(CGPoint(x: 0.84, y: 0.85), .left, count: 1, on: "Open"), risk: nil, note: nil)
+    let holds = ["skip the intro and submit the form", "leave out the extra note and submit the form",
+                 "omit the extra note and submit the form", "leave the submit to me and submit the form",
+                 "hold off and submit the form", "überspringen und das Formular absenden",
+                 "die Einleitung auslassen und das Formular absenden", "intro chhod do aur form submit karo",
+                 "form submit karo lekin intro छोड़ दो"]
+    for words in holds {
+        #expect(Guard.check(sfSubmitStep("Submit"), on: sfSubmitScene(ownerWords: words)) == ask, "\(words)")
+        #expect(Guard.check(upload, on: sfUploadScene(ownerWords: "upload the report \(words)")) != .go, "\(words)")
+    }
+    // Ordinary words still go.
+    #expect(Guard.check(sfSubmitStep("Submit"), on: sfSubmitScene(ownerWords: "fill it in and submit the form")) == .go)
+    #expect(Guard.check(upload, on: sfUploadScene(ownerWords: "upload the report")) == .go)
+}
+
+@Test @MainActor func fillingAPickTickOrPlainTypingIsNoProofOfSubmitting() async throws {
+    let acts: [AgentDo] = [.fill("hello", mark: 3), .pick("Germany", mark: 3), .tick(mark: 3, on: true), .type("hello", mark: 3, enter: false)]
+    for act in acts {
+        let box = DeskBox(), desk = makeDesk(box)
+        desk.ownerSpoke()
+        deskSend(desk, box, "p", .plan(wish: "Fill in and send the form", todo: ["Fill the form", "Submit the form"]))
+        try await until { box.sent.count == 1 }
+        box.actReply = { _ in AgentReply(text: "Acted. The page changed.", jpeg: Data([4])) }
+        deskSend(desk, box, "a", AgentCall.act(AgentStep(see: "the form", point: 2, act: act)))
+        try await until { box.sent.count == 2 }
+        deskSend(desk, box, "f", AgentCall.finish(done: true, proof: "Sent.", say: "Sent.", checks: ["Name is filled", "The form was sent"]))
+        try await until { box.sent.count == 3 }
+        #expect(box.sent[2].result.hasPrefix("Not finished"))
+        #expect(box.sent[2].result.contains("submitting or sending"))
+        #expect(box.finishes.isEmpty && desk.job != nil)
+    }
+}
+
+@Test func questionsAboutTheSubmitButtonAreNoGoAhead() {
+    let ask = Guard.Verdict.ask("This sends something in your name.")
+    for words in ["Where is the submit button?", "What does submit do?", "What does the Submit button do?"] {
+        #expect(Guard.check(sfSubmitStep("Submit"), on: sfSubmitScene(ownerWords: words)) == ask, "\(words)")
+    }
+    for words in ["Can you submit it?", "Could you please submit the form?",
+                  "fill in the form where it says name and submit it"] {
+        #expect(Guard.check(sfSubmitStep("Submit"), on: sfSubmitScene(ownerWords: words)) == .go, "\(words)")
+    }
+}
+
+@Test func choosingADifferentFileThanTheOwnerNamedAsks() {
+    let step = Step(say: "Click Open", move: .click(CGPoint(x: 0.84, y: 0.85), .left, count: 1, on: "Open"), risk: nil, note: nil)
+    for words in ["upload notes.pdf", "upload \"notes.pdf\"", "upload \"notes\""] {
+        guard case .ask(let why) = Guard.check(step, on: sfUploadScene(ownerWords: words)) else {
+            Issue.record("went ahead: \(words)")
+            continue
+        }
+        #expect(why.contains("report.pdf"), "\(words): \(why)")
+    }
+    for words in ["upload report.pdf", "upload \"report.pdf\"", "upload \"report\"", "upload the file"] {
+        #expect(Guard.check(step, on: sfUploadScene(ownerWords: words)) == .go, "\(words)")
+    }
+}
+
+@Test func aFileNameMayBeginWithAnEverydayWord() {
+    let step = Step(say: "Click Open", move: .click(CGPoint(x: 0.84, y: 0.85), .left, count: 1, on: "Open"), risk: nil, note: nil)
+    #expect(Guard.check(step, on: sfUploadScene(ownerWords: "upload My Resume.pdf", file: "My Resume.pdf")) == .go)
+    #expect(Guard.check(step, on: sfUploadScene(ownerWords: "upload My Resume.pdf", file: "Old Resume.pdf")) != .go)
+}
+
+@Test func quotedAndSpacedFileNamesAreNotSplitIntoSmallerOnes() {
+    let step = Step(say: "Click Open", move: .click(CGPoint(x: 0.84, y: 0.85), .left, count: 1, on: "Open"), risk: nil, note: nil)
+    for words in ["upload \"Final report.pdf\"", "upload Final report.pdf"] {
+        #expect(Guard.check(step, on: sfUploadScene(ownerWords: words)) != .go, "\(words)")
+        #expect(Guard.check(step, on: sfUploadScene(ownerWords: words, file: "Final report.pdf")) == .go, "\(words)")
+        #expect(Guard.check(step, on: sfUploadScene(ownerWords: words, file: "report.pdf")) != .go, "\(words)")
+    }
 }

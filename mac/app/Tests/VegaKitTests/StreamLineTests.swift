@@ -34,8 +34,10 @@ private final class FakeServer: @unchecked Sendable {
     private var clientFD: Int32 = -1
     private var stopped = false
     private var received: [[String: Any]] = []
+    private var receivedAt: [TimeInterval] = []
 
     var requests: [[String: Any]] { lock.withLock { received } }
+    var times: [TimeInterval] { lock.withLock { receivedAt } }
     var commands: [String] { requests.compactMap { $0["cmd"] as? String } }
 
     init(pid: Int32, chunkSize: Int = 4096, handler: @escaping Handler = FakeServer.standard) throws {
@@ -163,6 +165,7 @@ private final class FakeServer: @unchecked Sendable {
         guard let request = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return }
         lock.lock()
         received.append(request)
+        receivedAt.append(Date().timeIntervalSinceReferenceDate)
         lock.unlock()
         guard let reply = handler(request, self) else { return }
         var out = reply
@@ -207,6 +210,13 @@ private final class Flag: @unchecked Sendable {
     private var flag = false
     var value: Bool { lock.withLock { flag } }
     func set(_ on: Bool = true) { lock.withLock { flag = on } }
+}
+
+private final class PointBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var point: CGPoint?
+    var value: CGPoint? { lock.withLock { point } }
+    func set(_ point: CGPoint) { lock.withLock { self.point = point } }
 }
 
 @discardableResult
@@ -493,6 +503,51 @@ struct StreamLineTests {
         #expect(made.map { $0["cmd"] as? String } == ["vega.text", "vega.key", "vega.key", "vega.text"])
         #expect(made[0]["text"] as? String == "a" && made[3]["text"] as? String == "b")
 
+        // The Enter in typed lines is held for 30 ms and the next line waits 60 ms after it.
+        let times = Array(server.times[start...])
+        #expect(times.count == made.count)
+        if times.count == made.count, made.count == 4 {
+            #expect(times[2] - times[1] >= 0.026)
+            #expect(times[3] - times[2] >= 0.056)
+        }
+
+        await line.close()
+        server.stop()
+    }
+
+    @Test func typingPausesStayShortAndKeepTheWholeText() async throws {
+        let server = try FakeServer(pid: getpid())
+        let line = try StreamLine(pid: getpid())
+        let pc = StreamLinePC(line: line)
+        try await pc.begin()
+
+        let paragraph = String(repeating: "word ", count: 120)
+        let start = server.requests.count
+        try await pc.type("a\n\(paragraph)\nb")
+        let made = Array(server.requests[start...])
+        #expect(made.map { $0["cmd"] as? String } == ["vega.text", "vega.key", "vega.key", "vega.text", "vega.key", "vega.key", "vega.text"])
+        #expect(made[0]["text"] as? String == "a")
+        #expect(made[3]["text"] as? String == paragraph)
+        #expect(made[6]["text"] as? String == "b")
+        let times = Array(server.times[start...])
+        if times.count == 7 {
+            // At least 40 ms between a short line and its Enter, 30 ms Enter hold, 60 ms after.
+            #expect(times[1] - times[0] >= 0.036)
+            #expect(times[2] - times[1] >= 0.026)
+            #expect(times[3] - times[2] >= 0.056)
+            // A long line waits up to 500 ms before the Enter.
+            #expect(times[4] - times[3] >= 0.45)
+            #expect(times[5] - times[4] >= 0.026)
+            #expect(times[6] - times[5] >= 0.056)
+        }
+
+        let longStart = server.requests.count
+        try await pc.type(paragraph)
+        let long = Array(server.requests[longStart...])
+        #expect(long.count == 1)
+        #expect(long.first?["cmd"] as? String == "vega.text")
+        #expect(long.first?["text"] as? String == paragraph)
+
         await line.close()
         server.stop()
     }
@@ -711,6 +766,38 @@ struct StreamLineTests {
 
         await line.close()
         server.stop()
+    }
+
+    @Test func aTurnNudgesByThePictureSizeTheStreamGave() async throws {
+        let cases: [(Int, Int, CGFloat)] = [(3840, 2160, 0.55), (0, 0, 0.60)]
+        for (width, height, expectedX) in cases {
+            let server = try FakeServer(pid: getpid()) { request, _ in
+                if request["cmd"] as? String == "vega.begin" {
+                    return ["ok": true, "width": width, "height": height]
+                }
+                return ["ok": true]
+            }
+            let line = try StreamLine(pid: getpid())
+            let pc = StreamLinePC(line: line)
+            let points = PointBox()
+            let reader = Task {
+                for await sign in pc.handSigns {
+                    if case .move(let point) = sign {
+                        points.set(point)
+                        break
+                    }
+                }
+            }
+            defer { reader.cancel() }
+            try await pc.begin()
+            try await pc.turn(MouseTurn(dx: 192, dy: 0, seconds: 0.01), with: [])
+            #expect(await waitUntil { points.value != nil })
+            let point = try #require(points.value)
+            #expect(abs(point.x - expectedX) < 0.001, "\(width)x\(height): \(point)")
+            #expect(abs(point.y - 0.5) < 0.001)
+            await line.close()
+            server.stop()
+        }
     }
 
     @Test func rightButtonLongPressGivesOrderedCommands() async throws {

@@ -104,7 +104,7 @@ private func fastTimings() -> AgentHand.Timings {
 
 private func makeHand(
     pc: FakePC = FakePC(), helper: FakeHelper?,
-    source: SightSource, clock: TestClock = TestClock(), log: Log = Log(), yes: Bool = true
+    source: SightSource, clock: TestClock = TestClock(), log: Log = Log(), yes: Bool = true, words: String = ""
 ) -> AgentHand {
     AgentHand(
         pc: pc, helper: helper,
@@ -113,8 +113,23 @@ private func makeHand(
         lookAt: { _, _ in source.next() },
         changed: { old, new in old.jpeg != new.jpeg || old.window != new.window || old.sight.words.map(\.text) != new.sight.words.map(\.text) },
         now: { clock.now() },
-        timings: fastTimings()
+        timings: fastTimings(), ownerWords: { words }
     )
+}
+
+@Test func aFileNobodySpokeOfIsAskedAboutFirst() async throws {
+    let move = AgentDo.moveFile(name: "ChromeSetup.exe", folder: "Downloads", to: "Documents")
+    for (words, asks) in [("Open the downloads folder and sort it by date.", true), ("Move that one to documents", false),
+                          ("Put the chrome setup away", false), ("Was ist mit chromesetup?", false), ("", false)] {
+        let log = Log()
+        let helper = FakeHelper(answer: { command in
+            command.act == "find_file" ? FileAnswer(say: "Found.", files: [downloadsFile]) : FileAnswer(say: "Moved.", done: true)
+        })
+        let hand = makeHand(helper: helper, source: SightSource([makeView()]), log: log, yes: false, words: words)
+        _ = try await hand.perform(step(move))
+        #expect(log.asked.isEmpty == !asks, "\(words)")
+        #expect(helper.fileCommands.contains { $0.act == "move_file" } == !asks, "\(words)")
+    }
 }
 
 private func step(_ act: AgentDo) -> AgentStep { AgentStep(see: "", point: 1, act: act) }
@@ -503,4 +518,137 @@ private func why(_ extra: [String: String]) -> String {
     #expect(words.contains("never clicks") && words.contains("Run box"))
     #expect(words.contains("screen"))
     #expect(tool.optional.contains("folder") && tool.optional.contains("to"))
+}
+
+// MARK: Contract: file identity and Recycle Bin snapshot
+
+@Test func fileIdentityIsSentWithTheAct() async throws {
+    let file = HelperFile(folder: "Downloads", name: "Report.docx", id: "vol:1,id:7,size:10,mtime:20")
+    let helper = FakeHelper(answer: { command in
+        if command.act == "find_file" { return FileAnswer(say: "Found.", files: [file]) }
+        return FileAnswer(say: "Done.", done: true)
+    })
+    let hand = makeHand(helper: helper, source: SightSource([makeView()]))
+    let deleted = try await hand.perform(step(.deleteFile(name: "Report.docx", folder: "Downloads")))
+    #expect(deleted.end == .did)
+    #expect(helper.fileCommands.last == Command(act: "delete_file", name: "Report.docx", folder: "Downloads", id: file.id))
+
+    let renamed = try await hand.perform(step(.renameFile(name: "Report.docx", folder: "Downloads", to: "Final.docx")))
+    #expect(renamed.end == .did)
+    #expect(helper.fileCommands.last == Command(act: "rename_file", name: "Report.docx", folder: "Downloads", to: "Final.docx", id: file.id))
+
+    let moved = try await hand.perform(step(.moveFile(name: "Report.docx", folder: "Downloads", to: "Documents")))
+    #expect(moved.end == .did)
+    #expect(helper.fileCommands.last == Command(act: "move_file", name: "Report.docx", folder: "Downloads", to: "Documents", id: file.id))
+}
+
+@Test func changedFileIdentityAfterTheYesStopsTheAct() async throws {
+    let original = HelperFile(folder: "Downloads", name: "Report.docx", id: "vol:1,id:7,size:10,mtime:20")
+    let replacement = HelperFile(folder: "Downloads", name: "Report.docx", id: "vol:1,id:8,size:10,mtime:21")
+    let log = Log()
+    let helper = FakeHelper { command in
+        if command.act == "find_file" {
+            return FileAnswer(say: "Found.", files: [log.asked.isEmpty ? original : replacement])
+        }
+        return FileAnswer(say: "Done.", done: true)
+    }
+    let hand = makeHand(helper: helper, source: SightSource([makeView()]), log: log)
+    let result = try await hand.perform(step(.deleteFile(name: "Report.docx", folder: "Downloads")))
+    #expect(log.asked.count == 1)
+    #expect(result.end == .cant)
+    #expect(!helper.fileCommands.contains { $0.act == "delete_file" })
+    #expect(helper.fileCommands.map(\.act) == ["find_file", "find_file"])
+}
+
+@Test func emptyBinCarriesAndRechecksItemsAndBytes() async throws {
+    let log = Log()
+    let changed = FakeHelper { command in
+        let asked = !log.asked.isEmpty
+        switch command.act {
+        case "bin_info": return FileAnswer(say: "The Recycle Bin has 12 items.", count: 12, bytes: asked ? 800 : 500)
+        case "empty_bin": return FileAnswer(say: "The Recycle Bin is empty.", done: true)
+        default: return FileAnswer(say: "Done.", done: true)
+        }
+    }
+    let hand = makeHand(helper: changed, source: SightSource([makeView()]), log: log)
+    let stopped = try await hand.perform(step(.emptyBin))
+    #expect(log.asked.count == 1)
+    #expect(stopped.end == .cant)
+    #expect(!changed.fileCommands.contains { $0.act == "empty_bin" })
+
+    let helper = FakeHelper { command in
+        switch command.act {
+        case "bin_info": return FileAnswer(say: "The Recycle Bin has 12 items.", count: 12, bytes: 500)
+        case "empty_bin": return FileAnswer(say: "The Recycle Bin is empty.", done: true)
+        default: return FileAnswer(say: "Done.", done: true)
+        }
+    }
+    let other = makeHand(helper: helper, source: SightSource([makeView()]))
+    let result = try await other.perform(step(.emptyBin))
+    #expect(result.end == .did)
+    let empty = try #require(helper.fileCommands.last)
+    #expect(empty == Command(act: "empty_bin", items: 12, bytes: 500))
+}
+
+@Test func emptyBinStopsBeforeAskingWhenWindowsCouldNotListTheItems() async throws {
+    let log = Log()
+    let why = "Windows could not show what is in the Recycle Bin, so nothing was emptied."
+    let helper = FakeHelper { command in
+        if command.act != "bin_info" { return FileAnswer(done: true) }
+        if log.asked.isEmpty { return FileAnswer(say: why, done: false, count: 1, bytes: 100) }
+        return FileAnswer(count: 1, bytes: 100, snapshot: "replacement")
+    }
+    let hand = makeHand(helper: helper, source: SightSource([makeView()]), log: log)
+    let result = try await hand.perform(step(.emptyBin))
+    #expect(result.end == .cant)
+    #expect(result.say == why)
+    #expect(log.asked.isEmpty)
+    #expect(helper.fileCommands.map(\.act) == ["bin_info"])
+}
+
+@Test func emptyBinStopsIfOnlyOneReadHasASnapshot() async throws {
+    for first in [true, false] {
+        let log = Log()
+        let helper = FakeHelper { command in
+            if command.act != "bin_info" { return FileAnswer(done: true) }
+            return FileAnswer(count: 1, bytes: 100, snapshot: log.asked.isEmpty == first ? "snap" : nil)
+        }
+        let hand = makeHand(helper: helper, source: SightSource([makeView()]), log: log)
+        let result = try await hand.perform(step(.emptyBin))
+        #expect(result.end == .cant)
+        #expect(result.say == "Windows could not show what is in the Recycle Bin, so nothing was emptied.")
+        #expect(helper.fileCommands.map(\.act) == ["bin_info", "bin_info"])
+    }
+}
+
+@Test func emptyBinRechecksTheSnapshotAndCarriesItBack() async throws {
+    let log = Log()
+    let changed = FakeHelper { command in
+        let asked = !log.asked.isEmpty
+        switch command.act {
+        case "bin_info": return FileAnswer(say: "The Recycle Bin has 12 items.", count: 12, bytes: 500, snapshot: asked ? "snap-2" : "snap-1")
+        case "empty_bin": return FileAnswer(say: "The Recycle Bin is empty.", done: true)
+        default: return FileAnswer(say: "Done.", done: true)
+        }
+    }
+    let hand = makeHand(helper: changed, source: SightSource([makeView()]), log: log)
+    let stopped = try await hand.perform(step(.emptyBin))
+    #expect(log.asked.count == 1)
+    #expect(stopped.end == .cant)
+    #expect(!changed.fileCommands.contains { $0.act == "empty_bin" })
+
+    let helper = FakeHelper { command in
+        switch command.act {
+        case "bin_info": return FileAnswer(say: "The Recycle Bin has 12 items.", count: 12, bytes: 500, snapshot: "snap-1")
+        case "empty_bin": return FileAnswer(say: "The Recycle Bin is empty.", done: true)
+        default: return FileAnswer(say: "Done.", done: true)
+        }
+    }
+    let other = makeHand(helper: helper, source: SightSource([makeView()]))
+    let result = try await other.perform(step(.emptyBin))
+    #expect(result.end == .did)
+    let empty = try #require(helper.fileCommands.last)
+    #expect(empty == Command(act: "empty_bin", items: 12, bytes: 500, snapshot: "snap-1"))
+    let body = try #require(JSONSerialization.jsonObject(with: empty.body) as? [String: Any])
+    #expect(body["snapshot"] as? String == "snap-1")
 }

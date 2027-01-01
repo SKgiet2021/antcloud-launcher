@@ -2039,6 +2039,20 @@ public class SessionControllerTests
         return (controller, socket, launcher);
     }
 
+    [Fact]
+    public async Task Connect_renews_a_sign_in_when_the_clock_was_set_back()
+    {
+        var (controller, api, socket, _, clock, _) = await StartedAsync();
+        socket.Raise(new NewConnectionEvent(2, true));
+        await Wait.UntilAsync(() => controller.Snapshot.State == SessionState.Ready);
+        var before = api.RefreshCalls;
+
+        clock.UtcNow -= TimeSpan.FromMinutes(30);
+        await controller.ConnectAsync(Settings);
+
+        Assert.Equal(before + 1, api.RefreshCalls);
+    }
+
     private static async Task<(SessionController Controller, FakeSocketSession Socket, FakeClientLauncher Launcher)> HoldClientWithPairingFailureAsync(
         string failureLine)
     {

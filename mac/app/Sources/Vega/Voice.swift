@@ -63,8 +63,10 @@ import VegaKit
     }
 
     /// 16-bit mono 24 kHz, any length, in order. A leftover odd byte waits for the next call.
-    func play(_ sound: Data) {
-        guard engine?.isRunning == true, let player, player.engine != nil, let format = playerFormat else { return }
+    /// Returns whether the sound was handed to the loudspeaker.
+    @discardableResult
+    func play(_ sound: Data) -> Bool {
+        guard engine?.isRunning == true, let player, player.engine != nil, let format = playerFormat else { return false }
         var bytes = Data()
         if let odd { bytes.append(odd) }
         bytes.append(sound)
@@ -73,11 +75,11 @@ import VegaKit
         } else {
             odd = nil
         }
-        guard bytes.count >= 2 else { return }
+        guard bytes.count >= 2 else { return false }
         let frames = AVAudioFrameCount(bytes.count / 2)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return false }
         buffer.frameLength = frames
-        guard let channel = buffer.floatChannelData?[0] else { return }
+        guard let channel = buffer.floatChannelData?[0] else { return false }
         bytes.withUnsafeBytes { raw in
             for i in 0..<Int(frames) {
                 let sample = raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
@@ -95,6 +97,7 @@ import VegaKit
         if !player.isPlaying { player.play() }
         SoundLevel.voice.active = true
         if started { setSpeaking(true) }
+        return true
     }
 
     /// The person interrupts: drop everything not yet played, and be ready for the next sound at once.

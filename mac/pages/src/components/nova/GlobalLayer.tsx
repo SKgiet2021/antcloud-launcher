@@ -211,6 +211,8 @@ export function GlobalLayer() {
           setSheet(false);
           return;
         }
+        // An open dialog closes itself on Escape; the page behind it stays.
+        if (document.querySelector('[aria-modal="true"]')) return;
         if (!typing && UTILITY_ROUTES.some((p) => loc.pathname.startsWith(p))) {
           nav(state === "LoggedOut" && loc.pathname.startsWith("/legal") ? "/login" : "/");
           return;

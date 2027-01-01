@@ -88,6 +88,18 @@ describe("the setup script for the PC", () => {
     expect(next).toContain("small arrow (^) next to the clock");
     expect(next).toContain("Protection history");
   });
+
+  it("stops or removes only the installed copy or the one the host shortcut points to", () => {
+    const find = code.slice(at("function Find-Installed"), at("    try {\n        if (-not $env:LOCALAPPDATA)"));
+    expect(find).not.toContain("Get-Process");
+    expect(find).toContain("$exe = $link.Target");
+    expect(code).not.toContain("$loose");
+    const stops = [...code.matchAll(/Stop-Helper\s+(\S+)/g)].map((match) => match[1]);
+    expect(stops.length).toBeGreaterThan(0);
+    for (const stop of stops) expect(stop).toBe("$exe");
+    expect(code).toContain("$default = Join-Path $env:LOCALAPPDATA 'AntcloudLink\\bin\\antcloud-link.exe'");
+    expect(code).toContain("if (@($default, \"$default.old\", \"$default.new\")");
+  });
 });
 
 describe("the lines typed into PowerShell", () => {
@@ -97,7 +109,7 @@ describe("the lines typed into PowerShell", () => {
   ])("%s is one line from this app's own release, over https", (_name, line) => {
     expect(line).toMatch(/^[\x20-\x7e]+$/);
     expect(line.match(/https?:\/\/[^\s';]+/g)).toEqual([
-      "https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-1/setup.ps1",
+      "https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-2/setup.ps1",
     ]);
   });
 

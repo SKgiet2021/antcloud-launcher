@@ -1,6 +1,7 @@
 // Antcloud fork modification: see MODIFICATIONS.md in the distributed source archive.
 #include "computermanager.h"
 #include "boxartmanager.h"
+#include "seconddisplay.h"
 #include "nvhttp.h"
 #include "nvpairingmanager.h"
 
@@ -145,8 +146,9 @@ private:
     NvComputer* m_Computer;
 };
 
-ComputerManager::ComputerManager(StreamingPreferences* prefs)
+ComputerManager::ComputerManager(StreamingPreferences* prefs, bool fetchApps)
     : m_Prefs(prefs),
+      m_FetchApps(fetchApps),
       m_PollingRef(0),
       m_MdnsBrowser(nullptr),
       m_CompatFetcher(nullptr),
@@ -459,7 +461,8 @@ void ComputerManager::handleComputerStateChanged(NvComputer* computer)
 {
     emit computerStateChanged(computer);
 
-    if (computer->pendingQuit && computer->currentGameId == 0) {
+    // The quiet command starts its quit in the signal above. Only its reply can confirm it.
+    if (!SecondDisplay::isEnabled() && computer->pendingQuit && computer->currentGameId == 0) {
         computer->pendingQuit = false;
         emit quitAppCompleted(QVariant());
     }
@@ -569,10 +572,13 @@ public:
     {
         connect(this, &PendingPairingTask::pairingCompleted,
                 computerManager, &ComputerManager::pairingCompleted);
+        connect(this, &PendingPairingTask::pairingFinished,
+                computerManager, &ComputerManager::pairingFinished);
     }
 
 signals:
     void pairingCompleted(NvComputer* computer, QString error);
+    void pairingFinished(NvComputer* computer, QString error, int result);
 
 private:
     void run()
@@ -585,29 +591,36 @@ private:
            {
            case NvPairingManager::PairState::PIN_WRONG:
                emit pairingCompleted(m_Computer, tr("The PIN from the PC didn't match. Please try again."));
+               emit pairingFinished(m_Computer, tr("The PIN from the PC didn't match. Please try again."), ComputerManager::PairWrongPin);
                break;
            case NvPairingManager::PairState::FAILED:
                if (m_Computer->currentGameId != 0) {
                    emit pairingCompleted(m_Computer, tr("You cannot pair while a previous session is still running on your PC. Quit any running games or restart your PC, then try pairing again."));
+                   emit pairingFinished(m_Computer, tr("You cannot pair while a previous session is still running on your PC. Quit any running games or restart your PC, then try pairing again."), ComputerManager::PairFailed);
                }
                else {
                    emit pairingCompleted(m_Computer, tr("Pairing failed. Please try again."));
+                   emit pairingFinished(m_Computer, tr("Pairing failed. Please try again."), ComputerManager::PairFailed);
                }
                break;
            case NvPairingManager::PairState::ALREADY_IN_PROGRESS:
                emit pairingCompleted(m_Computer, tr("Another pairing attempt is already in progress."));
+               emit pairingFinished(m_Computer, tr("Another pairing attempt is already in progress."), ComputerManager::PairAlreadyInProgress);
                break;
            case NvPairingManager::PairState::PAIRED:
                // Persist the newly pinned server certificate for this host
                m_ComputerManager->saveHost(m_Computer);
 
                emit pairingCompleted(m_Computer, nullptr);
+               emit pairingFinished(m_Computer, QString(), ComputerManager::PairSucceeded);
                break;
            }
         } catch (const GfeHttpResponseException& e) {
             emit pairingCompleted(m_Computer, tr("GeForce Experience returned error: %1").arg(e.toQString()));
+            emit pairingFinished(m_Computer, tr("GeForce Experience returned error: %1").arg(e.toQString()), ComputerManager::PairFailed);
         } catch (const QtNetworkReplyException& e) {
             emit pairingCompleted(m_Computer, e.toQString());
+            emit pairingFinished(m_Computer, e.toQString(), ComputerManager::PairFailed);
         }
     }
 
@@ -645,8 +658,16 @@ private:
         NvHTTP http(m_Computer);
 
         try {
-            if (m_Computer->currentGameId != 0) {
+            if (m_Computer->currentGameId != 0 || SecondDisplay::isEnabled()) {
                 http.quitApp();
+                if (SecondDisplay::isEnabled()) {
+                    // The quiet quit has no polling loop to wait for.
+                    {
+                        QWriteLocker lock(&m_Computer->lock);
+                        m_Computer->pendingQuit = false;
+                    }
+                    emit quitAppFailed(QString());
+                }
             }
         } catch (const GfeHttpResponseException& e) {
             {
@@ -831,6 +852,21 @@ private:
             // Update the polled computer with the HTTPS information
             NvComputer httpsComputer(http, serverInfo);
             newComputer->update(httpsComputer);
+        }
+
+        // The second display does not poll. Get today's app ids on the same
+        // connection, before the launcher can pick one from a previous boot.
+        if (m_ComputerManager->m_FetchApps && newComputer->pairState == NvComputer::PS_PAIRED) {
+            try {
+                newComputer->appList = http.getAppList();
+            } catch (...) {
+                newComputer->appList.clear();
+            }
+            if (newComputer->appList.isEmpty()) {
+                delete newComputer;
+                emit computerAddCompleted(false, false);
+                return;
+            }
         }
 
         // Update addresses depending on the context

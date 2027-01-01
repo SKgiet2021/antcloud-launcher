@@ -63,7 +63,7 @@ enum QuickEyes {
         guard !ask.isEmpty else { return .none }
         var controls: [Hit] = []
         if let list = sight.controls {
-            for c in list.all {
+            for c in list.all + list.taskbar {
                 let name = c.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !name.isEmpty, let level = matchLevel(name, ask) else { continue }
                 controls.append(Hit(name: name, point: c.middle, box: c.box, enabled: c.enabled, rank: controlRank(c), level: level))
@@ -172,7 +172,7 @@ enum QuickEyes {
             }
         }
         parts += switched(from: old.controls, to: new.controls)
-        let before = texts(old.words), now = texts(new.words)
+        let before = texts(old.words.filter { !onTaskbar($0, old) }), now = texts(new.words.filter { !onTaskbar($0, new) })
         var left = before
         var pending: [String] = []
         for text in now {
@@ -203,6 +203,15 @@ enum QuickEyes {
             if !lines.contains(line) { lines.append(line) }
         }
         return lines
+    }
+
+    /// Whether a word in pixels lies on a taskbar control of its sight.
+    private static func onTaskbar(_ word: Word, _ sight: Sight) -> Bool {
+        let w = sight.size.width, h = sight.size.height
+        guard w > 0, h > 0 else { return false }
+        let b = word.box.standardized
+        let norm = CGRect(x: b.minX / w, y: b.minY / h, width: b.width / w, height: b.height / h)
+        return AgentEyes.onTaskbar(norm, in: sight.controls)
     }
 
     /// The texts worth comparing, in reading order, without what changes by itself.
@@ -331,7 +340,7 @@ enum QuickEyes {
         var more: [(y: CGFloat, x: CGFloat, text: String)] = []
         var listed: Set<String> = []
         if let list = sight.controls {
-            for c in list.all {
+            for c in list.all + list.taskbar {
                 let name = safe(c.name)
                 let key = folded(name)
                 guard !name.isEmpty, !key.isEmpty else { continue }

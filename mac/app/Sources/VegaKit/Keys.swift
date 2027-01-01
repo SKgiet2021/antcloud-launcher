@@ -5,7 +5,7 @@ import Foundation
 /// Mac key codes for what the PC should hear. The stream sends keys by their place on a US keyboard.
 public enum Keys {
     public static let named: [String: Int] = [
-        "enter": kVK_Return, "escape": kVK_Escape, "tab": kVK_Tab, "space": kVK_Space, "backspace": kVK_Delete, "delete": kVK_ForwardDelete,
+        "enter": kVK_Return, "escape": kVK_Escape, "tab": kVK_Tab, "space": kVK_Space, "backspace": kVK_Delete, "delete": kVK_ForwardDelete, "insert": kVK_Help,
         "up": kVK_UpArrow, "down": kVK_DownArrow, "left": kVK_LeftArrow, "right": kVK_RightArrow, "home": kVK_Home, "end": kVK_End,
         "pageup": kVK_PageUp, "pagedown": kVK_PageDown,
         "plus": kVK_ANSI_Equal, "minus": kVK_ANSI_Minus,

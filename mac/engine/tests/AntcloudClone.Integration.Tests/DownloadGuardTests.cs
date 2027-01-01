@@ -1,6 +1,7 @@
 using AntcloudClone.Core.Contracts;
 using AntcloudClone.Core.Models;
 using AntcloudClone.Infrastructure.Downloads;
+using AntcloudClone.Infrastructure.Gpu;
 using AntcloudClone.Infrastructure.Host;
 using AntcloudClone.TestSupport;
 
@@ -8,6 +9,54 @@ namespace AntcloudClone.Integration.Tests;
 
 public sealed class DownloadGuardTests
 {
+    private sealed class Sink : INovaEventSink
+    {
+        public void Emit(string eventName, object? payload) { }
+    }
+
+    private sealed class GpuLink : IGpuLink
+    {
+        public bool IsConnected => true;
+        public DateTime StartedAt => DateTime.MinValue;
+        public Task<GpuFetchResult> GetAsync(CancellationToken ct)
+            => Task.FromResult(new GpuFetchResult(GpuFetchStatus.Ok, new GpuInfo([], [])));
+    }
+
+    [Fact]
+    public async Task Gpu_work_during_the_warning_defers_shutdown_until_a_new_warning()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            using var service = Create(out var link, out var shell, out var controller, out var clock);
+            using var gpu = new GpuShareService(new GpuLink(), folder: root.FullName);
+            var settings = new HostSettingsStore(Path.Combine(root.FullName, "settings.json"));
+            settings.ApplyPatch(System.Text.Json.JsonSerializer.SerializeToElement(new { gpuShare = true }));
+            using var bridge = new NovaBridgeService(controller, settings,
+                new HostSessionHistoryStore(Path.Combine(root.FullName, "history.json")),
+                new HostLogBuffer(), new HostEnvironmentService(new FakeAntcloudApi(), clientPath: null),
+                shell, clock, new Sink(), downloads: service, gpu: gpu);
+
+            service.SetArmed(true);
+            await ReachAsk(service, link, clock);
+            Assert.Equal("ask", service.Current.Phase);
+            var path = Path.Combine(root.FullName, "gpu.json");
+            File.WriteAllText(path, """{"on":true,"busy":true,"programs":[]}""");
+            await Step(service, link, clock, TimeSpan.FromMinutes(2), Ok("none", "none"));
+            Assert.Equal(0, controller.Stops);
+            Assert.Equal("waiting", service.Current.Phase);
+            File.WriteAllText(path, """{"on":true,"busy":false,"programs":[]}""");
+            await Step(service, link, clock, TimeSpan.Zero, Ok("none", "none"));
+            Assert.Equal("ask", service.Current.Phase);
+            await Step(service, link, clock, TimeSpan.FromMinutes(2), Ok("none", "none"));
+            Assert.Equal(1, controller.Stops);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -79,6 +128,8 @@ public sealed class DownloadGuardTests
         public string? LastStopReason => null;
         public int Stops;
         public Exception? StopError;
+        public Task? StopPending { get; set; }
+        public StopResult StopOutcome { get; set; } = new(true);
 
         public event EventHandler<SessionSnapshot>? SnapshotChanged { add { } remove { } }
         public event EventHandler<StreamStatus>? StreamStatusChanged { add { } remove { } }
@@ -91,7 +142,18 @@ public sealed class DownloadGuardTests
         public Task StopAsync(CancellationToken ct = default)
         {
             Stops++;
+            if (StopPending is not null)
+            {
+                return StopPending;
+            }
+
             return StopError is null ? Task.CompletedTask : Task.FromException(StopError);
+        }
+
+        public async Task<StopResult> StopWithResultAsync(CancellationToken ct = default)
+        {
+            await StopAsync(ct);
+            return StopOutcome;
         }
 
         public Task<PlanSnapshot> LoginWithRefreshAsync(CancellationToken ct = default)
@@ -494,6 +556,24 @@ public sealed class DownloadGuardTests
     }
 
     [Fact]
+    public async Task A_stop_that_never_reached_antcloud_is_not_called_turned_off()
+    {
+        var service = Create(out var link, out _, out var controller, out var clock);
+        controller.StopOutcome = new StopResult(Sent: false);
+        service.SetArmed(true);
+        await ReachAsk(service, link, clock);
+        await Step(service, link, clock, TimeSpan.FromMinutes(2), Ok("none", "none"));
+
+        Assert.Equal(1, controller.Stops);
+        Assert.Equal("blocked", service.Current.Phase);
+        Assert.Equal("stopFailed", service.Current.Reason);
+        Assert.False(service.Current.Armed);
+
+        await Step(service, link, clock, TimeSpan.FromMinutes(2), Ok("none", "none"));
+        Assert.Equal(1, controller.Stops);
+    }
+
+    [Fact]
     public async Task A_sleep_while_it_asks_the_helper_never_stops_on_the_old_answer()
     {
         var service = Create(out var link, out _, out var controller, out var clock);
@@ -520,6 +600,41 @@ public sealed class DownloadGuardTests
     }
 
     [Fact]
+    public async Task Input_during_the_gpu_check_cancels_the_countdown()
+    {
+        using var service = Create(out var link, out _, out var controller, out var clock);
+        service.SetArmed(true);
+        await ReachAsk(service, link, clock);
+        service.GpuBusy = () =>
+        {
+            service.NoteInput(clock.UtcNow);
+            return false;
+        };
+        await Step(service, link, clock, TimeSpan.FromMinutes(2), Ok("none", "none"));
+        Assert.Equal(0, controller.Stops);
+        Assert.Equal("waiting", service.Current.Phase);
+        Assert.Null(service.Current.TurnOffAt);
+    }
+
+    [Fact]
+    public async Task Losing_the_link_during_the_last_poll_cancels_the_countdown()
+    {
+        using var service = Create(out var link, out _, out var controller, out var clock);
+        service.SetArmed(true);
+        await ReachAsk(service, link, clock);
+        clock.UtcNow = clock.UtcNow.AddMinutes(2);
+        link.Get = _ =>
+        {
+            link.IsConnected = false;
+            return Task.FromResult(Ok("none", "none"));
+        };
+        await service.PollAsync();
+        Assert.Equal(0, controller.Stops);
+        Assert.Equal("linkOff", service.Current.Reason);
+        Assert.Null(service.Current.TurnOffAt);
+    }
+
+    [Fact]
     public async Task A_key_press_at_the_last_moment_keeps_the_PC_on()
     {
         var service = Create(out var link, out _, out var controller, out var clock);
@@ -543,6 +658,40 @@ public sealed class DownloadGuardTests
         Assert.Equal(0, controller.Stops);
         Assert.Equal("waiting", service.Current.Phase);
         Assert.True(service.Current.Armed);
+    }
+
+    [Fact]
+    public async Task Once_the_stop_is_committed_the_owner_cannot_take_it_back()
+    {
+        var service = Create(out var link, out _, out var controller, out var clock);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.StopPending = gate.Task;
+        service.SetArmed(true);
+        await ReachAsk(service, link, clock);
+
+        clock.UtcNow = clock.UtcNow.AddMinutes(2);
+        link.Get = _ => Task.FromResult(Ok("none", "none"));
+        var polling = service.PollAsync();
+        await Wait.UntilAsync(() => controller.Stops == 1);
+
+        Assert.Equal("turningOff", service.Current.Phase);
+        Assert.Null(service.Current.TurnOffAt);
+        Assert.True(service.Current.Armed);
+
+        Assert.True(service.Cancel().Armed);
+        Assert.Equal("turningOff", service.Current.Phase);
+        Assert.True(service.SetArmed(false).Armed);
+        Assert.Equal("turningOff", service.Current.Phase);
+        service.OnState(SessionState.Idle);
+        Assert.Equal("turningOff", service.Current.Phase);
+
+        gate.SetResult();
+        await polling;
+
+        Assert.False(service.Current.Armed);
+        Assert.Equal("off", service.Current.Phase);
+        Assert.Equal("turnedOff", service.Current.Reason);
+        Assert.Equal(1, controller.Stops);
     }
 
     [Fact]

@@ -40,6 +40,7 @@ public:
         setSingleDashWordOptionMode(QCommandLineParser::ParseAsLongOptions);
         addHelpOption();
         addVersionOption();
+        addOption(QCommandLineOption("second-display", "Act as the second display client."));
     }
 
     void handleHelpAndVersionOptions()

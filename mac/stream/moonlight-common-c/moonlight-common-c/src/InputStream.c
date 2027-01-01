@@ -67,6 +67,7 @@ typedef struct _PACKET_HOLDER {
     LINKED_BLOCKING_QUEUE_ENTRY entry;
     uint32_t enetPacketFlags;
     uint8_t channelId;
+    bool batchAbsoluteMouse;
 
     // The union must be the last member since we abuse the NV_UNICODE_PACKET
     // text field to store variable length data which gets split before being
@@ -479,8 +480,8 @@ static void inputSendThreadProc(void* context) {
             freePacketHolder(holder);
             continue;
         }
-        // If it's an absolute mouse move packet, we should only send the latest
-        else if (holder->packet.header.magic == LE32(MOUSE_MOVE_ABS_MAGIC)) {
+        // Only batched positions use the shared mouse state.
+        else if (holder->packet.header.magic == LE32(MOUSE_MOVE_ABS_MAGIC) && holder->batchAbsoluteMouse) {
             uint64_t now = PltGetMillis();
 
             // Delay for batching if required
@@ -845,6 +846,7 @@ int LiSendMousePositionEvent(short x, short y, short referenceWidth, short refer
         holder->packet.mouseMoveAbs.header.size = BE32(sizeof(NV_ABS_MOUSE_MOVE_PACKET) - sizeof(uint32_t));
         holder->packet.mouseMoveAbs.header.magic = LE32(MOUSE_MOVE_ABS_MAGIC);
         holder->packet.mouseMoveAbs.unused = 0;
+        holder->batchAbsoluteMouse = true;
 
         // Remaining fields are set in the input thread based on the latest currentAbsoluteMouseState values
 
@@ -872,6 +874,38 @@ int LiSendMousePositionEvent(short x, short y, short referenceWidth, short refer
     absCurrentPosX = CLAMP(x, 0, referenceWidth - 1) / (float)(referenceWidth - 1);
     absCurrentPosY = CLAMP(y, 0, referenceHeight - 1) / (float)(referenceHeight - 1);
 
+    return err;
+}
+
+int LiSendMousePositionEventOrdered(short x, short y, short referenceWidth, short referenceHeight) {
+    PPACKET_HOLDER holder;
+    int err;
+
+    if (!initialized) {
+        return -2;
+    }
+
+    holder = allocatePacketHolder(0);
+    if (holder == NULL) {
+        return -1;
+    }
+
+    holder->channelId = CTRL_CHANNEL_MOUSE;
+    holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
+    holder->batchAbsoluteMouse = false;
+    holder->packet.mouseMoveAbs.header.size = BE32(sizeof(NV_ABS_MOUSE_MOVE_PACKET) - sizeof(uint32_t));
+    holder->packet.mouseMoveAbs.header.magic = LE32(MOUSE_MOVE_ABS_MAGIC);
+    holder->packet.mouseMoveAbs.unused = 0;
+    holder->packet.mouseMoveAbs.x = BE16(x);
+    holder->packet.mouseMoveAbs.y = BE16(y);
+    // Match the edge correction in inputSendThreadProc().
+    holder->packet.mouseMoveAbs.width = BE16(referenceWidth - 1);
+    holder->packet.mouseMoveAbs.height = BE16(referenceHeight - 1);
+
+    err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    if (err != LBQ_SUCCESS) {
+        freePacketHolder(holder);
+    }
     return err;
 }
 

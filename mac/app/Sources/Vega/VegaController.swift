@@ -109,6 +109,14 @@ public final class VegaController {
     private var panel: BarPanel?
     private var bubble: BubblePanel?
     private var hotKey: HotKey?
+    /// The talk's own key: there only while a live talk is open, so it can never bring the bar up or put it away.
+    private var muteKey: HotKey?
+    private var muteKeyTried = false
+    /// One press may come twice, from macOS and passed on by the stream: it must never unmute again by itself.
+    private var mutePressedAt: ContinuousClock.Instant?
+    /// Shows the row for a moment after the mute key when the bar was away; never takes the keyboard.
+    private var muteFlash: Task<Void, Never>?
+    private var flashing = false
     /// Put away: as the small round icon, or because Vega is off. A task or a talk goes on unseen; the bar returns
     /// when it needs an answer.
     private var hidden = true
@@ -135,6 +143,7 @@ public final class VegaController {
     private var resizeObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
     private var passObserver: NSObjectProtocol?
+    private var mutePassObserver: NSObjectProtocol?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var windowObservers: [NSObjectProtocol] = []
     private var watchesPlace = false
@@ -153,12 +162,17 @@ public final class VegaController {
         passObserver = DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.antcloud-clone.vega-shortcut"), object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.passedOn() }
         }
+        mutePassObserver = DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.antcloud-clone.vega-mute-shortcut"), object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.mutePassedOn() }
+        }
     }
 
     isolated deinit {
+        muteFlash?.cancel()
         if let moveObserver { NotificationCenter.default.removeObserver(moveObserver) }
         if let resizeObserver { NotificationCenter.default.removeObserver(resizeObserver) }
         if let passObserver { DistributedNotificationCenter.default().removeObserver(passObserver) }
+        if let mutePassObserver { DistributedNotificationCenter.default().removeObserver(mutePassObserver) }
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
@@ -178,6 +192,7 @@ public final class VegaController {
         self.settings = settings
         supply?.update(settings)
         model?.settingsChanged()
+        syncMuteKey()
         if settings.enabled {
             // Turning on only makes the key work; the bar stays away until it is asked for.
             if hotKey == nil { registerHotKey() }
@@ -189,8 +204,12 @@ public final class VegaController {
     /// Off: the key is gone, task, talk and dictation stop, and the bar and icon go away. Turning on does not open the bar.
     private func turnOff() {
         hotKey = nil
+        muteKey = nil
+        muteKeyTried = false
+        cancelFlash()
         ended = true
         stop()
+        model?.muteShortcut = false
         rememberBarPlace()
         hidden = true
         shrunk = false
@@ -204,12 +223,14 @@ public final class VegaController {
         holding?.cancel()
         holding = nil
         model?.stopEverything()
+        syncMuteKey()
     }
 
     // MARK: Showing
 
     public func show() {
         guard settings.enabled, !shutDown else { return }
+        cancelFlash()
         let model = ensureModel()
         let fromIcon = shrunk
         hidden = false
@@ -236,6 +257,7 @@ public final class VegaController {
             hidePanels()
             return
         }
+        cancelFlash()
         hidden = true
         shrunk = true
         keyWhenShown = false
@@ -361,13 +383,45 @@ public final class VegaController {
 
     // MARK: The seats
 
+    /// What a change of seat does to the bar: who may type, whether it takes the keyboard when shown,
+    /// whether it comes out of hiding or the icon, and whether the keyboard goes back to the window that had it.
+    struct SeatMove: Equatable {
+        let mayType: Bool
+        let keyWhenShown: Bool
+        let show: Bool
+        let fromIcon: Bool
+        let handBack: Bool
+    }
+
+    /// The bar seat takes the keyboard; the shared seat gives it back; the free seat may be clicked into
+    /// but never takes the keyboard by itself, since what the owner types then is meant for the PC.
+    nonisolated static func seatMove(_ seat: Model.Seat, hidden: Bool, shrunk: Bool) -> SeatMove {
+        switch seat {
+        case .bar:
+            return SeatMove(mayType: true, keyWhenShown: true, show: true, fromIcon: shrunk, handBack: false)
+        case .shared:
+            return SeatMove(mayType: false, keyWhenShown: false, show: false, fromIcon: false, handBack: !hidden && !shrunk)
+        case .free:
+            return SeatMove(mayType: true, keyWhenShown: false, show: false, fromIcon: false, handBack: false)
+        }
+    }
+
     /// The bar seat has the keyboard; the shared seat keeps the bar in front and clickable but gives the keyboard back.
     private func seatChanged(_ seat: Model.Seat) {
         guard settings.enabled, !shutDown, !ended, let panel else { return }
-        panel.mayType = seat != .shared
+        let move = Self.seatMove(seat, hidden: hidden, shrunk: shrunk)
+        panel.mayType = move.mayType
+        keyWhenShown = move.keyWhenShown
+        if move.show {
+            // The bar seat: a waiting question or approval opens the bar from the icon by itself.
+            cancelFlash()
+            hidden = false
+            shrunk = false
+            if move.fromIcon { expandFromIcon() } else { updatePlace() }
+            return
+        }
         if seat == .shared {
-            keyWhenShown = false
-            if hidden || shrunk { return }
+            guard !hidden, !shrunk else { return }
             guard currentHome() != nil else {
                 updatePlace()
                 return
@@ -380,15 +434,21 @@ public final class VegaController {
             panel.orderFrontRegardless()
             return
         }
-        // The bar seat: a waiting question or approval opens the bar from the icon by itself.
-        let fromIcon = shrunk
-        hidden = false
-        shrunk = false
-        keyWhenShown = true
-        if fromIcon { expandFromIcon() } else { updatePlace() }
+        // The free seat leaves the bar as it is: an icon stays the icon, and a shown bar stays in front without
+        // becoming key. A hidden one follows the usual place rules.
+        guard !hidden, !shrunk else {
+            updatePlace()
+            return
+        }
+        if panel.isVisible { panel.orderFrontRegardless() } else { updatePlace() }
     }
 
     // MARK: The key
+
+    /// The mute shortcut lives only while a live talk is open, and never after Vega is off or closing.
+    nonisolated static func muteShortcutNeeded(talkOpen: Bool, enabled: Bool, ended: Bool, shutDown: Bool) -> Bool {
+        enabled && !ended && !shutDown && talkOpen
+    }
 
     private func registerHotKey() {
         hotKey = nil
@@ -400,6 +460,102 @@ public final class VegaController {
             pressed: { [weak self] in self?.keyDown() },
             released: { [weak self] in self?.keyUp() }
         )
+    }
+
+    /// Registers the mute key when a talk opens and lets it go when the talk ends, however it ends.
+    private func syncMuteKey() {
+        let wanted = Self.muteShortcutNeeded(
+            talkOpen: model?.talkLine != nil, enabled: settings.enabled, ended: ended, shutDown: shutDown
+        )
+        if wanted {
+            if !muteKeyTried {
+                muteKeyTried = true
+                // Refused, for example because another app has it: the button still works, without the key named.
+                muteKey = HotKey(
+                    signature: 0x5645_4741,
+                    key: kVK_ANSI_M,
+                    modifiers: controlKey | optionKey,
+                    pressed: { [weak self] in self?.muteKeyPressed() }
+                )
+            }
+        } else {
+            muteKeyTried = false
+            muteKey = nil
+        }
+        let live = muteKey != nil
+        if model?.muteShortcut != live { model?.muteShortcut = live }
+    }
+
+    /// The mute key: it only ever mutes or unmutes the microphone, never shows or hides the bar.
+    private func muteKeyPressed() {
+        guard settings.enabled, !shutDown, !ended, let model, model.talkLine != nil else { return }
+        if let last = mutePressedAt, .now - last < .milliseconds(250) { return }
+        mutePressedAt = .now
+        model.toggleMute()
+        announce(MuteWords.announcement(muted: model.muted))
+        if panel?.isVisible != true { flashBarBriefly() }
+    }
+
+    /// A quick press that the stream had and passed on, like the Space key's.
+    private func mutePassedOn() {
+        guard settings.enabled, !shutDown else { return }
+        muteKeyPressed()
+    }
+
+    private func announce(_ text: String) {
+        let element: Any = panel.map { $0 as Any } ?? NSApp as Any
+        NSAccessibility.post(element: element, notification: .announcementRequested, userInfo: [
+            .announcement: text,
+            .priority: NSAccessibilityPriorityLevel.high.rawValue,
+        ])
+    }
+
+    private func cancelFlash() {
+        flashing = false
+        muteFlash?.cancel()
+        muteFlash = nil
+    }
+
+    /// The owner pressed the mute key while the bar was away: show its row for about a second and a half,
+    /// without taking the keyboard from the stream, then put it back as it was.
+    private func flashBarBriefly() {
+        guard settings.enabled, !shutDown, !ended, let panel, model != nil else { return }
+        guard !flashing else { return }
+        let wasHidden = hidden, wasShrunk = shrunk, wasMayType = panel.mayType
+        guard let home = currentHome() ?? (StreamPlace.shared.frame ?? antcloudMainWindow()?.frame)?.insetBy(dx: 14, dy: 14) else { return }
+        flashing = true
+        motion += 1
+        let token = motion
+        hidden = false
+        shrunk = false
+        keyWhenShown = false
+        panel.mayType = false
+        move(panel, anchor: &barAnchor, loaded: &loadedBar, saved: Self.placeKey, in: home)
+        panel.flip.shown = true
+        panel.orderFrontRegardless()
+        bubble?.orderOut(nil)
+        bubble?.flip.shown = false
+        muteFlash?.cancel()
+        muteFlash = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled, let self, self.flashing, self.motion == token else { return }
+            self.flashing = false
+            self.muteFlash = nil
+            guard self.settings.enabled, !self.shutDown, !self.ended, let model = self.model,
+                  model.talkLine != nil, !model.waits, self.panel?.isKeyWindow != true else { return }
+            if wasShrunk {
+                self.hide()
+            } else if wasHidden {
+                self.hidden = true
+                self.shrunk = false
+                self.hidePanels()
+            } else {
+                self.hidden = false
+                self.shrunk = false
+                self.panel?.mayType = wasMayType
+                self.updatePlace()
+            }
+        }
     }
 
     /// A short press shows, hides or stops. Held down, it listens until the key is let go.
@@ -538,9 +694,25 @@ public final class VegaController {
     /// makes this one frontmost; both are places where the bar belongs.
     private static func frontApp() -> FrontApp {
         guard let front = NSWorkspace.shared.frontmostApplication else { return .antcloud }
-        if front.bundleIdentifier == OpenStream.bundle { return .stream }
-        if let stream = OpenStream.app, stream.processIdentifier == front.processIdentifier { return .stream }
-        if front.processIdentifier == ProcessInfo.processInfo.processIdentifier { return .antcloud }
+        return frontApp(
+            frontBundle: front.bundleIdentifier,
+            frontPid: front.processIdentifier,
+            streamPid: OpenStream.app?.processIdentifier,
+            ownPid: ProcessInfo.processInfo.processIdentifier,
+            secondDisplay: StreamProcess.isSecondDisplay(pid: front.processIdentifier)
+        )
+    }
+
+    /// What the app in front means for the bar. Only the main stream counts as the stream. The second display
+    /// has the same bundle id; it counts as a window of ours, so the bar stays over the main stream's window
+    /// (or Antcloud's own) instead of going away as if the owner had left.
+    nonisolated static func frontApp(frontBundle: String?, frontPid: Int32, streamPid: Int32?, ownPid: Int32, secondDisplay: Bool) -> FrontApp {
+        if let streamPid, streamPid == frontPid { return .stream }
+        if frontBundle == StreamProcess.bundleIdentifier {
+            // Another process of the stream's bundle: the second display.
+            return secondDisplay ? .antcloud : .stream
+        }
+        if frontPid == ownPid { return .antcloud }
         return .other
     }
 
@@ -713,10 +885,17 @@ public final class VegaController {
         UserDefaults.standard.set(Self.savedText(anchor), forKey: key)
     }
 
+    /// The place to keep for the bar, or nil when the panel is not on screen to tell where it is.
+    nonisolated static func barPlace(panelVisible: Bool, placed: Bool, frame: CGRect, home: CGRect?) -> PanelAnchor? {
+        guard placed, panelVisible, let home else { return nil }
+        return PanelAnchor.of(frame, in: home)
+    }
+
     private func rememberBarPlace() {
-        guard let panel, placed, let home = currentHome() else { return }
-        barAnchor = PanelAnchor.of(panel.frame, in: home)
-        saveAnchor(barAnchor, key: Self.placeKey)
+        guard let panel, panel.isVisible else { return }
+        guard let anchor = Self.barPlace(panelVisible: panel.isVisible, placed: placed, frame: panel.frame, home: currentHome()) else { return }
+        barAnchor = anchor
+        saveAnchor(anchor, key: Self.placeKey)
     }
 
     // MARK: Waiting for an answer
@@ -741,6 +920,7 @@ public final class VegaController {
     }
 
     private func modelChanged() {
+        syncMuteKey()
         guard let model, settings.enabled, !shutDown, !ended else { return }
         if model.waits {
             // A waiting question or approval opens the bar from the icon by itself.
@@ -806,6 +986,10 @@ public final class VegaController {
     private func shutDownNow() async {
         shutDown = true
         hotKey = nil
+        muteKey = nil
+        muteKeyTried = false
+        cancelFlash()
+        model?.muteShortcut = false
         holding?.cancel()
         holding = nil
         rememberBarPlace()

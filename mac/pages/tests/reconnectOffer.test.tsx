@@ -188,6 +188,33 @@ describe("joining a PC that is already running", () => {
     expect(buttonByText(el, "Keep mine")).toBeTruthy();
   });
 
+  it("keeps the suggestion aside while the same Ready session keeps going", async () => {
+    const ready = (onSince: string) => ({
+      snapshot: { state: "Ready", keepAliveEnabled: false, reconnectOffered: true, onSince },
+      settings: { ...makeState().settings, recommendProfile: true },
+    });
+    const el = await mount(ready("2026-12-30T10:00:00Z"));
+    await act(async () => buttonByText(el, "Keep mine")!.click());
+    expect(buttonByText(el, "Keep mine")).toBeUndefined();
+    expect(el.textContent).not.toContain("Suggested:");
+
+    await act(async () => root!.unmount());
+    container!.remove();
+    root = null;
+    container = null;
+    const again = await mount(ready("2026-12-30T10:00:00Z"));
+    expect(again.textContent).not.toContain("Suggested:");
+    expect(buttonByText(again, "Keep mine")).toBeUndefined();
+
+    await act(async () => root!.unmount());
+    container!.remove();
+    root = null;
+    container = null;
+    const next = await mount(ready("2026-12-30T11:00:00Z"));
+    expect(next.textContent).toContain("Suggested:");
+    expect(buttonByText(next, "Keep mine")).toBeTruthy();
+  });
+
   it("invokes connect with current settings once and blocks double submits", async () => {
     let resolveConnect!: () => void;
     h.connect.mockReturnValue(

@@ -4,7 +4,7 @@ const mocks = vi.hoisted(() => ({
   nova: {
     state: {
       settings: { confirmStop: true },
-      snapshot: { state: "Booting", keepAliveEnabled: false, vmIp: null as string | null },
+      snapshot: { state: "Booting", keepAliveEnabled: false, vmIp: null as string | null } as { state: string; keepAliveEnabled: boolean; vmIp: string | null; queuePosition?: number | null },
       plan: { vmId: 101 as number | null },
       vmIp: null as string | null,
       machine: { ip: null as string | null },
@@ -135,5 +135,22 @@ describe("the stop message follows the new state", () => {
     dialog.querySelector<HTMLButtonElement>('[data-action="confirm"]')!.click();
     await stopping;
     expect(mocks.toast.ok).toHaveBeenCalledWith(told, "You can start it again in about 90 seconds.");
+  });
+
+  it("cancels a numbered place in line while the state shows Booting as a start, not a running PC", async () => {
+    mocks.nova.state.settings.confirmStop = true;
+    mocks.nova.state.snapshot = { state: "Booting", queuePosition: 3, keepAliveEnabled: false, vmIp: null };
+    mocks.nova.stop.mockImplementation(async () => {
+      mocks.nova.state.snapshot = { state: "Cooldown", keepAliveEnabled: false, vmIp: null };
+    });
+    const stopping = requestStop();
+    const dialog = document.querySelector("dialog")!;
+    expect(dialog.textContent).toContain("Cancel this start?");
+    expect(dialog.textContent).toContain("Your PC isn't on yet.");
+    expect(dialog.textContent).not.toContain("shuts down again");
+    dialog.querySelector<HTMLButtonElement>('[data-action="confirm"]')!.click();
+    await stopping;
+    expect(mocks.nova.stop).toHaveBeenCalledTimes(1);
+    expect(mocks.toast.ok).toHaveBeenCalledWith("Start cancelled", "You can start it again in about 90 seconds.");
   });
 });

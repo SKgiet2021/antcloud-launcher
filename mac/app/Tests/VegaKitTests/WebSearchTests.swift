@@ -213,7 +213,9 @@ private let harbor = Found(
     let one = await lookup.open(1)
     let again = await lookup.open(1)
     let repeatedByNumber = await lookup.open(3)
-    #expect(one == again && one == repeatedByNumber)
+    // The first line holds the time, and the minute can change in between.
+    let bodies = [one, again, repeatedByNumber].map { $0.components(separatedBy: "\n").dropFirst().joined() }
+    #expect(bodies == Array(repeating: "The page words.", count: 3))
     #expect(web.reads == ["https://same.example/page"])
     _ = await lookup.open(2)
     #expect(web.reads == ["https://same.example/page", "https://other.example/page"])

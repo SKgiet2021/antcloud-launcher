@@ -3,10 +3,10 @@
 import { useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { failureText } from "@/lib/nova/failureText";
-import { dismissErrorToIdle, goStart, requestStop } from "@/lib/nova/sessionActions";
+import { dismissErrorToIdle, goStart, inQueue, requestStop } from "@/lib/nova/sessionActions";
 import type { SessionSnapshot, SessionState } from "@/lib/nova/types";
 import { nova, toast, useNova } from "@/lib/nova/useNova";
-import { askMacApp, isMac } from "@/lib/nova/platform";
+import { askMacApp, inMacApp, isMac } from "@/lib/nova/platform";
 import { useMic } from "./MicSwitch";
 import { VEGA_EVENT } from "./Vega";
 
@@ -37,6 +37,7 @@ const PAGES: Record<string, string> = {
 };
 
 export function isWaiting(snapshot: Pick<SessionSnapshot, "state" | "queuePosition" | "startWaits">): boolean {
+  if (snapshot.state === "Booting") return inQueue(snapshot.queuePosition);
   return snapshot.state === "Starting" && (!!snapshot.queuePosition || snapshot.startWaits === true);
 }
 
@@ -62,6 +63,15 @@ export function menuState(
   };
 }
 
+/** What the Mac app receives: the menu items, the id it quotes back, and whether a start waits. */
+export function appMenuState(
+  items: NativeMenuState,
+  sessionId: string | undefined,
+  snapshotStartWaits: boolean,
+): NativeMenuState & { sessionId?: string; startWaits: boolean } {
+  return { ...items, sessionId, startWaits: snapshotStartWaits || items.waiting };
+}
+
 /**
  * Connects the Mac menu bar to the pages. The app sends "nova-native-command"
  * for a chosen menu item, and hears about changes through "app.menuState".
@@ -75,13 +85,19 @@ export function NativeCommands() {
   const microphone = mic.status?.on === true;
   const mayStillBeOn = n.snapshot.mayStillBeOn === true;
   const waiting = isWaiting(n.snapshot);
+  const sessionId = nova.sessionId;
+  const startWaits = n.snapshot.startWaits === true;
 
   useEffect(() => {
     askMacApp(
       "app.menuState",
-      menuState(state, recording, microphone, mayStillBeOn, waiting, n.snapshot.miniStream === true),
+      appMenuState(
+        menuState(state, recording, microphone, mayStillBeOn, waiting, n.snapshot.miniStream === true),
+        sessionId,
+        startWaits,
+      ),
     );
-  }, [state, recording, microphone, mayStillBeOn, waiting, n.snapshot.miniStream]);
+  }, [state, recording, microphone, mayStillBeOn, waiting, n.snapshot.miniStream, sessionId, startWaits]);
 
   const run = useRef<(command: string) => void>(() => {});
   useEffect(() => {
@@ -95,6 +111,13 @@ export function NativeCommands() {
       const page = PAGES[command];
       if (page) {
         if (signedIn) nav(page);
+        return;
+      }
+      // The sheet can be gone by the time WebKit delivers its answer.
+      if (command.startsWith("stop-now:")) {
+        if (!nova.sessionId || command !== `stop-now:${nova.sessionId}`) return;
+        command = "stop-now";
+      } else if (command === "stop-now" && inMacApp()) {
         return;
       }
       switch (command) {

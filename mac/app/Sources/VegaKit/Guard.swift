@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import os
 
 /// Rules the model cannot talk its way around. They look at what is about to happen, not at what the model says about it.
 public enum Guard {
@@ -8,10 +9,18 @@ public enum Guard {
     /// Whether these words are about paying.
     public static func costsMoney(_ text: String) -> Bool { matches(careful[0].0, text) }
 
+    /// The title of the front window in the newest Guard scene, for SpokenTrust.
+    public static var frontTitle: String? { frontLock.withLock { $0 } }
+    private static let frontLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private static func rememberFront(_ title: String?) {
+        let clean = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        frontLock.withLock { $0 = clean.isEmpty ? nil : clean }
+    }
+
     /// Words on a button that can cost money, lose something or speak for the person.
     static let careful: [(String, String)] = [
-        (#"\b(buy|purchase|pay|checkout|check out|place (?:your )?order|order now|complete (?:your )?(?:order|purchase)|confirm (?:your )?(?:order|purchase|payment)|subscribe|donate|top up|add funds|kaufen|bezahlen|comprar|pagar|acheter|payer|acquista)\b"#, "This can cost money."),
-        (#"\b(delete|erase|wipe|format|empty recycle bin|uninstall|remove|reset this pc|factory reset|clear all|discard|don.?t save|overwrite|replace|ersetzen|überschreiben|löschen|verwerfen|nicht speichern|eliminar|borrar|supprimer|elimina|excluir)\b"#, "This can delete something."),
+        (#"\b(buy|purchase(?! history\b)|pay|checkout|check out|subscribe|donate|top[- ]?up|recharge(?!\s+(?:(?:the|your|my) )?batter(?:y|ies)\W*$)|add funds|(?:send|transfer) (?:money|funds)|(?:renew|start) (?:your |the |my |a )?(?:subscription|membership)|(?:submit|place|complete|send|make|confirm) (?:your |the |a |an |my |this )?(?:order|payment|purchase)|confirm (?:and )?pay|(?:proceed|continue|go) to (?:payment|pay|checkout|order)(?!\s+(?:history|settings|methods?|details?|status|tracking|options?|preferences)\b)|pay now|buy now|order now|kaufen|bezahlen|comprar|pagar|acheter|payer|acquista)\b"#, "This can cost money."),
+        (#"\b(delete|erase|wipe|empty recycle bin|uninstall|remove|reset this pc|factory reset|clear all|discard|don.?t save|overwrite|replace|ersetzen|überschreiben|löschen|verwerfen|nicht speichern|eliminar|borrar|supprimer|elimina|excluir)\b"#, "This can delete something."),
         (#"\b(send|post|publish|share|reply|tweet|submit|senden|enviar|envoyer|invia)\b"#, "This sends something in your name."),
         (#"\b(sign out|log out|sign in|log in|sign up|create account|change password|continue with (?:google|apple|microsoft|facebook|steam|epic)|allow|authorize|grant|i agree|accept)\b"#, "This changes an account or a permission."),
         (#"\b(run anyway|yes, run)\b"#, "Windows warns about this program."),
@@ -43,20 +52,34 @@ public enum Guard {
     /// What is on the screen, and what was typed since the last Enter.
     public struct Scene: Sendable {
         let words: [Word], size: CGSize, typed: String
+        /// The part of it in the field in front: only that can name the file an Open dialog gives away.
+        let fieldText: String
         /// The controls of the front window, as the helper on the PC named them.
         let controls: ControlList?
         /// Where Vega's pointer is, 0 to 1 across the picture, when known.
         let pointer: CGPoint?
         /// The window that was in front before the newest look, when known.
         let previousWindow: String?
+        /// The title of the window in front now, when the caller knows it better than the controls do.
+        let front: String?
+        /// The name of the field the words go into, when it is known.
+        let field: String?
         /// The owner's own words for this request, as the app heard them from microphone or keyboard. Never the voice model's text.
         let ownerWords: String
         /// What pages have told the assistant to do during this task, this screen included.
         private(set) var trap: Trap
-        public init(words: [Word] = [], size: CGSize = .zero, typed: String = "", trap: Trap = Trap(), controls: ControlList? = nil, pointer: CGPoint? = nil, previousWindow: String? = nil, ownerWords: String = "") {
-            self.words = words; self.size = size; self.typed = typed; self.trap = trap; self.controls = controls; self.pointer = pointer
-            self.previousWindow = previousWindow; self.ownerWords = ownerWords
+        public init(words: [Word] = [], size: CGSize = .zero, typed: String = "", fieldText: String? = nil, trap: Trap = Trap(), controls: ControlList? = nil, pointer: CGPoint? = nil, previousWindow: String? = nil, ownerWords: String = "", front: String? = nil, field: String? = nil) {
+            self.words = words; self.size = size; self.typed = typed; self.fieldText = fieldText ?? typed; self.trap = trap; self.controls = controls; self.pointer = pointer
+            self.previousWindow = previousWindow; self.ownerWords = ownerWords; self.front = front; self.field = field
             self.trap.look(at: words)
+            let title = (front ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            Guard.rememberFront(title.isEmpty ? controls?.window : title)
+        }
+
+        /// The title of the window in front, when it is known.
+        var windowTitle: String {
+            let found = front?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return found.isEmpty ? (controls?.window ?? "") : found
         }
 
         /// The texts around a spot. The picture is 1280 wide, a box that asks something rarely more than 800.
@@ -113,17 +136,199 @@ public enum Guard {
     }
 
     private static func matches(_ pattern: String, _ text: String) -> Bool { text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil }
-    private static func risk(in text: String) -> String? { careful.first { matches($0.0, text) }?.1 }
+    private static func risk(in text: String, formatExempt: Bool = false) -> String? {
+        if matches(careful[0].0, text) { return careful[0].1 }
+        if deleteRisk(in: text, formatExempt: formatExempt) { return careful[1].1 }
+        return careful.dropFirst(2).first { matches($0.0, text) }?.1
+    }
     /// The gravest risk among these texts: money comes first.
-    private static func worst(_ texts: [String]) -> String? { careful.first { row in texts.contains { matches(row.0, $0) } }?.1 }
+    private static func worst(_ texts: [String], formatExempt: Bool = false) -> String? {
+        if texts.contains(where: { matches(careful[0].0, $0) }) { return careful[0].1 }
+        if texts.contains(where: { deleteRisk(in: $0, formatExempt: formatExempt) }) { return careful[1].1 }
+        return careful.dropFirst(2).first { row in texts.contains { matches(row.0, $0) } }?.1
+    }
     private static let hands = "That touches Antcloud's own programs, which keep the PC reachable."
+    static let downloadAsk = "This starts a download."
 
-    public static func check(_ step: Step, on scene: Scene = Scene(), everyStep: Bool = false, ownerWords: String? = nil) -> Verdict {
+    /// Formatting a disk asks. "Format text", "Format painter", "Date format" and "File format" do not.
+    private static let formatToken = #"\b(format|formatieren|formatiere|formatiert|formato|formater|formatear|formattare|formatar|formatta)\b"#
+    private static let formatBenignBefore: Set<String> = [
+        "date", "time", "file", "text", "number", "numbers", "currency", "locale", "language", "region",
+        "source", "code", "data", "font", "style", "styles", "name", "string", "output", "input",
+    ]
+    private static let formatBenignAfter: Set<String> = [
+        "text", "texts", "painter", "painting", "font", "fonts", "paragraph", "paragraphs", "cell", "cells",
+        "column", "columns", "row", "rows", "table", "tables", "number", "numbers", "date", "time", "currency",
+        "percent", "percentage", "code", "source", "document", "documents", "string", "strings", "file", "files",
+        "data", "json", "xml", "html", "markdown", "byte", "bytes", "brush", "style", "styles", "color", "colors",
+        "colour", "colours", "shape", "shapes", "chart", "charts", "slide", "slides", "page", "pages", "line", "lines",
+        "spacing", "indent", "header", "headers", "footer", "footers", "title", "titles", "label", "labels",
+        "message", "messages", "mail", "email", "address", "phone", "panel", "toolbar", "ribbon", "menu", "bar",
+        "settings", "options", "option", "dialog", "window", "view",
+    ]
+
+    private static func destructiveFormat(_ text: String) -> Bool {
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil).lowercased()
+        guard let re = try? NSRegularExpression(pattern: formatToken, options: [.caseInsensitive]) else { return false }
+        for match in re.matches(in: folded, range: NSRange(folded.startIndex..., in: folded)) {
+            guard let r = Range(match.range, in: folded) else { continue }
+            let token = String(folded[r])
+            let before = String(folded[..<r.lowerBound]).split(whereSeparator: { !$0.isLetter && !$0.isNumber }).last.map(String.init) ?? ""
+            let after = String(folded[r.upperBound...]).split(whereSeparator: { !$0.isLetter && !$0.isNumber }).first.map(String.init) ?? ""
+            if token == "format", formatBenignBefore.contains(before) || formatBenignAfter.contains(after) { continue }
+            return true
+        }
+        return false
+    }
+
+    private static func deleteRisk(in text: String, formatExempt: Bool = false) -> Bool {
+        if matches(careful[1].0, text) { return true }
+        return !formatExempt && destructiveFormat(text)
+    }
+
+    private static let formatWords: Set<String> = ["format", "formatieren", "formato", "formater", "formatear", "formattare", "formatar", "formatta"]
+
+    private static func normalizedLabel(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private static func isFormatLabel(_ text: String) -> Bool {
+        formatWords.contains(normalizedLabel(text).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static let menuNames: Set<String> = [
+        "file", "edit", "view", "help", "insert", "tools", "format", "window", "home", "layout", "review",
+        "references", "mailings", "data", "developer", "sheet", "table", "design", "transitions", "animations",
+        "slide show", "record", "arrange", "share", "comments", "navigate", "bookmarks", "history", "selection",
+        "go", "run", "terminal", "build", "debug", "extensions", "settings", "preferences", "options",
+        "datei", "bearbeiten", "ansicht", "hilfe", "einfugen", "einfuegen", "extras", "werkzeuge", "fenster",
+        "tabelle", "entwurf", "uberprufen", "uberpruefen", "verweise", "sendungen", "daten", "formeln",
+        "entwicklertools", "start", "zeichnen", "einstellungen", "suche", "formatieren", "formato",
+        "fichier", "edition", "affichage", "aide", "insertion", "outils", "fenetre", "donnees", "revision",
+        "archivo", "edicion", "ver", "ayuda", "insertar", "herramientas", "ventana", "tabla", "diseno", "revisar", "inicio",
+        "modifica", "visualizza", "guida", "aiuto", "inserisci", "strumenti", "finestra", "tabella", "dati", "progettazione",
+        "avvio", "revisione", "arquivo", "editar", "exibir", "ajuda", "inserir", "ferramentas", "janela", "dados",
+    ]
+
+    /// A single click on the Format menu of a menu bar, where File, Edit, View, Help and the like stand beside it.
+    private static func isMenuBarFormat(at point: CGPoint, on: String, name: String, in scene: Scene) -> Bool {
+        var labels = [on, name]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if labels.isEmpty {
+            let line = scene.text(at: point).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty { labels.append(line) }
+        }
+        guard !labels.isEmpty, labels.allSatisfy(isFormatLabel) else { return false }
+        let width = max(0, scene.size.width), height = max(0, scene.size.height)
+        func norm(_ box: CGRect) -> CGRect {
+            guard width > 0, height > 0 else { return box }
+            return CGRect(x: box.minX / width, y: box.minY / height, width: box.width / width, height: box.height / height)
+        }
+        var ref: CGRect?
+        if let controls = scene.controls {
+            let usable = controls.all.filter { isUsable($0.box) }
+            let under = usable.filter { $0.box.contains(point) }
+            let named = usable.filter { isFormatLabel($0.name) }
+            if let hit = under.first(where: { isFormatLabel($0.name) || $0.kind.lowercased().contains("menu") }) ?? under.first ?? named.first {
+                guard hit.kind.lowercased().contains("menu") else { return false }
+                ref = hit.box
+            }
+        }
+        if ref == nil {
+            let pixel = CGPoint(x: point.x * width, y: point.y * height)
+            let formats = scene.words.filter { isFormatLabel($0.text) }
+            if let box = (formats.first(where: { $0.box.contains(pixel) }) ?? formats.first)?.box { ref = norm(box) }
+        }
+        guard let ref else { return false }
+        var siblings: Set<String> = []
+        func add(_ text: String, _ box: CGRect) {
+            let n = normalizedLabel(text)
+            guard menuNames.contains(n), !isFormatLabel(text),
+                  abs(box.midY - ref.midY) <= max(box.height, ref.height) * 0.8,
+                  abs(box.midX - ref.midX) <= 0.6 else { return }
+            siblings.insert(n)
+        }
+        for w in scene.words { add(w.text, norm(w.box)) }
+        if siblings.count < 2, let controls = scene.controls {
+            for c in controls.all where isUsable(c.box) && c.kind.lowercased().contains("menu") {
+                add(c.name, c.box)
+            }
+        }
+        return siblings.count >= 2
+    }
+
+    private static func proceedLabel(_ text: String) -> Bool {
+        matches(#"^\W*(yes|ok|okay|confirm|continue|proceed|start|begin|format|formatieren|formatear|formater|formato|weiter)\W*$"#, text)
+    }
+
+    /// Whether the window in front (or a title-like line at the top) is a disk format window.
+    private static func windowAsksFormat(_ scene: Scene) -> Bool {
+        if destructiveFormat(scene.windowTitle) { return true }
+        for w in scene.words {
+            let words = w.text.split(whereSeparator: \.isWhitespace)
+            guard words.count >= 2, destructiveFormat(w.text) else { continue }
+            let first = normalizedLabel(w.text).split(whereSeparator: { !$0.isLetter && !$0.isNumber }).first.map(String.init) ?? ""
+            if formatWords.contains(first) { return true }
+        }
+        return false
+    }
+
+    private static let downloadVerbs: Set<String> = ["download", "herunterladen", "runterladen", "descargar", "telecharger", "scaricare", "baixar"]
+    private static let downloadRestWords: Set<String> = [
+        "settings", "setting", "options", "option", "preferences", "preference", "manager", "folder", "folders",
+        "history", "speed", "limit", "limits", "location", "directory", "path", "size", "progress", "complete",
+        "completed", "finished", "failed", "error", "queue", "list", "count", "time", "date", "rate", "bandwidth",
+        "cache", "permissions", "page", "pages", "tab", "bar", "einstellungen", "optionen", "ordner", "verlauf", "geschwindigkeit",
+        "descargas", "telechargements", "downloads",
+    ]
+    private static let downloadStopWords: Set<String> = ["cancel", "stop", "pause", "abort", "abbrechen", "stopp", "pausieren", "detener", "cancelar", "arreter", "annuler"]
+
+    private static func folded(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// A button that starts a download, not the Downloads page or a download setting.
+    private static func isDownloadButton(_ raw: String) -> Bool {
+        let text = folded(raw)
+        guard !text.isEmpty else { return false }
+        let words = text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        if words.contains(where: { downloadStopWords.contains($0) }) { return false }
+        // A headline that only speaks of a download is no button.
+        guard words.count <= 7 || words.prefix(2).contains(where: { downloadVerbs.contains($0) }) else { return false }
+        if text.contains("डाउनलोड") || text.contains("डाउन लोड") { return true }
+        guard let i = words.firstIndex(where: { downloadVerbs.contains($0) }) else { return false }
+        let next = i + 1 < words.count ? words[i + 1] : ""
+        return !downloadRestWords.contains(next)
+    }
+
+    /// Whether the owner's own words for this job asked for a download or an install.
+    static func ownerWantsDownload(_ words: String) -> Bool {
+        let text = folded(words)
+        guard !text.isEmpty else { return false }
+        if ["डाउनलोड", "इंस्टॉल", "इन्स्टॉल"].contains(where: { text.contains($0) }) { return true }
+        let pattern = #"\b(download|downloading|install\w*|installier\w*|get|herunterladen|runterladen|laden|descarg\w*|telecharg\w*)\b"#
+        return matches(pattern, text)
+    }
+
+    public static func check(_ step: Step, on scene: Scene = Scene(), everyStep: Bool = false, ownerWords: String? = nil, ownerSaidNotToSave: Bool = false) -> Verdict {
+        // The stream presses Enter at each newline. The first can already close the dialog.
+        if case .type(let words, let enter) = step.move, let line = words.firstIndex(where: \.isNewline),
+           enter || words.index(after: line) != words.endIndex, isUploadDialog(scene) {
+            return .never("I can only type one file name at a time here.")
+        }
         let owner = ownerWords ?? scene.ownerWords
-        var verdict = rules(step, on: scene, everyStep: everyStep)
+        var verdict = rules(step, on: scene, everyStep: everyStep, owner: owner)
         // The owner's own words that asked to submit or send this form are the go-ahead for one plain press.
         if case .ask(let why) = verdict, why == sends, scene.trap.orders.isEmpty,
            ownerAskedToSubmit(owner), plainSubmit(step, scene, owner: owner) {
+            verdict = .go
+        }
+        // The owner already said not to save: one plain click on "Don't Save" needs no question.
+        if case .ask(let why) = verdict, why == discardAsk,
+           ownerSaidNotToSave, dontSaveClick(step, on: scene) {
             verdict = .go
         }
         // Choosing a file in a browser's Open dialog gives that file to the web site.
@@ -140,18 +345,77 @@ public enum Guard {
     }
 
     private static let sends = "This sends something in your name."
+    static let discardAsk = "This throws away changes that are not saved."
+    private static let dialogTitle = #"^(confirm(ation)?|warning|dialog|alert)\b"#
+    private static let terms = #"\b(terms|conditions|consent|agree|accept|privacy policy|agb|bedingungen|zustimmen|einverstanden|akzeptieren)\b"#
+
+    /// One plain left click on a button named exactly "Don't Save" in a box that asks about saving,
+    /// when the owner's own words for this job unmistakably said not to save.
+    private static func dontSaveClick(_ step: Step, on scene: Scene) -> Bool {
+        guard case .click(let point, .left, 1, let on) = step.move, step.held.isEmpty, step.risk == nil else { return false }
+        let name = scene.name(at: point)
+        // A guessed label must not overrule a different button under the pointer.
+        let labels = [on, name].filter { !$0.isEmpty }
+        guard !labels.isEmpty, labels.allSatisfy(discardLabel) else { return false }
+        let line = scene.text(at: point)
+        if !discardLabel(line), risk(in: line) != nil { return false }
+        return asksAboutSaving(scene)
+    }
+
+    /// Whether the front window asks about saving changes, not merely carries a discard button.
+    private static func asksAboutSaving(_ scene: Scene) -> Bool {
+        let texts = scene.words.map(\.text) + (scene.controls?.all.map(\.name) ?? [])
+        let saveQuestion = #"\b(save|speichern|enregistrer|sauvegarder|guardar|salvar|salvare)\b(?! (?:money|time|up|big|more|on|\d)).*[\?？]"#
+        if texts.contains(where: { $0.count <= 200 && matches(saveQuestion, $0) }) { return true }
+        let unsaved = #"\b(unsaved|not saved|changes (will|may) be lost|throw(s|ing)? .{0,20}away|verwerfen|anderungen gehen verloren|nicht gespeichert|ungespeichert|modifications non enregistrees|seront perdues|cambios sin guardar|se perderan|alteracoes nao salvas|scarta\w* (le )?modifiche|modifiche non salvate)\b"#
+        let saveWord = #"\b(sav(e|es|ed|ing)|unsaved|speicher\w*|gespeichert|enregistr\w*|sauvegard\w*|guard(a|ar|e|en|ado|ada)|salvar|salvo|salve|salvare|salvato)\b"#
+        let hasDiscard = texts.contains(where: discardLabel)
+        if hasDiscard, texts.contains(where: { !discardLabel($0) && matches(saveWord, $0) }) { return true }
+        return hasDiscard && texts.contains(where: { matches(unsaved, $0) })
+    }
+
+    /// A price on the form is not a question about paying it.
+    private static func questionRisk(_ scene: Scene, near points: [CGPoint]) -> String? {
+        let dialog = matches(dialogTitle, scene.windowTitle) && !AgentHand.isBrowser(scene.windowTitle)
+        let questions = points.flatMap { scene.near($0, 400, 200) }.filter {
+            AgentHand.asks($0) || dialog || matches(#"\b(do you want to|are you sure|you are about to|you will be charged|by (clicking|pressing|submitting))\b"#, $0)
+        }
+        if questions.contains(where: { costsMoney($0) || matches(#"\b(payment|charged?)\b|[₹$€£]\s*\d"#, $0) }) { return careful[0].1 }
+        if questions.contains(where: { deleteRisk(in: $0) }) { return careful[1].1 }
+        if questions.contains(where: { matches(terms, $0) }) { return careful[3].1 }
+        return nil
+    }
+
+    private static func buttonPoints(_ scene: Scene, _ controls: ControlList?, matching pattern: String) -> [CGPoint] {
+        if let controls {
+            return controls.all.filter { $0.enabled && buttonKind($0.kind) && matches(pattern, $0.name) }.map(\.middle)
+        }
+        return scene.words.filter { matches(pattern, $0.text) && !inTopMenuRow($0, scene) }.map {
+            CGPoint(x: $0.box.midX / max(1, scene.size.width), y: $0.box.midY / max(1, scene.size.height))
+        }
+    }
 
     // MARK: The owner's own words: submit and upload
 
     /// Whether the owner's own words asked to submit a form. One word of doubt anywhere, and the owner is asked.
     static func ownerAskedToSubmit(_ words: String) -> Bool {
-        guard matches(#"\b(submit|einreichen|absenden|abschicken)\b|\bsend (the|this|that|my) (form|application|survey)\b"#, words) else { return false }
-        return !holdsBack(words)
+        guard !holdsBack(words) else { return false }
+        // Look for a request to act. The owner may just be describing a button.
+        let start = #"(?:^|\n|[.!?]\s)\s*"#
+        let please = #"(?:please,?\s+)?"#
+        // What comes before it is an order too, not a question about what the page or a button says.
+        let fill = #"(?:(?:fill|complete|open|go to|write|type|enter|put|add|use|select|choose|pick|click|tick)\b(?:(?!\b(?:whether|if|buttons? (?:that |which )?(?:says?|reads?|shows?|is|are|called|named|labell?ed))\b)[^.!?\n])*?(?:,|\b(?:and|then))\s+(?:then\s+)?)?"#
+        let action = #"(?:submit(?: (?:it|this|that|(?:(?:the|this|that|my) )?(?:form|application|survey)))?|send (?:the|this|that|my) (?:form|application|survey)|(?:click|press|hit) (?:the )?submit(?: button)?)"#
+        let end = #"\s*(?:$|\n|[.!](?=\s|$))"#
+        let request = please + fill + please + action + #"(?:,? (?:please|now))?"#
+        return matches(start + request + end, words)
+            || matches(start + #"(?:can|could|will|would) you "# + request + #"\??"# + end, words)
+            || matches(start + #"(?:(?:bitte )?(?:das formular )?(?:einreichen|absenden|abschicken)|(?:(?:[^.!?\n]*\b(?:karke|kar ke|bharke|bhar ke|aur)\s+)?(?:form |ise |isko )?submit (?:karo|kar do|kardo|kar dena|kar dijiye)))"# + end, words)
     }
 
-    /// Words that say no, not yet, or "I do it": in English, German and Hindi.
+    /// Words that say no, not yet, or "I do it": in English, German and Hindi. A question about the button asks too.
     private static func holdsBack(_ words: String) -> Bool {
-        matches(#"\b(not|never|no|don.?t|doesn.?t|didn.?t|won.?t|can.?t|cannot|without|stop|cancel|before|until|till|unless|except|myself|later|wait|hold on|first|draft|yet|(when|once|after|if|let|ask|show|tell) (i|me)|i.?ll|i will|i want to|i.?m going to|check with me|should i|shall i|did (i|you)|nicht|kein\w*|nie|ohne|bevor|erst|selbst|später|warte|soll ich|frag|zeig|mat|nahi|nahin|nahee|pehle|ruk\w*|baad)\b|मत|नहीं|पहले|रुक|बाद"#, words)
+        matches(#"\b(not|never|no|don.?t|doesn.?t|didn.?t|won.?t|can.?t|cannot|without|stop|cancel|before|until|till|unless|except|myself|later|wait|hold on|hold off|first|draft|yet|skip|skips|skipping|skipped|leave out|leaves out|leaving out|leave \w+ out|leave \w+ \w+ out|omit|omits|omitting|omitted|leave (?:the |this |that |it )?(?:submit(?:ting)?|send(?:ing)?|upload(?:ing)?|form|it|that) (?:to|for) me|(when|once|after|if|let|ask|show|tell) (i|me)|i.?ll|i will|i want to|i.?m going to|check with me|should i|shall i|did (i|you)|nicht|kein\w*|nie|ohne|bevor|erst|selbst|später|warte|warten|abwarten|zurückhalten|zuruckhalten|hinhalten|aufhalten|halt|überspring\w*|uberspring\w*|auslass\w*|weglass\w*|lass \w+ (?:aus|weg)|lass das (?:aus|weg)|soll ich|frag|zeig|mat|nahi|nahin|nahee|pehle|ruk\w*|baad|chhod\w*|chhor\w*|chodo\w*|chhodo\w*|skip karo|skip kar do)\b|मत|नहीं|पहले|रुक|बाद|छोड़|छोड|स्किप|(?:^|[.!?\n]\s*|\b(?:and|but|so|also|then)\s+)(?:where|what|which|who|why|how)\b[^.!?\n]{0,80}\b(?:submit(?:ting)?|sending?|upload(?:ing)?|attach(?:ing)?|button|form)\b"#, words)
     }
 
     /// A click on a plain submit button, with nothing that costs money, signs up, deletes or accepts terms.
@@ -160,40 +424,42 @@ public enum Guard {
         let label = on.isEmpty ? scene.name(at: point) : on
         guard matches(#"\b(submit|send|absenden|abschicken|einreichen|senden)\b"#, label) else { return false }
         let all = [step.say, step.risk ?? "", step.target ?? "", label, scene.name(at: point), scene.text(at: point), owner].joined(separator: " ")
-        if [0, 1, 3].contains(where: { matches(careful[$0].0, all) }) { return false }
-        return !matches(#"\b(terms|conditions|consent|agree|accept|privacy policy|agb|bedingungen|zustimmen|einverstanden|akzeptieren)\b"#, all)
+        if matches(careful[0].0, all) || deleteRisk(in: all) || matches(careful[3].0, all) { return false }
+        return !matches(terms, all)
     }
 
     /// The file chosen in the Open dialog, or nil when this step chooses no file or the owner already said to upload it or named it.
     private static func uploadChoice(_ step: Step, _ scene: Scene, owner: String) -> String? {
-        guard isOpenDialog(scene), let before = scene.previousWindow, AgentHand.isBrowser(before) else { return nil }
+        guard isUploadDialog(scene) else { return nil }
         var chosen: String?
         switch step.move {
         case .click(let point, let button, let count, let on):
             guard button == .left else { return nil }
             let controlName = scene.name(at: point)
             let label = on.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? controlName : on
-            if count >= 2 {
-                chosen = dialogFileName(scene, clicked: label) ?? dialogBaseName(label)
+            if count >= 2 || isFileEntry(label, at: point, scene) {
+                // The entry being clicked replaces any earlier selection.
+                let names = [label, controlName].filter(looksLikeFile).compactMap(dialogBaseName)
+                if let first = names.first, names.allSatisfy({ $0.lowercased() == first.lowercased() }) {
+                    chosen = first
+                }
             } else if isOpenButton(label) || isOpenButton(controlName) {
-                chosen = dialogFileName(scene, clicked: "")
-            } else if isFileEntry(label, at: point, scene) {
-                chosen = dialogFileName(scene, clicked: label) ?? dialogBaseName(label)
+                chosen = dialogFileName(scene)
             } else {
                 return nil
             }
         case .press(let keys):
             guard keys.modifiers.isEmpty, keys.key == "enter" else { return nil }
-            chosen = dialogFileName(scene, clicked: "")
+            chosen = dialogFileName(scene)
         case .type(let words, let enter):
-            guard enter else { return nil }
-            var found = dialogFileName(scene, clicked: "")
-            if found == nil, let typed = dialogBaseName(words), looksLikeFile(typed) { found = typed }
-            chosen = found
+            guard enter || words.last?.isNewline == true else { return nil }
+            // An Open dialog starts in its file name box, before anything was clicked.
+            if scene.field.map(fileNameField) ?? true, looksLikeFile(words) { chosen = dialogBaseName(words) }
         default:
             return nil
         }
         let file = (chosen ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if file.isEmpty { return "" }
         guard !ownerAllowsUpload(owner, file: file) else { return nil }
         return file
     }
@@ -206,9 +472,16 @@ public enum Guard {
     private static func ownerAllowsUpload(_ words: String, file: String) -> Bool {
         let lower = words.lowercased()
         guard !lower.isEmpty, !holdsBack(words) else { return false }
+        let named = namedFiles(in: words)
+        let chosen = file.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !named.isEmpty {
+            // "upload My Resume.pdf": "my" may belong to the name. The whole name of the chosen file was said.
+            let whole = chosen.lowercased()
+            return named.contains { ownerNamedFile($0, chosen: chosen) || (whole.hasSuffix(" " + $0.lowercased()) && lower.contains(whole)) }
+        }
         if lower.range(of: #"\b(upload|attach|hochladen|anhängen|anfügen|raufladen|datei auswählen|datei wählen)\b|choose (?:a |the )?file|select (?:a |the )?file|add (?:a |the )?file|pick (?:a |the )?file"#,
                        options: .regularExpression) != nil { return true }
-        let name = file.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let name = chosen.lowercased()
         guard !name.isEmpty else { return false }
         if lower.contains(name) { return true }
         if let dot = name.lastIndex(of: "."), dot > name.startIndex {
@@ -221,13 +494,107 @@ public enum Guard {
         return false
     }
 
+    /// Files the owner named: a word with an ending such as report.pdf, or words in quotes.
+    private static func namedFiles(in words: String) -> [String] {
+        var names: [String] = []
+        let range = NSRange(words.startIndex..., in: words)
+        let quoted = #""([^"]{1,120})"|“([^”]{1,120})”|„([^“”]{1,120})[“”]|«([^»]{1,120})»|(?<!\S)'([^']{1,120})'(?!\S)"#
+        var unquoted = words
+        if let re = try? NSRegularExpression(pattern: quoted) {
+            let found = re.matches(in: words, range: range)
+            for match in found {
+                for group in 1...5 {
+                    if let part = Range(match.range(at: group), in: words) {
+                        let text = String(words[part]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty { names.append(text) }
+                        break
+                    }
+                }
+            }
+            if !found.isEmpty {
+                let blanked = NSMutableString(string: words)
+                for match in found.reversed() {
+                    blanked.replaceCharacters(in: match.range, with: String(repeating: " ", count: match.range.length))
+                }
+                unquoted = blanked as String
+            }
+        }
+        let tokenRange = NSRange(unquoted.startIndex..., in: unquoted)
+        let token = #"(?<![\p{L}\p{N}_])[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.[\p{L}\p{N}]{1,8}(?![\p{L}\p{N}])"#
+        if let re = try? NSRegularExpression(pattern: token, options: [.caseInsensitive]) {
+            for match in re.matches(in: unquoted, range: tokenRange) {
+                var range = match.range
+                if let start = fileNameStart(before: range.location, in: unquoted) {
+                    range = NSRange(location: start, length: range.location + range.length - start)
+                }
+                if let part = Range(range, in: unquoted) {
+                    let text = String(unquoted[part]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    // "Upload it to imgur.com" names a site, no file.
+                    if !text.isEmpty, !matches(#"\.(com|org|net|io|ai|app|dev|in|de|fr|es|it|uk|eu|co|me|tv|gov|edu)$"#, text) { names.append(text) }
+                }
+            }
+        }
+        return names
+    }
+
+    /// Words that do not belong to a file name just before its ending, like "upload Final report.pdf".
+    private static let fileNameWords: Set<String> = [
+        "a", "an", "the", "this", "that", "these", "those", "my", "your", "our", "their", "its", "his", "her",
+        "to", "from", "in", "on", "into", "at", "of", "for", "with", "and", "or", "but", "as", "by", "please",
+        "upload", "attach", "send", "e-mail", "email", "mail", "delete", "remove", "move", "rename", "open", "save",
+        "share", "copy", "select", "choose", "pick", "add", "file", "files", "document", "documents", "folder", "folders",
+        "called", "named", "here", "it", "them", "is", "are", "was", "were", "be", "can", "could", "would", "will",
+        "should", "do", "does", "did", "then", "now", "also", "just", "only", "about",
+    ]
+
+    /// Where an unquoted file name with spaces begins, before an ending token at `location`.
+    private static func fileNameStart(before location: Int, in text: String) -> Int? {
+        let ns = text as NSString
+        let blanks = CharacterSet.whitespacesAndNewlines
+        let breaks = CharacterSet(charactersIn: ".?!,;:\"“”„«»()[]{}")
+        var end = location, start: Int?
+        for _ in 0..<4 {
+            var i = end
+            while i > 0, let scalar = UnicodeScalar(ns.character(at: i - 1)), blanks.contains(scalar) { i -= 1 }
+            guard i > 0 else { break }
+            var j = i
+            while j > 0, let scalar = UnicodeScalar(ns.character(at: j - 1)), !blanks.contains(scalar) { j -= 1 }
+            let word = ns.substring(with: NSRange(location: j, length: i - j))
+            guard word.count <= 40, !word.contains(where: { $0.unicodeScalars.contains { breaks.contains($0) } }),
+                  word.contains(where: { $0.isLetter || $0.isNumber }),
+                  !fileNameWords.contains(word.lowercased()) else { break }
+            start = j
+            end = j
+        }
+        return start
+    }
+
+    private static func normalizedFileName(_ raw: String) -> String {
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let first = name.first, "\"“”„'‘’«»".contains(first) { name.removeFirst() }
+        while let last = name.last, "\"“”„'‘’«»".contains(last) { name.removeLast() }
+        if let cut = name.lastIndex(where: { $0 == "\\" || $0 == "/" }) {
+            name = String(name[name.index(after: cut)...])
+        }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func ownerNamedFile(_ named: String, chosen: String) -> Bool {
+        let want = normalizedFileName(named), have = normalizedFileName(chosen)
+        guard !want.isEmpty, !have.isEmpty else { return false }
+        if want == have { return true }
+        // A quoted name without an ending still names the file with that ending.
+        return !want.contains(".") && have.hasPrefix(want + ".")
+    }
+
     private static func openDialogTitle(_ title: String) -> Bool {
         let text = title.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return text.range(of: #"^(open|öffnen|open file|open files|open dialog|file open dialog|datei öffnen|datei auswählen|choose file|choose file to upload|file upload|select file)(\s*$|\s*[:\-–])"#,
                           options: .regularExpression) != nil
     }
 
-    private static func isOpenDialog(_ scene: Scene) -> Bool {
+    private static func isUploadDialog(_ scene: Scene) -> Bool {
+        guard let before = scene.previousWindow, AgentHand.isBrowser(before) else { return false }
         if let title = scene.controls?.window, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return openDialogTitle(title)
         }
@@ -274,16 +641,16 @@ public enum Guard {
         return false
     }
 
-    /// The file name shown in the Open dialog: typed in, inside an edit box, or among the words on the dialog.
-    private static func dialogFileName(_ scene: Scene, clicked: String) -> String? {
-        let typed = scene.typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        if looksLikeFile(typed) { return dialogBaseName(typed) }
-        let clickedName = dialogBaseName(clicked)
-        if let clickedName, looksLikeFile(clickedName) { return clickedName }
+    static func fileNameField(_ name: String) -> Bool {
+        matches(#"^\s*(file ?name|dateiname)\s*:?\s*$"#, name)
+    }
+
+    /// A file listed in the dialog need not be the one Open will send.
+    private static func dialogFileName(_ scene: Scene) -> String? {
         if let controls = scene.controls, scene.size.width > 0, scene.size.height > 0 {
             let edits = controls.all.filter { c in
                 let k = c.kind.lowercased()
-                return k.contains("edit") || k.contains("combo") || k.contains("document")
+                return fileNameField(c.name) && (k.contains("edit") || k.contains("combo") || k.contains("document"))
             }
             func words(in box: CGRect) -> String {
                 scene.words.filter { word in
@@ -291,29 +658,12 @@ public enum Guard {
                     return box.insetBy(dx: -0.01, dy: -0.01).contains(p)
                 }.sorted { $0.box.minX < $1.box.minX }.map(\.text).joined(separator: " ")
             }
-            let named = edits.filter { c in
-                let n = c.name.lowercased()
-                return n.contains("file name") || n.contains("dateiname") || n.contains("filename") || n.contains("file") || n.contains("datei") || n.contains("name")
-            }
-            for edit in named + edits {
-                let text = words(in: edit.box).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty, let name = dialogBaseName(text) { return name }
-            }
+            // The box may come twice, as a field and as a list with its arrow.
+            let texts = edits.map { words(in: $0.box).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !texts.isEmpty { return texts.first(where: looksLikeFile).flatMap(dialogBaseName) }
         }
-        let words = scene.words.sorted { a, b in
-            a.box.minY == b.box.minY ? a.box.minX < b.box.minX : a.box.minY < b.box.minY
-        }.map(\.text)
-        for word in words where looksLikeFile(word) && !isOpenButton(word) {
-            if let name = dialogBaseName(word) { return name }
-        }
-        if let controls = scene.controls {
-            for control in controls.all {
-                let k = control.kind.lowercased()
-                if (k.contains("list") || k.contains("tree")), looksLikeFile(control.name), !isOpenButton(control.name),
-                   let name = dialogBaseName(control.name) { return name }
-            }
-        }
-        return nil
+        guard fileNameField(scene.field ?? ""), looksLikeFile(scene.fieldText) else { return nil }
+        return dialogBaseName(scene.fieldText)
     }
 
     /// The order this step would carry out, if a page gave one like it.
@@ -342,7 +692,11 @@ public enum Guard {
 
     /// What this step could do, seen with more suspicion than usual.
     private static func danger(_ step: Step, _ scene: Scene) -> String? {
-        func first(_ texts: [String]) -> String? { texts.lazy.compactMap { text in (careful + wary).first { matches($0.0, text) }?.1 }.first }
+        func first(_ texts: [String], formatExempt: Bool = false) -> String? {
+            if texts.contains(where: { matches(careful[0].0, $0) }) { return careful[0].1 }
+            if texts.contains(where: { deleteRisk(in: $0, formatExempt: formatExempt) }) { return careful[1].1 }
+            return (Array(careful.dropFirst(2)) + wary).first { row in texts.contains { matches(row.0, $0) } }?.1
+        }
         /// A key can press whatever has the focus. After typing it is a search or an address, unless there is something to send.
         func key(_ typed: String) -> String? {
             let buttons = scene.words.map(\.text).filter { $0.split(separator: " ").count <= 4 }
@@ -350,7 +704,8 @@ public enum Guard {
         }
         switch step.move {
         case .click(let point, _, _, let on), .longPress(let point, _, let on), .longPressButton(let point, _, _, let on):
-            return first([on, scene.name(at: point), step.target ?? "", step.say] + (on.isEmpty ? scene.near(point, 50, 16) : []))
+            let menuFormat = isMenuBarFormat(at: point, on: on, name: scene.name(at: point), in: scene)
+            return first([on, scene.name(at: point), step.target ?? "", step.say] + (on.isEmpty ? scene.near(point, 50, 16) : []), formatExempt: menuFormat)
         case .press(let keys), .holdKey(let keys, _):
             if keys.key == "enter", keys.modifiers.contains("ctrl") { return "This can send something in your name." }
             return ["enter", "space"].contains(keys.key) || keys.modifiers == ["alt"] && keys.key.count == 1 ? key(scene.typed) : nil
@@ -369,25 +724,29 @@ public enum Guard {
 
     private static let always = "You asked me to check every step."
 
-    private static func rules(_ step: Step, on scene: Scene, everyStep: Bool) -> Verdict {
+    private static func rules(_ step: Step, on scene: Scene, everyStep: Bool, owner: String) -> Verdict {
         func clickRules(_ point: CGPoint, _ on: String) -> Verdict? {
             var found: [Verdict] = []
             // A button with an icon only has no words on it, but Windows still knows its name.
             let name = scene.name(at: point)
+            let line = scene.text(at: point)
+            let menuFormat = isMenuBarFormat(at: point, on: on, name: name, in: scene)
+            if !menuFormat, windowAsksFormat(scene), proceedLabel(on) || proceedLabel(name) || (on.isEmpty && proceedLabel(line)) {
+                found.append(.ask(careful[1].1))
+            }
             if matches(vendor, on + " " + step.say), matches(ending, on + " " + step.say) { found.append(.never(hands)) }
-            if let risk = risk(in: on) { found.append(.ask(risk)) }
+            if let risk = risk(in: on, formatExempt: menuFormat) { found.append(.ask(risk)) }
             if !name.isEmpty, name != on {
                 if matches(vendor, name + " " + step.say), matches(ending, name + " " + step.say) { found.append(.never(hands)) }
-                if let risk = risk(in: name) { found.append(.ask(risk)) }
+                if let risk = risk(in: name, formatExempt: menuFormat) { found.append(.ask(risk)) }
             }
             // The numbers of the live voice cut long names: the whole line counts.
-            let line = scene.text(at: point)
             if on.count >= 12, line.count > on.count, line.lowercased().hasPrefix(on.lowercased().prefix(12)) {
                 if matches(vendor, line), matches(ending, line) { found.append(.never(hands)) }
-                if let risk = risk(in: line) { found.append(.ask(risk)) }
+                if let risk = risk(in: line, formatExempt: menuFormat) { found.append(.ask(risk)) }
             }
             // Next to the words, but still on the button.
-            if on.isEmpty, let risk = scene.near(point, 50, 16).filter({ $0.split(separator: " ").count <= 3 }).lazy.compactMap(risk).first { found.append(.ask(risk)) }
+            if on.isEmpty, let risk = scene.near(point, 50, 16).filter({ $0.split(separator: " ").count <= 3 }).lazy.compactMap({ risk(in: $0, formatExempt: menuFormat) }).first { found.append(.ask(risk)) }
             if matches(yes, on) || !name.isEmpty && matches(yes, name) {
                 // "Yes" means whatever the box around it asks.
                 if let risk = worst(scene.near(point, 400, 240)) { found.append(.ask(risk)) }
@@ -395,19 +754,53 @@ public enum Guard {
             }
             if let never = found.first(where: { if case .never = $0 { true } else { false } }) { return never }
             if found.contains(.ask("This can cost money.")) { return .ask("This can cost money.") }
+            if found.contains(.ask(sends)), let why = questionRisk(scene, near: [point]) { return .ask(why) }
+            let saysNo = [on, name].contains { matches(#"^\W*(no|nein|non|n[ãa]o)\W*$"#, $0) }
+            if [on, name, line].contains(where: discardLabel) || saysNo && unsaved() {
+                return .ask("This throws away changes that are not saved.")
+            }
+            // Only where the owner's own words are known: typed jobs and routines say themselves what they want.
+            if !owner.isEmpty, !ownerWantsDownload(owner), [on, name, step.target ?? "", line].contains(where: isDownloadButton) {
+                found.append(.ask(downloadAsk))
+            }
             return found.first
         }
         func keyRules(_ keys: KeyPress) -> Verdict? {
+            let closesWindow = (keys.key == "f4" && (keys.modifiers.contains("alt") || keys.modifiers.contains("ctrl"))) || (keys.key == "w" && keys.modifiers.contains("ctrl"))
+            if closesWindow, matches(vendor, scene.windowTitle), !AgentHand.isBrowser(scene.windowTitle) {
+                // A document can carry the name. An unknown suffix may just be the program's status.
+                let app = AgentHand.program(of: scene.windowTitle)
+                let editors = ["Notepad", "Word", "Excel", "PowerPoint", "Outlook", "VS Code", "Paint"]
+                if !editors.contains(where: { AgentHand.belongs(app, to: $0) }) { return .never(hands) }
+            }
+            if closesWindow, matches(vendor, step.say), matches(ending, step.say) { return .never(hands) }
             if keys.modifiers.contains("ctrl"), keys.modifiers.contains("alt") { return .never("Those keys belong to the stream or to Windows' security screen.") }
             if keys.modifiers.contains("win"), ["l", "p"].contains(keys.key) { return .never("That would lock or lose the PC's screen.") }
             if keys.modifiers == ["alt"], keys.key == "f4" { return .ask("This closes a window.") }
+            if keys.key == "delete", keys.modifiers.contains("shift") { return .ask("This deletes it for good, without the Recycle Bin.") }
             if keys.key == "delete" || keys.key == "d" && keys.modifiers == ["ctrl"] { return .ask("This can delete something.") }
+            if ["enter", "space"].contains(keys.key) || keys.modifiers.contains("alt") && keys.key.count == 1, let verdict = confirm(scene.typed, scene) { return verdict }
+            if !keys.modifiers.contains("ctrl"), !keys.modifiers.contains("win") {
+                if keys.key == "d" {
+                    let labels = scene.words.map(\.text) + (scene.controls?.all.map(\.name) ?? [])
+                    if labels.contains(where: { discardLabel($0) && matches(#"^\W*d"#, $0) }) {
+                        return .ask("This throws away changes that are not saved.")
+                    }
+                }
+                if keys.key == "y" || keys.key == "j" {
+                    let labels = scene.controls.flatMap { list in
+                        list.all.contains(where: { isUsable($0.box) }) ? scene.answerButtons(list) : nil
+                    } ?? scene.words.map(\.text)
+                    let answer = keys.key == "y" ? #"^\W*yes\W*$"# : #"^\W*ja\W*$"#
+                    if labels.contains(where: { matches(answer, $0) }), labels.contains(where: { matches(no, $0) }),
+                       let verdict = confirm(scene.typed, scene) { return verdict }
+                }
+            }
             if keys.key == "enter", keys.modifiers.contains("ctrl") { return .ask("This can send something in your name.") }
-            if ["enter", "space"].contains(keys.key) || keys.modifiers == ["alt"] && keys.key.count == 1, let verdict = confirm(scene.typed, scene) { return verdict }
             return nil
         }
         // In "Save changes?" every letter is a button: "n" throws the changes away.
-        func unsaved() -> Bool { scene.words.contains { matches(#"^\W*don.?t save\W*$"#, $0.text) } }
+        func unsaved() -> Bool { Guard.unsavedChanges(scene) }
         switch step.move {
         case .ask, .done, .giveUp, .wait, .scroll, .scrollWays, .find, .select, .hover, .lookUp: return .go
         case .press(let keys) where keys.key == "n" && !keys.modifiers.contains("ctrl") && unsaved(): return .ask("This throws away changes that are not saved.")
@@ -456,7 +849,7 @@ public enum Guard {
             let nearby = drawNear(drawing, scene)
             let all = ([step.say] + nearby).joined(separator: " ")
             if nearby.contains(where: { matches(vendor, $0) }) || matches(vendor, all) && matches(ending, all) { return .never(hands) }
-            if let risk = nearby.lazy.compactMap(risk).first { return .ask(risk) }
+            if let risk = nearby.lazy.compactMap({ risk(in: $0) }).first { return .ask(risk) }
         case .command(let command):
             // Searching the web for a word touches nothing; the address itself does.
             let address = command.url.map { String($0.prefix { $0 != "?" }) }
@@ -506,6 +899,9 @@ public enum Guard {
         return texts
     }
 
+    /// A field where Enter looks something up. Every other field may be part of the form whose button Enter presses.
+    private static let searchField = #"\b(search|find|filter|look up|address bar|address and search|suche|suchen|durchsuchen|adressleiste|buscar|busca|rechercher|recherche|cerca|pesquisar|pesquisa)\b|खोज"#
+
     /// Enter runs what was typed, or presses the main button of the box in front.
     private static func confirm(_ typed: String, _ scene: Scene) -> Verdict? {
         let seen = scene.words.map(\.text)
@@ -531,26 +927,60 @@ public enum Guard {
         if matches(commands, typed) || inTerminal {
             return matches(vendor, typed) ? .never(hands) : .ask("This runs a command.")
         }
+        if windowAsksFormat(scene) { return .ask(careful[1].1) }
+        // Command history survives a focus change. Only text in this field can belong to this Enter.
+        let dialog = buttons.contains { matches(no, $0) } && (buttons.contains { matches(yes, $0) || matches(#"^\W*ja\W*$"#, $0) }
+            || matches(dialogTitle, scene.windowTitle) && !AgentHand.isBrowser(scene.windowTitle))
+        let inField = !dialog && !typed.isEmpty && (!scene.fieldText.isEmpty || typed != scene.typed) && scene.field != nil
+        let searching = inField && matches(searchField, scene.field ?? "")
+        let answering = inField ? [] : buttonPoints(scene, controls, matching: dialog ? answers : no)
+        let submission = searching ? #"^\W*send\W*$"# : #"^\W*"# + careful[2].0 + #"\W*$"#
+        let question = questionRisk(scene, near: answering + buttonPoints(scene, controls, matching: submission))
+        if question == careful[0].1 { return .ask(careful[0].1) }
         // A page or document with no answer buttons in front just takes the text.
         let boxed = installer != nil || controls == nil || buttons.contains { matches(answers, $0) || matches(sure, $0) }
         if boxed, sureTexts.contains(where: { matches(sure, $0) }) {
-            return .ask(worst(sureTexts) ?? "This can't be undone.")
+            let why = worst(sureTexts)
+            if why == sends, let question { return .ask(question) }
+            return .ask(why ?? "This can't be undone.")
         }
         // Enter does what the button would: sends the message, or presses what has the focus. A search typed on a shop's page is neither.
-        if typed.isEmpty, buttons.contains(where: { matches(#"^\W*(pay|pay now|buy now|place (your )?order)\W*$"#, $0) }) {
+        // Only a field known to be a search field counts: a word "Search" on the page may be the shop's own search box.
+        // Without controls a line may be prose or a file name. Count only a whole button label.
+        // "Subscribe" and "Donate" stand on many pages for good; Enter in another place does not press them.
+        if !searching, buttons.contains(where: { title in
+            if matches(#"^\W*(subscribe|donate)\b"#, title) { return false }
+            return controls == nil ? matches(#"^\W*"# + careful[0].0 + #"\W*$"#, title) : costsMoney(title)
+        }) {
             return .ask("This can cost money.")
         }
+        if let question { return .ask(question) }
         // Many chats have no Send button: there the empty box says that this is a chat.
         let boxes = installer ?? (sureTexts + (controls?.all.map(\.name) ?? []))
         if let box = buttons.first(where: { matches(#"^\W*send\W*$"#, $0) })
             ?? boxes.first(where: { matches(#"^\W*(type|write) a message|^\W*message [@#]"#, $0) }) {
             return .ask(risk(in: box) ?? "This sends something in your name.")
         }
-        if typed.isEmpty, buttons.contains(where: { matches(#"^\W*(post|publish|submit)\W*$"#, $0) }) {
+        if !searching, buttons.contains(where: { matches(#"^\W*(post|publish|submit)\W*$"#, $0) }) {
             return .ask("This sends something in your name.")
         }
         guard buttons.contains(where: { matches(no, $0) }) else { return nil }
-        return buttons.filter { $0.split(separator: " ").count <= 3 || $0.hasSuffix("?") }.lazy.compactMap(risk).first.map { .ask($0) }
+        // The question itself says what Yes does: "Do you want to delete setup.exe?"
+        let questions = answering.flatMap { scene.near($0, 400, 200) }.filter { $0.count <= 200 && $0.contains("?") }
+        return (buttons.filter { $0.split(separator: " ").count <= 3 || $0.hasSuffix("?") } + questions).lazy.compactMap({ risk(in: $0) }).first.map { .ask($0) }
+    }
+
+    private static func discardLabel(_ text: String) -> Bool {
+        matches(#"^\W*(don.?t save|dont save|nicht speichern|ne pas enregistrer|no guardar|non salvare|n[ãa]o salvar)\W*$"#, text)
+    }
+
+    /// Whether a "Save changes?" box is open: a button that throws them away, or the question with a No beside it.
+    /// A form with "Save changes" and "Cancel", or a page that only speaks of saving, is no such box.
+    private static func unsavedChanges(_ scene: Scene) -> Bool {
+        let texts = scene.words.map(\.text) + (scene.controls?.all.map(\.name) ?? [])
+        if texts.contains(where: discardLabel) { return true }
+        let question = #"\b(save|speichern|enregistrer|guardar|salvare|salvar)\b(?! (?:money|time|up|big|more|on|\d)).*\?"#
+        return texts.contains { matches(#"^\W*(no|nein|non|n[ãa]o)\W*$"#, $0) } && texts.contains { $0.count <= 160 && matches(question, $0) }
     }
 
     private static func isUsable(_ box: CGRect) -> Bool {

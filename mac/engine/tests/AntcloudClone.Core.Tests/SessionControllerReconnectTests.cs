@@ -156,6 +156,83 @@ public class SessionControllerReconnectTests
         Assert.Equal("203.0.113.143", harness.Launcher.LastVmIp);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_recorded_start_still_booting_is_not_forgotten_when_it_has_no_address_yet(bool absentByAnswer)
+    {
+        var store = new InMemoryHeldSessionStore();
+        var record = new HeldSessionRecord(string.Empty, new DateTimeOffset(2026, 10, 27, 17, 0, 0, TimeSpan.Zero), Starting: true);
+        store.Save(record);
+        var harness = Create(heldSessions: store);
+        if (absentByAnswer)
+        {
+            harness.Api.GetVmIpGate = new TaskCompletionSource();
+            harness.Api.GetVmIpGate.SetException(new AntcloudApiException("no VM", 404, "no vm"));
+        }
+        else
+        {
+            harness.Api.VmIp = string.Empty;
+        }
+
+        await harness.Controller.LoginWithRefreshAsync();
+        await harness.Controller.StartAsync(new StartSessionOptions { Settings = Settings });
+
+        Assert.Same(record, store.Load());
+        Assert.Equal(1, harness.Socket.ConnectCalls);
+    }
+
+    [Fact]
+    public async Task Offer_reconnect_renews_an_ageing_token_before_using_it()
+    {
+        var api = new FakeAntcloudApi();
+        var clock = new FakeClock();
+        var controller = new SessionController(
+            api,
+            new FakeSocketSession(),
+            new FakeClientLauncher(),
+            new FakeTokenStore { Token = "old-refresh" },
+            clock,
+            new SessionControllerOptions { PinFactory = () => 1234 });
+        await controller.LoginWithRefreshAsync();
+        var renewals = api.RefreshCalls;
+        api.RefreshResult = new RefreshResult("fresh-token", "rotated-refresh");
+        clock.UtcNow += TimeSpan.FromMinutes(11);
+
+        Assert.True(await controller.TryOfferReconnectAsync());
+
+        Assert.Equal(renewals + 1, api.RefreshCalls);
+        Assert.Equal("fresh-token", api.LastAccessToken);
+    }
+
+    [Fact]
+    public async Task Adopting_a_recorded_vm_renews_an_ageing_token_before_using_it()
+    {
+        var store = new InMemoryHeldSessionStore();
+        store.Save(new HeldSessionRecord("10.0.0.20", new DateTimeOffset(2026, 10, 27, 17, 0, 0, TimeSpan.Zero)));
+        var api = new FakeAntcloudApi();
+        var clock = new FakeClock();
+        var controller = new SessionController(
+            api,
+            new FakeSocketSession(),
+            new FakeClientLauncher(),
+            new FakeTokenStore { Token = "old-refresh" },
+            clock,
+            new SessionControllerOptions { PinFactory = () => 1234 },
+            heldSessions: store);
+        await controller.LoginWithRefreshAsync();
+        var renewals = api.RefreshCalls;
+        api.RefreshResult = new RefreshResult("fresh-token", "rotated-refresh");
+        clock.UtcNow += TimeSpan.FromMinutes(11);
+
+        await controller.StartAsync(new StartSessionOptions { Settings = Settings });
+
+        Assert.Equal(renewals + 1, api.RefreshCalls);
+        Assert.Equal("fresh-token", api.LastAccessToken);
+        Assert.Equal(SessionState.Ready, controller.Snapshot.State);
+        Assert.True(controller.Snapshot.ReconnectOffered);
+    }
+
     [Fact]
     public async Task Offer_reconnect_without_evidence_stays_idle_and_does_not_start()
     {
@@ -310,6 +387,62 @@ public class SessionControllerReconnectTests
         controller.Shutdown();
     }
 
+    private static async Task<(SessionController Controller, FakeSocketSession Socket, FakeClock Clock, InMemoryHeldSessionStore Store)> NewStartWithOldRecordAsync()
+    {
+        var api = new FakeAntcloudApi { VmIp = string.Empty };
+        var socket = new FakeSocketSession();
+        var clock = new FakeClock();
+        var store = new InMemoryHeldSessionStore();
+        store.Save(new HeldSessionRecord(string.Empty, clock.UtcNow, Starting: true));
+        var controller = new SessionController(
+            api,
+            socket,
+            new FakeClientLauncher(),
+            new FakeTokenStore { Token = "old-refresh" },
+            clock,
+            new SessionControllerOptions { PinFactory = () => 1234 },
+            heldSessions: store);
+        await controller.LoginWithRefreshAsync();
+        return (controller, socket, clock, store);
+    }
+
+    [Fact]
+    public async Task A_new_allocation_gets_its_own_start_time_and_repeated_notices_keep_it()
+    {
+        var (controller, socket, clock, store) = await NewStartWithOldRecordAsync();
+        var old = store.Load();
+        clock.UtcNow += TimeSpan.FromMinutes(16);
+        await controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        Assert.Same(old, store.Load());
+        var startedAt = clock.UtcNow;
+
+        socket.Raise(new StatusEvent("starting"));
+        await Wait.UntilAsync(() => store.Load() is { Starting: true, StartedAt: var at } && at == startedAt);
+
+        clock.UtcNow += TimeSpan.FromMinutes(1);
+        socket.Raise(new StatusEvent("starting"));
+        await Wait.UntilAsync(() => controller.Snapshot.UpdatedAt == clock.UtcNow);
+        await Task.Delay(50);
+        Assert.Equal(startedAt, store.Load()!.StartedAt);
+        controller.Shutdown();
+    }
+
+    [Fact]
+    public async Task A_starting_notice_after_waiting_in_line_gets_a_fresh_start_time()
+    {
+        var (controller, socket, clock, store) = await NewStartWithOldRecordAsync();
+        clock.UtcNow += TimeSpan.FromMinutes(16);
+        await controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        socket.Raise(new StatusEvent("waiting 3"));
+        await Wait.UntilAsync(() => controller.Snapshot is { State: SessionState.Booting, QueuePosition: 3 });
+
+        clock.UtcNow += TimeSpan.FromMinutes(1);
+        var startedAt = clock.UtcNow;
+        socket.Raise(new StatusEvent("starting"));
+        await Wait.UntilAsync(() => store.Load() is { Starting: true, StartedAt: var at } && at == startedAt);
+        controller.Shutdown();
+    }
+
     [Fact]
     public void The_file_keeps_a_start_that_has_no_address_yet()
     {
@@ -327,6 +460,48 @@ public class SessionControllerReconnectTests
         {
             File.Delete(path);
         }
+    }
+
+    [Theory]
+    [InlineData("""{"message":"VM is not running"}""", false)]
+    [InlineData("""{"message":"failed","errors":"Error: GET https://host/agent/network-get-interfaces return Error 500 VM 123 is not running: {\"data\":null,\"message\":\"VM 123 is not running\\n\"}"}""", false)]
+    [InlineData("""{"message":"failed","errors":"Error: GET https://host/agent/network-get-interfaces return Error 500 QEMU guest agent is not running: {\"data\":null,\"message\":\"QEMU guest agent is not running\\n\"}"}""", true)]
+    [InlineData("""{"message":"failed","errors":"TypeError: Cannot read properties of null (reading 'cluster')"}""", false)]
+    [InlineData("<html>Unavailable</html>", true)]
+    [InlineData("""{"error":"server error"}""", true)]
+    public async Task Checking_after_cooldown_only_forgets_a_PC_that_is_gone(string body, bool retained)
+    {
+        var store = new InMemoryHeldSessionStore();
+        store.Save(new HeldSessionRecord("10.0.0.20", DateTimeOffset.UtcNow));
+        var harness = Create(heldSessions: store);
+        harness.Api.GetVmIpGate = new TaskCompletionSource();
+        harness.Api.GetVmIpGate.SetException(new AntcloudApiException("failed", 500, body));
+        await harness.Controller.LoginWithRefreshAsync();
+        Assert.False(await harness.Controller.TryOfferReconnectAsync());
+        Assert.Equal(retained, store.Load() is not null);
+        Assert.Equal(0, harness.Socket.ConnectCalls);
+    }
+
+    [Fact]
+    public async Task Proxy_errors_do_not_withdraw_an_offer_forget_a_recorded_PC_or_block_a_start()
+    {
+        var (controller, api) = await OfferedAsync();
+        api.VmIpError = new AntcloudApiException("failed", 500, "<html>Try again</html>");
+        var before = api.VmIpCalls;
+        await Wait.UntilAsync(() => api.VmIpCalls >= before + 4);
+        Assert.True(controller.Snapshot.ReconnectOffered);
+        controller.Shutdown();
+
+        var store = new InMemoryHeldSessionStore();
+        var record = new HeldSessionRecord("10.0.0.20", DateTimeOffset.UtcNow);
+        store.Save(record);
+        var harness = Create(heldSessions: store);
+        harness.Api.GetVmIpGate = new TaskCompletionSource();
+        harness.Api.GetVmIpGate.SetException(new AntcloudApiException("not an answer", 502));
+        await harness.Controller.LoginWithRefreshAsync();
+        await harness.Controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        Assert.Equal(record, store.Load());
+        Assert.Equal(1, harness.Socket.ConnectCalls);
     }
 
     [Fact]
@@ -593,6 +768,19 @@ public class SessionControllerReconnectTests
         Assert.True(harness.Controller.Snapshot.ReconnectOffered);
         Assert.Equal("203.0.113.143", harness.Controller.Snapshot.VmIp);
         Assert.Equal("203.0.113.143", store.Load()!.VmIp);
+    }
+
+    [Fact]
+    public async Task Stop_without_a_control_socket_leaves_the_offer_open()
+    {
+        var harness = await LoggedInAsync();
+        Assert.True(await harness.Controller.TryOfferReconnectAsync());
+        var result = await harness.Controller.StopWithResultAsync();
+        Assert.False(result.Sent);
+        Assert.False(result.Cancelled);
+        Assert.Equal(SessionState.Ready, harness.Controller.Snapshot.State);
+        Assert.True(harness.Controller.Snapshot.ReconnectOffered);
+        Assert.Equal(0, harness.Socket.ConnectCalls);
     }
 
     [Fact]

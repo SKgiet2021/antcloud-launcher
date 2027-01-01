@@ -138,12 +138,18 @@ public sealed class AntcloudApiClient : IAntcloudApi
                     return vmIp;
                 }
 
-                firstError ??= new AntcloudApiException(path + " returned no vmip.", (int)response.StatusCode, body);
+                throw new AntcloudApiException(path + " returned no vmip.", (int)response.StatusCode, body);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested &&
                                        ex is AntcloudApiException or HttpRequestException or TaskCanceledException)
             {
-                firstError ??= ex;
+                // A missing control session alone says nothing about the VM.
+                if (firstError is not AntcloudApiException { VmIsOff: true } &&
+                    (firstError is null or AntcloudApiException { VmAbsent: true } ||
+                     ex is AntcloudApiException { VmAbsent: true }))
+                {
+                    firstError = ex;
+                }
             }
         }
 
@@ -310,11 +316,37 @@ public sealed class AntcloudApiClient : IAntcloudApi
         request.Headers.Authorization = new AuthenticationHeaderValue("JWT", accessToken);
     }
 
+    private static bool IsWebPage(string body)
+    {
+        foreach (var c in body)
+        {
+            if (c == '\uFEFF' || char.IsWhiteSpace(c))
+            {
+                continue;
+            }
+
+            return c == '<';
+        }
+
+        return false;
+    }
+
     private static void EnsureSuccess(HttpResponseMessage response, string body, string operation)
     {
         if (!response.IsSuccessStatusCode)
         {
-            throw new AntcloudApiException($"{operation} failed.", (int)response.StatusCode, body);
+            var code = (int)response.StatusCode;
+            // A login page or redirect in front of the service is not a refusal of the request.
+            var notAnAnswer = (code is >= 300 and < 400) || code == 511 ||
+                (code != 429 && code < 500 && IsWebPage(body));
+            if (notAnAnswer)
+            {
+                throw new AntcloudApiException(
+                    $"{operation}: status {code}, but not an answer of the service.",
+                    (int)HttpStatusCode.BadGateway);
+            }
+
+            throw new AntcloudApiException($"{operation} failed.", code, body);
         }
     }
 

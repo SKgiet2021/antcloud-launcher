@@ -65,6 +65,10 @@ public sealed class UiStreamSettings
     public bool ClipboardSync { get; set; }
     /// <summary>Send this PC's microphone to the cloud PC while a stream is on screen.</summary>
     public bool MicOn { get; set; }
+    /// <summary>Bring files from the cloud PC's To Mac folder to this Mac.</summary>
+    public bool FilesFromPc { get; set; } = true;
+    /// <summary>Let this Mac reach the programs on the cloud PC's graphics card through the link.</summary>
+    public bool GpuShare { get; set; }
 }
 
 public sealed class UiRecordingRequest
@@ -198,12 +202,16 @@ public sealed class UiStreamQuality
     public bool Recording { get; set; }
 }
 
+public sealed record UiHeldSpan(DateTimeOffset Start, DateTimeOffset End);
+
 public sealed class UiSessionRecord
 {
     public string Id { get; set; } = string.Empty;
     public string Start { get; set; } = string.Empty;
     public int Minutes { get; set; }
     public int Held { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public UiHeldSpan[]? HeldSpans { get; set; }
     public string Ended { get; set; } = "you";
     public string Kind { get; set; } = "stream";
 

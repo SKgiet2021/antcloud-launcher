@@ -7,6 +7,22 @@ struct MenuStateTests {
         MenuState(payload: .object(fields))
     }
 
+    @Test func closeWarningOnlyAppliesToTheSameRunningSession() {
+        let original = state(["machineOn": .bool(true), "sessionId": .string("first")])
+        #expect(original.canTurnOff("first"))
+        #expect(!MenuState().canTurnOff("first"))
+        let newer = state(["machineOn": .bool(true), "sessionId": .string("second")])
+        #expect(!newer.canTurnOff("first"))
+    }
+
+    @Test func closeCanCancelOnlyTheMatchingLeaseWait() {
+        let lease = state(["waiting": .bool(true), "startWaits": .bool(true), "sessionId": .string("first")])
+        #expect(lease.canTurnOff("first"))
+        #expect(!lease.canTurnOff("second"))
+        let queue = state(["waiting": .bool(true), "sessionId": .string("first")])
+        #expect(!queue.canTurnOff("first"))
+    }
+
     @Test func nothingButHelpWorksBeforeThePageHasSpoken() {
         let allowed = MenuCommand.allCases.filter { MenuState().allows($0) }
         #expect(allowed == [.shortcuts, .legal])

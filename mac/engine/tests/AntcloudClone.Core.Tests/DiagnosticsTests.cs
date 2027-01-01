@@ -22,6 +22,15 @@ public class TimeLeftWarningsTests
         Assert.Null(TimeLeftWarnings.Next(1, 0));
     }
 
+    [Theory]
+    [InlineData(2, 0)]
+    [InlineData(20, -1)]
+    [InlineData(null, 0)]
+    public void Does_not_warn_when_the_plan_has_ended(int? previous, int current)
+    {
+        Assert.Null(TimeLeftWarnings.Next(previous, current));
+    }
+
     [Fact]
     public void Warns_when_no_previous_value()
     {

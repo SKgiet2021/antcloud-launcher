@@ -259,6 +259,51 @@ public class SessionControllerHoldTimerTests
     }
 
     [Fact]
+    public async Task An_ignored_start_does_not_round_the_deadline_up()
+    {
+        var harness = await CreateHeldAsync();
+        harness.Socket.RaiseDisconnected("no internet");
+        harness.Controller.SetHoldTimer(5);
+        var due = harness.Clock.UtcNow.AddMinutes(5);
+        harness.Controller.Diagnostic += (_, message) =>
+        {
+            if (message == "start ignored; the PC is already kept on")
+            {
+                harness.Clock.Advance(TimeSpan.FromSeconds(45));
+            }
+        };
+
+        await harness.Controller.StartAsync(new StartSessionOptions { Settings = Settings });
+
+        Assert.Equal(due, harness.Controller.HoldStopAt);
+        harness.Controller.Shutdown();
+    }
+
+    [Fact]
+    public async Task A_new_timer_during_an_ignored_start_replaces_the_old_one()
+    {
+        var harness = await CreateHeldAsync();
+        await harness.Socket.DisconnectAsync();
+        harness.Controller.SetHoldTimer(5);
+        var due = harness.Clock.UtcNow.AddMinutes(30);
+        harness.Controller.Diagnostic += (_, message) =>
+        {
+            if (message == "start ignored; the PC is already kept on")
+            {
+                harness.Controller.SetHoldTimer(30);
+            }
+        };
+
+        await harness.Controller.StartAsync(new StartSessionOptions { Settings = Settings });
+
+        Assert.Equal(due, harness.Controller.HoldStopAt);
+        await Wait.UntilAsync(() => harness.Clock.PendingDueAt == due);
+        harness.Clock.AdvanceMinutes(30);
+        await Wait.UntilAsync(() => harness.Controller.Snapshot.State == SessionState.Cooldown);
+        harness.Controller.Shutdown();
+    }
+
+    [Fact]
     public async Task Zero_cancels_timer_without_stopping_the_held_vm()
     {
         var harness = await CreateHeldAsync();

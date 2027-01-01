@@ -65,6 +65,21 @@ public static class HostErrorMapper
             return "videonotstarting";
         }
 
+        if (lower.Contains("client was not found", StringComparison.Ordinal))
+        {
+            return "clientMissing";
+        }
+
+        if (lower.Contains("did not become connected", StringComparison.Ordinal) ||
+            lower.Contains("pairing with the virtual pc", StringComparison.Ordinal) ||
+            lower.Contains("streaming client exited while pairing", StringComparison.Ordinal) ||
+            lower.Contains("stream window closed before the picture started", StringComparison.Ordinal) ||
+            lower.Contains("stream window closed right after it opened", StringComparison.Ordinal) ||
+            lower.Contains("failed to start the streaming client", StringComparison.Ordinal))
+        {
+            return "videonotstarting";
+        }
+
         if (FromServerAnswer(key) is { } answer)
         {
             return answer;

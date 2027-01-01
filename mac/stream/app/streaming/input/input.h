@@ -4,11 +4,15 @@
 #include "settings/streamingpreferences.h"
 #ifdef Q_OS_DARWIN
 #include "streaming/input/commandkey.h"
+#include <utility>
 #endif
 #include "backend/computermanager.h"
 
 #include <SDL.h>
 #include <QList>
+
+// SDL user event code: a gamepad's mouse timer asks the SDL thread for a tick.
+#define SDL_CODE_GAMEPAD_MOUSE_TICK 116
 
 struct GamepadState {
     SDL_GameController* controller;
@@ -22,6 +26,7 @@ struct GamepadState {
 #endif
 
     SDL_TimerID mouseEmulationTimer;
+    SDL_atomic_t mouseTickPending;
     uint32_t lastStartDownTime;
 
     bool clickpadButtonEmulationEnabled;
@@ -38,6 +43,7 @@ struct GamepadState {
 #endif
 
     int buttons;
+    int emulatedMouseButtons; // PC mouse buttons this gamepad holds in mouse mode
     short lsX, lsY;
     short rsX, rsY;
     unsigned char lt, rt;
@@ -90,6 +96,13 @@ public:
 
     void handleJoystickArrivalEvent(SDL_JoyDeviceEvent* event);
 
+    void handleMouseEmulationTick(SDL_JoystickID id);
+
+    // Repeats the owner's refused releases in order; false while the PC still refuses.
+    bool retryPendingReleases();
+    bool hasPendingReleases() const { return !m_PendingReleases.isEmpty(); }
+    void clearPendingReleases() { m_PendingReleases.clear(); }
+
     void sendText(QString& string);
 
     void rumble(uint16_t controllerNumber, uint16_t lowFreqMotor, uint16_t highFreqMotor);
@@ -108,6 +121,9 @@ public:
 
     // Lets go of every button, stick and trigger on the PC.
     void releaseAllGamepads();
+
+    // Lets go of the mouse buttons the person or a gamepad holds, never Vega's.
+    void releaseOwnerMouseButtons();
 
     // Types text on the PC. Line endings in the buffer are tidied in place.
     void typeText(char* text);
@@ -148,13 +164,21 @@ public:
     // Vega drives the PC straight through the stream, also while the window
     // is small or hidden. These ignore m_Watching and the person's settings.
     bool vegaMove(double x, double y, int streamWidth, int streamHeight);
-    bool vegaButton(const QString& button, bool down);
+    enum class VegaResult { Invalid, Busy, Sent };
+    VegaResult vegaButton(const QString& button, bool down);
     bool vegaScroll(int amount);
     bool vegaHScroll(int amount);
     bool vegaTurn(int dx, int dy);
-    bool vegaKey(int vk, bool down);
-    void vegaText(const QString& text);
-    void releaseVegaInputs();
+    struct VegaHeld {
+        QList<int> buttons;
+        QList<int> keys;
+        VegaResult key(int vk, bool down);
+        bool release(SdlInputHandler* handler = nullptr);
+    };
+    VegaResult vegaKey(int vk, bool down) { return m_VegaHeld.key(vk, down); }
+    bool vegaText(const QString& text);
+    bool releaseVegaInputs() { return m_VegaHeld.release(this); }
+    VegaHeld takeVegaHeld() { return std::exchange(m_VegaHeld, VegaHeld{}); }
 #endif
 
     bool isMouseInVideoRegion(int mouseX, int mouseY, int windowWidth = -1, int windowHeight = -1);
@@ -168,6 +192,35 @@ public:
 
 private:
     void raiseAllMouseButtons();
+
+    enum MouseButtonHolder {
+        MouseButtonHolderMouse,
+        MouseButtonHolderGamepad,
+        MouseButtonHolderVega,
+        MouseButtonHolderCount
+    };
+
+    struct PendingRelease {
+        bool isKey;
+        bool highBit; // key code was sent with 0x8000
+        short keyCode;
+        char modifiers;
+        char flags;
+        int button;
+    };
+
+    bool pressMouseButton(int button, MouseButtonHolder holder);
+
+    bool releaseMouseButton(int button, MouseButtonHolder holder);
+
+    void releaseControllerMouseButtons(GamepadState* state);
+
+    bool sendRelease(const PendingRelease& release);
+
+    void sendOrQueueRelease(const PendingRelease& release);
+
+    // Sends or drops a waiting release of this key or button before a new press.
+    void flushPendingRelease(bool isKey, short keyCode, int button);
 
     enum KeyCombo {
         KeyComboQuit,
@@ -192,6 +245,8 @@ private:
     findStateForGamepad(SDL_JoystickID id);
 
     void sendGamepadState(GamepadState* state);
+
+    void sendCombinedGamepadState(short index);
 
     void sendGamepadBatteryState(GamepadState* state, SDL_JoystickPowerLevel level);
 
@@ -244,7 +299,10 @@ private:
     int m_GamepadMask;
     GamepadState m_GamepadState[MAX_GAMEPADS];
     QSet<short> m_KeysDown;
+    int m_MouseButtonHolds[MouseButtonHolderCount][SDL_BUTTON_X2 + 1]; // Who holds each PC button
     int m_MouseButtonsDown[SDL_BUTTON_X2 + 1]; // What each button holds down on the PC, or 0
+    // Releases the PC refused, in order. SDL thread only.
+    QList<PendingRelease> m_PendingReleases;
     Uint32 m_ButtonsHeldFromCapture;
     bool m_FakeCaptureActive;
     bool m_Watching;
@@ -252,8 +310,7 @@ private:
     double m_BatchedMotion = 0;
 #ifdef Q_OS_DARWIN
     // What Vega keeps down, so it can let go of all of it at the end of a run.
-    QList<int> m_VegaButtonsDown;
-    QList<int> m_VegaKeysDown;
+    VegaHeld m_VegaHeld;
 #endif
     QString m_OldIgnoreDevices;
     QString m_OldIgnoreDevicesExcept;

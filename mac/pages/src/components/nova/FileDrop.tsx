@@ -7,6 +7,7 @@ import { useFiles } from "@/lib/nova/useFiles";
 import { useLinkStatus } from "@/lib/nova/useLinkStatus";
 import { toast, useNova } from "@/lib/nova/useNova";
 import "../../styles/screens/files.css";
+import { fileErrorText } from "./filesCopy";
 
 /** These pages list the files themselves. */
 const SHOWS_FILES = ["/", "/streaming", "/keepalive"];
@@ -46,9 +47,15 @@ export function FileDrop() {
         return;
       }
       void send(paths).then((status) => {
-        if (status && !SHOWS_FILES.includes(pathname)) {
-          toast.info("Sending to your PC", "Home shows how far it is.");
+        if (!status) return;
+        if (status.items.some((item) => item.state === "queued" || item.state === "sending")) {
+          if (!SHOWS_FILES.includes(pathname)) {
+            toast.info("Sending to your PC", "Home shows how far it is.");
+          }
+          return;
         }
+        const failed = status.items.find((item) => item.state === "failed");
+        if (failed) toast.info("Not sent", fileErrorText(failed.error));
       });
     };
     window.addEventListener("nova-files-drag", onDrag);

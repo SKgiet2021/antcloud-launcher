@@ -134,6 +134,19 @@ public class SessionControllerQualityTests
     }
 
     [Fact]
+    public async Task After_one_minute_the_note_still_allows_for_the_full_wait()
+    {
+        var harness = await StreamingAsync();
+        await harness.Controller.LowerQualityAsync();
+        await Wait.UntilAsync(() => harness.Launcher.Process.Notes.Contains(SessionController.QualityText.Lowered(6000)));
+        Advance(harness, 60);
+
+        await harness.Controller.LowerQualityAsync();
+
+        Assert.Contains("Please wait a few minutes before lowering again.", harness.Launcher.Process.Notes);
+    }
+
+    [Fact]
     public async Task At_the_floor_lowering_is_refused_and_nothing_launches()
     {
         var harness = await StreamingAsync(BaseSettings with { BitrateKbps = 2000 });
@@ -185,6 +198,62 @@ public class SessionControllerQualityTests
         Assert.Equal(1, harness.Launcher.LaunchCalls);
         Assert.False(harness.Controller.QualityState.Lowered);
         Assert.Contains(SessionController.QualityText.RecordingSkipped, harness.Launcher.Process.Notes);
+    }
+
+    [Fact]
+    public async Task A_socket_retry_keeps_the_lower_bitrate_for_this_stream()
+    {
+        var harness = await StreamingAsync(BaseSettings with { BitrateKbps = 20000 });
+        await harness.Controller.LowerQualityAsync();
+        await Wait.UntilAsync(() => harness.Launcher.Process.Notes.Contains(SessionController.QualityText.Lowered(12000)));
+        harness.Launcher.Process.EmitLine(SessionSetup.VideoLine);
+        harness.Socket.Emits.Clear();
+        harness.Socket.ConnectedCallback = () => harness.Socket.Raise(new NewConnectionEvent(2, true));
+
+        harness.Socket.RaiseDisconnected("transport close");
+        await Wait.UntilAsync(() => harness.Socket.Emits.Any(e => Equals(e.Payload, "video")));
+
+        Assert.Equal("12000", harness.Socket.LastOptions?.Bitrate);
+        var sent = harness.Socket.Emits.First(e => e.Name == "setstream").Payload;
+        Assert.Equal(StreamSettingsFormatter.ToStreamString(BaseSettings with { BitrateKbps = 12000 }), sent);
+        Assert.Equal(20000, harness.Controller.QualityState.CeilingKbps);
+    }
+
+    [Fact]
+    public async Task Lowering_the_picture_announces_the_replacement_window_once()
+    {
+        var harness = await StreamingAsync();
+        var reopened = 0;
+        var stateAtReopen = SessionState.Idle;
+        var launchesAtReopen = 0;
+        harness.Controller.StreamReopened += (_, _) =>
+        {
+            stateAtReopen = harness.Controller.Snapshot.State;
+            launchesAtReopen = harness.Launcher.LaunchCalls;
+            Interlocked.Increment(ref reopened);
+        };
+
+        await harness.Controller.LowerQualityAsync();
+        await Wait.UntilAsync(() => harness.Launcher.Process.Notes.Contains(SessionController.QualityText.Lowered(6000)));
+
+        Assert.Equal(1, Volatile.Read(ref reopened));
+        Assert.Equal(SessionState.Streaming, stateAtReopen);
+        Assert.Equal(2, launchesAtReopen);
+        Assert.Equal(SessionState.Streaming, harness.Controller.Snapshot.State);
+    }
+
+    [Fact]
+    public async Task A_lowered_stream_that_never_opens_announces_no_replacement()
+    {
+        var harness = await StreamingAsync();
+        harness.Launcher.FailLaunchesRemaining = 2;
+        var reopened = 0;
+        harness.Controller.StreamReopened += (_, _) => Interlocked.Increment(ref reopened);
+
+        await harness.Controller.LowerQualityAsync();
+        await Wait.UntilAsync(() => harness.Controller.Snapshot.State == SessionState.KeepAlive);
+
+        Assert.Equal(0, Volatile.Read(ref reopened));
     }
 
     [Fact]

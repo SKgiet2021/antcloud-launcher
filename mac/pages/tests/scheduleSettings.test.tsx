@@ -297,6 +297,34 @@ describe("Settings → Ready at a time", () => {
     );
   });
 
+  it("says the last change was not saved when a later send fails", async () => {
+    let finish = () => {};
+    mocks.nova.setSchedule.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (finish = resolve)),
+    );
+    mocks.nova.setSchedule.mockRejectedValueOnce(new Error("scheduleNotSaved"));
+    await openSchedule();
+    const input = await type("Ready at", "15:24");
+    await act(async () => {
+      input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      await tick();
+    });
+    expect(mocks.nova.setSchedule).toHaveBeenCalledTimes(1);
+
+    await click(buttonBy("Start my PC at a set time"));
+    expect(mocks.nova.setSchedule).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      finish();
+      await tick();
+    });
+
+    expect(mocks.nova.setSchedule).toHaveBeenCalledTimes(2);
+    expect(mocks.toast.error).toHaveBeenCalledWith(
+      "Schedule not saved",
+      "Your last change was not saved. Try again.",
+    );
+  });
+
   it("waits longer with a time that would start the PC at once, and keeps it while typing", async () => {
     mocks.state.schedule = {
       ...baseState.schedule,

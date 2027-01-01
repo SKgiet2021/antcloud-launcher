@@ -144,10 +144,10 @@ enum AgentRun {
     }
 
     /// What one step came to: the result, the screen after it, and whether it got anywhere.
-    nonisolated static func actReply(say: String, list: String, jpeg: Data?, end: AgentResult.End, changed: Bool, act: AgentDo, then: [AgentDo] = [], closeUp: Data? = nil) -> AgentReply {
+    nonisolated static func actReply(say: String, list: String, jpeg: Data?, end: AgentResult.End, changed: Bool, act: AgentDo, then: [AgentDo] = [], closeUp: Data? = nil, actionChanges: [Bool] = []) -> AgentReply {
         var text = joined(say, list)
         if end == .refused { text = joined(sentence(text), doNotRetry) }
-        return AgentReply(text: text, jpeg: jpeg, closeUp: closeUp, stuck: stuck(end: end, changed: changed, act: act, then: then))
+        return AgentReply(text: text, jpeg: jpeg, closeUp: closeUp, stuck: stuck(end: end, changed: changed, act: act, then: then, say: say), actionChanges: actionChanges)
     }
 
     /// A step that failed with words, with a fresh picture when one could be had.
@@ -169,8 +169,10 @@ enum AgentRun {
     /// stuck for an unchanged picture (a placed window was carried out when the helper said yes). A hover or slide
     /// that changes nothing is stuck. With `then`, every act of the step counts: the picture only judges the step
     /// when one of them is judged by it.
-    nonisolated static func stuck(end: AgentResult.End, changed: Bool, act: AgentDo, then: [AgentDo] = []) -> Bool {
+    nonisolated static func stuck(end: AgentResult.End, changed: Bool, act: AgentDo, then: [AgentDo] = [], say: String = "") -> Bool {
         if end != .did { return true }
+        // Asking for a close-up worked even though it changed nothing.
+        if say.hasPrefix("Not clicked yet:") { return false }
         let acts = [act] + then
         if acts.allSatisfy(notJudgedByPicture) { return false }
         return !changed
@@ -178,7 +180,7 @@ enum AgentRun {
 
     private nonisolated static func notJudgedByPicture(_ act: AgentDo) -> Bool {
         switch act {
-        case .wait, .volume, .mute, .place, .owner: return true
+        case .wait, .volume, .mute, .place, .owner, .lookClose, .sendToMac: return true
         default: return false
         }
     }
@@ -247,6 +249,8 @@ enum AgentRun {
         case .scroll: "scroll"
         case .drag: "drag"
         case .hover: "hover"
+        case .point(let p): p.action.rawValue == "double" ? "double_click" : p.action.rawValue == "right" ? "right_click" : p.action.rawValue
+        case .lookClose: "look_close"
         case .slide: "slide"
         case .place: "place"
         case .volume: "volume"
@@ -255,9 +259,12 @@ enum AgentRun {
         case .deleteFile: "delete_file"
         case .renameFile: "rename_file"
         case .moveFile: "move_file"
+        case .sendToMac: "send_to_mac"
         case .emptyBin: "empty_bin"
         case .openBin: "open_bin"
         case .owner: "owner"
+        case .teach: "teach"
+        case .draw: "draw"
         }
     }
 

@@ -26,6 +26,7 @@ Vega says one short sentence, then works quietly until she is done or needs you.
 
 - **Stop the job:** say "Stop", or move the mouse.
 - **Change the job:** just talk. "Not that one, the second one."
+- **Mute yourself:** press Control + Option + M, or the microphone in Vega's bar.
 - **End the talk:** press **End** in Vega's bar. The microphone goes off at once.
 
 ## Twelve things to say
@@ -47,6 +48,12 @@ From easy to impressive:
 
 While a video or music plays, "louder" and "quieter" change the player. Say "PC volume" when you mean the whole PC.
 
+## Hands or teacher
+
+- **"Use only the mouse."** From then on she clicks everything herself, without shortcuts or commands, until you say "You can use everything again."
+- **"Show me how to open the display settings. I want to click myself."** She puts a note on the screen that points at the next click. You click, and she shows the next one.
+- **"Write 500 words about cats in Notepad."** She types in several parts until the text is long enough.
+
 ## Forms and files
 
 These work best with the PC helper (**Settings > PC helper**). Start with a practice page and made-up details.
@@ -55,6 +62,7 @@ These work best with the PC helper (**Settings > PC helper**). Start with a prac
 - "Fill in this form and submit it." If you say "submit" yourself, she presses the button once without asking again. Without it, she asks first.
 - "Move the photo from Downloads to Pictures."
 - "Rename this file to holiday."
+- "Send this file to my Mac." It lands in Downloads, in the folder From PC.
 - "Delete the old report from my Downloads." It goes to the Recycle Bin, after your yes.
 
 Some things only you can do: passwords, codes, payment data and captchas ("I'm not a robot"). Vega tells you, waits up to five minutes while you do it with your own mouse and keyboard, and then goes on by herself.

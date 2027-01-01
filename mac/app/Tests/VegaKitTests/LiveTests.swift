@@ -89,7 +89,7 @@ private final class FakeServer: @unchecked Sendable {
     private var _messages: [Message] = []
     private var _headers: [[(name: String, value: String)]] = []
 
-    func start() async throws -> UInt16 {
+    func start(port fixedPort: UInt16? = nil) async throws -> UInt16 {
         let ws = NWProtocolWebSocket.Options()
         ws.autoReplyPing = true
         ws.setClientRequestHandler(queue) { [weak self] _, headers in
@@ -97,8 +97,10 @@ private final class FakeServer: @unchecked Sendable {
             return NWProtocolWebSocket.Response(status: .accept, subprotocol: nil)
         }
         let params = NWParameters(tls: nil, tcp: NWProtocolTCP.Options())
+        params.allowLocalEndpointReuse = true
         params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
-        let listener = try NWListener(using: params, on: .any)
+        let wanted = fixedPort.flatMap { NWEndpoint.Port(rawValue: $0) }
+        let listener = try NWListener(using: params, on: wanted ?? .any)
         self.listener = listener
         listener.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
@@ -261,9 +263,9 @@ private final class FakeServer: @unchecked Sendable {
     """
     let read = try LiveWire.read(Data(json.utf8))
     #expect(read.events == [
-        .ready, .heard("hello"), .said("hi there"), .sound(pcm), .turnDone,
+        .ready, .heard("hello"), .said("hi there"), .sound(pcm),
         .call(id: "c1", name: "open_app", arguments: ["task": "Steam", "count": "3", "flag": "true", "nested": "{\"a\":1}", "nothing": "null"]),
-        .cancelled(["old", "older"]),
+        .turnDone, .cancelled(["old", "older"]),
     ])
     #expect(read.handle == "h-7")
     #expect(!read.leaving)
@@ -472,6 +474,39 @@ private final class FakeServer: @unchecked Sendable {
     server.send(#"{"setupComplete":{}}"#, to: 2)
     _ = try await log.until { $0.filter { $0 == .ready }.count == 2 }
 
+    await talk.close()
+    try await waitDone(log)
+}
+
+@Test func noNetworkKeepsTheHandleForTheNextTry() async throws {
+    let server = FakeServer()
+    let port = try await server.start()
+    let url = URL(string: "ws://127.0.0.1:\(port)/ws")!
+    let talk = try LiveTalk(key: "key", instructions: "Be the voice.", tools: [], url: url)
+    let stream = await talk.start()
+    let log = EventLog()
+    let reader = collect(stream, into: log)
+    var later: FakeServer?
+    defer {
+        reader.cancel()
+        server.stop()
+        later?.stop()
+    }
+    try await poll { server.messages(on: 0).count == 1 }
+    server.send(#"{"setupComplete":{}}"#, to: 0)
+    _ = try await log.until { $0.contains(.ready) }
+    server.send(#"{"sessionResumptionUpdate":{"resumable":true,"newHandle":"resume-net"},"goAway":{"timeLeft":"1s"}}"#, to: 0)
+    _ = try await log.until { $0.contains(.reconnecting) }
+    // The first try finds no network; bring the line back before the next try.
+    server.stop()
+    try await Task.sleep(for: .milliseconds(800))
+    let again = FakeServer()
+    later = again
+    _ = try await again.start(port: port)
+    try await poll(timeout: .seconds(5)) { again.messages(on: 0).count >= 1 }
+    let setup = try #require(parse(again.messages(on: 0)[0].text)?["setup"] as? [String: Any])
+    let resumption = try #require(setup["sessionResumption"] as? [String: Any])
+    #expect(resumption["handle"] as? String == "resume-net")
     await talk.close()
     try await waitDone(log)
 }
@@ -1002,9 +1037,26 @@ private func httpRefusal(_ status: Int) async throws -> String {
 
 // MARK: Pictures in answers and context compression
 
+private func checkPictureTurn(_ text: String, result: String, picture: Data, complete: Bool = true) throws {
+    let root = try #require(parse(text))
+    #expect(Set(root.keys) == ["clientContent"])
+    let content = try #require(root["clientContent"] as? [String: Any])
+    #expect(content["turnComplete"] as? Bool == complete)
+    let turns = try #require(content["turns"] as? [[String: Any]])
+    #expect(turns.count == 1)
+    let turn = try #require(turns.first)
+    #expect(turn["role"] as? String == "user")
+    let parts = try #require(turn["parts"] as? [[String: Any]])
+    #expect(parts.count == 2)
+    #expect(parts.first?["text"] as? String == "[From the app, not the owner] " + result + "\nThe numbered screen.")
+    let inline = try #require(parts.last?["inlineData"] as? [String: Any])
+    #expect(inline["mimeType"] as? String == "image/jpeg")
+    #expect(inline["data"] as? String == picture.base64EncodedString())
+}
+
 @Test func wireAnswerWithPictureIsByteForByte() throws {
     let noPicture = LiveWire.answer(id: "c1", name: "act", result: "Opened.", when: "SILENT")
-    let explicitNil = LiveWire.answer(id: "c1", name: "act", result: "Opened.", when: "SILENT", picture: nil)
+    let explicitNil = LiveTalk.Outbound.response(id: "c1", name: "act", result: "Opened.", when: "SILENT", picture: nil).data
     #expect(noPicture == explicitNil)
     let expectedNoPicture = try JSONSerialization.data(withJSONObject: [
         "toolResponse": ["functionResponses": [[
@@ -1016,23 +1068,17 @@ private func httpRefusal(_ status: Int) async throws -> String {
     #expect(!text.contains("parts"))
 
     let picture = Data([0xFF, 0xD8, 0x11, 0x22, 0x33, 0xFF, 0xD9])
-    let withPicture = LiveWire.answer(id: "c1", name: "act", result: "Opened.", when: "SILENT", picture: picture)
-    let expectedWithPicture = try JSONSerialization.data(withJSONObject: [
-        "toolResponse": ["functionResponses": [[
-            "id": "c1", "name": "act", "response": ["result": "Opened."], "scheduling": "SILENT",
-            "parts": [["inlineData": ["mimeType": "image/jpeg", "data": picture.base64EncodedString()]]],
-        ]]]
-    ], options: [.sortedKeys, .withoutEscapingSlashes])
-    #expect(withPicture == expectedWithPicture)
-    let root = try #require(parse(String(decoding: withPicture, as: UTF8.self)))
-    let response = try #require(((root["toolResponse"] as? [String: Any])?["functionResponses"] as? [[String: Any]])?.first)
-    #expect((response["response"] as? [String: Any])?["result"] as? String == "Opened.")
-    #expect(response["scheduling"] as? String == "SILENT")
-    let parts = try #require(response["parts"] as? [[String: Any]])
-    #expect(parts.count == 1)
-    let inline = try #require(parts.first?["inlineData"] as? [String: Any])
-    #expect(inline["mimeType"] as? String == "image/jpeg")
-    #expect(inline["data"] as? String == picture.base64EncodedString())
+    for when in ["SILENT", "WHEN_IDLE", "INTERRUPT"] {
+        let item = LiveTalk.Outbound.response(id: "c1", name: "act", result: "Opened.", when: when, picture: picture)
+        let expected = try JSONSerialization.data(withJSONObject: [
+            "toolResponse": ["functionResponses": [[
+                "id": "c1", "name": "act", "response": ["result": "Done; the result and the picture follow."], "scheduling": "SILENT",
+            ]]]
+        ], options: [.sortedKeys, .withoutEscapingSlashes])
+        #expect(item.data == expected)
+        let turn = try #require(item.followUp)
+        try checkPictureTurn(String(decoding: turn, as: UTF8.self), result: "Opened.", picture: picture, complete: when != "SILENT")
+    }
     let defaults = try #require(parse(String(decoding: LiveWire.answer(id: "c2", name: "plan", result: "x", when: "later"), as: UTF8.self)))
     let defaultResponse = try #require(((defaults["toolResponse"] as? [String: Any])?["functionResponses"] as? [[String: Any]])?.first)
     #expect(defaultResponse["scheduling"] as? String == "WHEN_IDLE")
@@ -1086,11 +1132,11 @@ private func httpRefusal(_ status: Int) async throws -> String {
         .flatMap { ($0["functionResponses"] as? [[String: Any]]) ?? [] }
     #expect(sent.compactMap { $0["id"] as? String } == ["c1", "c2"])
     let first = try #require(sent.first)
-    let parts = try #require(first["parts"] as? [[String: Any]])
-    let inline = try #require(parts.first?["inlineData"] as? [String: Any])
-    #expect(inline["mimeType"] as? String == "image/jpeg")
-    #expect(inline["data"] as? String == jpeg.base64EncodedString())
-    #expect((first["response"] as? [String: Any])?["result"] as? String == "Opened Notepad.")
+    #expect(first["parts"] == nil)
+    #expect(first["scheduling"] as? String == "SILENT")
+    #expect((first["response"] as? [String: Any])?["result"] as? String == "Done; the result and the picture follow.")
+    #expect(server.messages(on: 0).count == 4)
+    try checkPictureTurn(server.messages(on: 0)[2].text, result: "Opened Notepad.", picture: jpeg)
     let second = try #require(sent.last)
     #expect(second["parts"] == nil)
     #expect((second["response"] as? [String: Any])?["result"] as? String == "Clicked.")
@@ -1126,16 +1172,16 @@ private func httpRefusal(_ status: Int) async throws -> String {
     try await poll { server.messages(on: 1).count == 1 }
     server.send(#"{"setupComplete":{}}"#, to: 1)
     _ = try await log.until { $0.filter { $0 == .ready }.count == 2 }
-    try await poll { server.messages(on: 1).count >= 4 }
+    try await poll { server.messages(on: 1).count >= 5 }
     let sent = server.messages(on: 1).dropFirst().compactMap { parse($0.text)?["toolResponse"] as? [String: Any] }
         .flatMap { ($0["functionResponses"] as? [[String: Any]]) ?? [] }
     #expect(sent.compactMap { $0["id"] as? String } == ["a1", "a2", "a3"])
-    #expect(sent.compactMap { ($0["response"] as? [String: Any])?["result"] as? String } == ["one", "two", "three"])
+    #expect(sent.compactMap { ($0["response"] as? [String: Any])?["result"] as? String } == ["one", "two", "Done; the result and the picture follow."])
     #expect(sent[0]["parts"] == nil)
     #expect(sent[1]["parts"] == nil)
-    let parts = try #require(sent[2]["parts"] as? [[String: Any]])
-    let inline = try #require(parts.first?["inlineData"] as? [String: Any])
-    #expect(inline["data"] as? String == newPicture.base64EncodedString())
+    #expect(sent[2]["parts"] == nil)
+    #expect(server.messages(on: 1).count == 5)
+    try checkPictureTurn(server.messages(on: 1)[4].text, result: "three", picture: newPicture)
 
     await talk.close()
     try await waitDone(log)
@@ -1176,11 +1222,10 @@ private func httpRefusal(_ status: Int) async throws -> String {
         .flatMap { ($0["functionResponses"] as? [[String: Any]]) ?? [] }
     #expect(sent.count == 1)
     #expect(sent.first?["id"] as? String == "p1")
-    #expect((sent.first?["response"] as? [String: Any])?["result"] as? String == "Look at this.")
-    let parts = try #require(sent.first?["parts"] as? [[String: Any]])
-    let inline = try #require(parts.first?["inlineData"] as? [String: Any])
-    #expect(inline["mimeType"] as? String == "image/jpeg")
-    #expect(inline["data"] as? String == picture.base64EncodedString())
+    #expect((sent.first?["response"] as? [String: Any])?["result"] as? String == "Done; the result and the picture follow.")
+    #expect(sent.first?["parts"] == nil)
+    try await poll { server.messages(on: 1).count >= 3 }
+    try checkPictureTurn(server.messages(on: 1)[2].text, result: "Look at this.", picture: picture)
     #expect(server.messages(on: 0).count == 1)
 
     await talk.close()
@@ -1213,17 +1258,17 @@ private func httpRefusal(_ status: Int) async throws -> String {
     #expect((setup["sessionResumption"] as? [String: Any])?["handle"] as? String == "h-order")
     server.send(#"{"setupComplete":{}}"#, to: 1)
     _ = try await log.until { $0.filter { $0 == .ready }.count == 2 }
-    try await poll { server.messages(on: 1).count >= 4 }
+    try await poll { server.messages(on: 1).count >= 5 }
     let sent = server.messages(on: 1).dropFirst().map(\.text)
-    #expect(sent.count == 3)
+    #expect(sent.count == 4)
     #expect(parse(sent[0])?["realtimeInput"] != nil)
     #expect((((parse(sent[0])?["realtimeInput"] as? [String: Any])?["text"]) as? String) == "[From the app, not the owner] one")
     let response = try #require(((parse(sent[1])?["toolResponse"] as? [String: Any])?["functionResponses"] as? [[String: Any]])?.first)
     #expect(response["id"] as? String == "a1")
-    #expect((response["response"] as? [String: Any])?["result"] as? String == "Stepped.")
-    let parts = try #require(response["parts"] as? [[String: Any]])
-    #expect((parts.first?["inlineData"] as? [String: Any])?["data"] as? String == Data([7, 8]).base64EncodedString())
-    #expect((((parse(sent[2])?["realtimeInput"] as? [String: Any])?["text"]) as? String) == "[From the app, not the owner] two")
+    #expect((response["response"] as? [String: Any])?["result"] as? String == "Done; the result and the picture follow.")
+    #expect(response["parts"] == nil)
+    try checkPictureTurn(sent[2], result: "Stepped.", picture: Data([7, 8]))
+    #expect((((parse(sent[3])?["realtimeInput"] as? [String: Any])?["text"]) as? String) == "[From the app, not the owner] two")
 
     await talk.close()
     try await waitDone(log)
@@ -1288,4 +1333,169 @@ private func httpRefusal(_ status: Int) async throws -> String {
     await talk.close()
     try await waitDone(log)
     #expect(await log.failure == nil)
+}
+
+@Suite struct LiveAnswerTests {
+    @Test func onlyGeminiFourUsesFasterSpeechDetection() throws {
+        for model in [LiveWire.model, "gemini-4-live", "models/gemini-3-live"] {
+            let data = LiveWire.setup(instructions: "", tools: [], model: model)
+            let setup = try #require(parse(String(decoding: data, as: UTF8.self))?["setup"] as? [String: Any])
+            if model.contains("3-live") {
+                #expect(setup["realtimeInputConfig"] == nil)
+                continue
+            }
+            let config = try #require(setup["realtimeInputConfig"] as? [String: Any])
+            let detection = try #require(config["automaticActivityDetection"] as? [String: Any])
+            #expect(detection["startOfSpeechSensitivity"] as? String == "START_SENSITIVITY_HIGH")
+            #expect(detection["prefixPaddingMs"] as? Int == 300)
+            #expect(detection["silenceDurationMs"] as? Int == 500)
+        }
+    }
+
+    @Test func generationStartsAndEndsWithoutWaitingForTurnComplete() throws {
+        func generating(_ json: String) throws -> Bool? { try LiveWire.read(Data(json.utf8)).generating }
+        #expect(try generating(#"{"serverContent":{"inputTranscription":{"text":"hello"}}}"#) == nil)
+        #expect(try generating(#"{"serverContent":{"modelTurn":{"parts":[]}}}"#) == true)
+        #expect(try generating(#"{"serverContent":{"outputTranscription":{"text":"hello"}}}"#) == true)
+        #expect(try generating(#"{"toolCall":{"functionCalls":[{"id":"1","name":"act"}]}}"#) == true)
+        #expect(try generating(#"{"serverContent":{"generationComplete":true}}"#) == false)
+        #expect(try generating(#"{"serverContent":{"turnComplete":true}}"#) == false)
+        #expect(try generating(#"{"serverContent":{"interrupted":true}}"#) == false)
+    }
+
+    @Test func pictureInterruptionPreservesAudioButTheOwnerCanStillInterrupt() throws {
+        var box = LiveTalk.Outbox()
+        let audio = try LiveWire.read(Data(#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm","data":"AQID"}}]}}}"#.utf8))
+        let interruption = try LiveWire.read(Data(#"{"serverContent":{"interrupted":true,"turnComplete":true}}"#.utf8))
+        _ = box.receive(audio, at: .now)
+        box.sendingPicture()
+        let ended = box.receive(interruption, at: .now)
+        #expect(ended == [.turnDone])
+        _ = box.receive(audio, at: .now)
+        box.sendingPicture()
+        box.ownerUntil = .now + .seconds(1)
+        let stopped = box.receive(interruption, at: .now)
+        #expect(stopped == [.interrupted, .turnDone])
+    }
+
+    @Test func modelTextCountsAsWordsWithoutReadingPrivateThoughts() throws {
+        let data = Data(#"{"serverContent":{"modelTurn":{"parts":[{"thought":true,"text":"thinking"},{"text":"Done"}]},"turnComplete":true}}"#.utf8)
+        let frame = try LiveWire.read(data)
+        #expect(frame.events == [.said("Done"), .turnDone])
+    }
+
+    @Test func onlyPairsWaitForGenerationAndNeverPastTheirDeadline() throws {
+        let now = ContinuousClock.now
+        var box = LiveTalk.Outbox()
+        box.generating = true
+        box.speaking = true
+        box.items = [
+            .response(id: "a", name: "act", result: "one", when: "WHEN_IDLE", picture: Data([1]), now: now),
+            .init(data: Data([2]), reliable: false),
+            .response(id: "b", name: "plan", result: "two", when: "SILENT"),
+        ]
+        let sound = box.takeNext(at: now)
+        #expect(sound?.data == Data([2]))
+        let text = box.takeNext(at: now)
+        #expect(text?.answer?.id == "b")
+        let held = box.takeNext(at: now + .milliseconds(1499))
+        #expect(held == nil)
+        #expect(box.nextWake(at: now) == now + .milliseconds(1500))
+        let sent = box.takeNext(at: now + .milliseconds(1500))
+        let pair = try #require(sent)
+        #expect(pair.answer?.id == "a" && pair.followUp != nil)
+        box.items = [pair]
+        box.generating = false
+        box.ownerUntil = now + .seconds(2)
+        let speaking = box.takeNext(at: now + .milliseconds(1600))
+        #expect(speaking == nil)
+        box.ownerUntil = nil
+        let released = box.takeNext(at: now + .milliseconds(10))
+        #expect(released?.followUp == pair.followUp)
+    }
+
+    @Test func aCallWithoutWordsHoldsNoAnswer() throws {
+        let now = ContinuousClock.now
+        var box = LiveTalk.Outbox()
+        func frame(_ json: String) throws -> LiveWire.Frame { try LiveWire.read(Data(json.utf8)) }
+        let call = try frame(#"{"toolCall":{"functionCalls":[{"id":"a","name":"act"}]}}"#)
+        func pair() -> LiveTalk.Outbound { .response(id: "a", name: "act", result: "one", when: "WHEN_IDLE", picture: Data([1]), now: now) }
+        _ = box.receive(call, at: now)
+        box.items = [pair()]
+        #expect(box.generating && box.nextWake(at: now) == nil)
+        let sent = box.takeNext(at: now)
+        #expect(sent?.followUp != nil)
+        // While she speaks the picture still waits, or it would cut her off.
+        _ = box.receive(try frame(#"{"serverContent":{"outputTranscription":{"text":"Opening it"}}}"#), at: now)
+        box.items = [pair()]
+        let held = box.takeNext(at: now)
+        #expect(held == nil)
+        _ = box.receive(try frame(#"{"serverContent":{"generationComplete":true}}"#), at: now)
+        let after = box.takeNext(at: now)
+        #expect(after != nil)
+    }
+
+    @Test func aNoisyRoomCannotHoldAnAnswerForEver() throws {
+        let now = ContinuousClock.now
+        var box = LiveTalk.Outbox()
+        box.items = [.response(id: "a", name: "act", result: "one", when: "WHEN_IDLE", picture: Data([1]), now: now)]
+        box.ownerUntil = now + .seconds(60)
+        let held = box.takeNext(at: now + .milliseconds(5900))
+        #expect(held == nil)
+        #expect(box.nextWake(at: now) == now + .milliseconds(6000))
+        let sent = box.takeNext(at: now + .milliseconds(6000))
+        #expect(sent?.answer?.id == "a")
+    }
+
+    @Test func aResponseThatWentOutIsNotSentAgainWithItsTurn() throws {
+        var box = LiveTalk.Outbox()
+        let pair = LiveTalk.Outbound.response(id: "a", name: "act", result: "one", when: "WHEN_IDLE", picture: Data([1]))
+        let turn = try #require(pair.followUp)
+        box.sending = pair.onlyTurn(turn)
+        box.keepUnsent()
+        #expect(box.waiting.map(\.data) == [turn])
+        #expect(box.waiting.first?.followUp == nil && box.waiting.first?.answer?.id == "a")
+    }
+
+    @Test func replayedActRunsOnlyOnceOnAResumedLine() throws {
+        var box = LiveTalk.Outbox()
+        let frame = try LiveWire.read(Data(#"{"toolCall":{"functionCalls":[{"id":"a","name":"act"}]}}"#.utf8))
+        let first = box.receive(frame, at: .now)
+        box.keepUnsent()
+        let replay = box.receive(frame, at: .now)
+        #expect(first == [.call(id: "a", name: "act", arguments: [:])])
+        #expect(replay.isEmpty)
+        box.dropAnswers(["a"])
+        let requestedAgain = box.receive(frame, at: .now)
+        #expect(requestedAgain == first)
+        var orphaned: Set<String> = []
+        box.orphanOldCalls(&orphaned)
+        #expect(orphaned == ["a"])
+        let fresh = box.receive(frame, at: .now)
+        #expect(fresh == first)
+    }
+
+    @Test func replayAndCancellationKeepBothHalvesTogether() throws {
+        var box = LiveTalk.Outbox()
+        box.sending = .response(id: "a", name: "act", result: "first", when: "INTERRUPT", picture: Data([1]))
+        box.items = [
+            .init(data: Data([0]), reliable: false),
+            .response(id: "b", name: "act", result: "second", when: "WHEN_IDLE", picture: Data([2]), closeUp: Data([3])),
+        ]
+        box.keepUnsent()
+        #expect(box.waiting.count == 2)
+        #expect(box.waiting.first?.data == LiveWire.answer(id: "a", name: "act", result: "first", when: "INTERRUPT"))
+        #expect(box.waiting.first?.followUp == nil)
+        #expect(box.waiting.last?.followUp == LiveWire.resultTurn(result: "second", when: "WHEN_IDLE", picture: Data([2]), closeUp: Data([3])))
+        var orphaned: Set<String> = ["b"]
+        box.orphanOldCalls(&orphaned)
+        #expect(box.waiting.last?.data == LiveWire.text("[From the app, not the owner] act: second"))
+        #expect(box.waiting.last?.followUp == nil)
+        let pair = LiveTalk.Outbound.response(id: "c", name: "act", result: "third", when: "SILENT", picture: Data([1]))
+        box.items.append(pair)
+        box.waiting.append(pair)
+        box.sending = pair
+        box.dropAnswers(["c"])
+        #expect(box.items.isEmpty && box.sending == nil && box.waiting.count == 2)
+    }
 }

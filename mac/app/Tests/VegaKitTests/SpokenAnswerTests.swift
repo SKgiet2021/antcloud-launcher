@@ -50,7 +50,7 @@ let spokenAnswerExamples: [Example] = [
     Example("sure, go for it", .yes),
     Example("yeah mate go ahead and delete it", .yes),
     Example("Yes, please, delete it.", .yes),
-    Example("go ahead and delete it", asked: "Shall I close the window?", .yes),
+    Example("go ahead and delete it", asked: "Shall I close the window?", .unclear),
     Example("yes do it now for me right away", .yes),
     Example("yes please do it now for me right away", .yes),
 
@@ -315,4 +315,116 @@ func talkInTheRoomThatBeginsLikeAYesIsNone(_ heard: String) {
 @Test(arguments: ["yes", "yes delete it", "ok delete the file", "great, go ahead", "haan delete kar do", "ja lösch die Datei", "yeah sure do it now", "haan bhai kar do"])
 func aYesAboutTheQuestionIsAYes(_ heard: String) {
     #expect(SpokenAnswer.read(heard, asked: "Shall I delete the file poem.txt?", money: false) == .yes)
+}
+
+
+@Test func anAnswerNamingAnotherActionIsAskedAgain() {
+    #expect(SpokenAnswer.read("yes, close it", asked: "Shall I delete it?", money: false) == .unclear)
+    #expect(SpokenAnswer.read("yes, delete it", asked: "Shall I close it?", money: false) == .unclear)
+    #expect(SpokenAnswer.read("yes, send it", asked: "Shall I save it?", money: false) == .unclear)
+    #expect(SpokenAnswer.read("yes, open it", asked: "Shall I move it?", money: false) == .unclear)
+    #expect(SpokenAnswer.read("yes, rename it", asked: "Shall I delete it?", money: false) == .unclear)
+    #expect(SpokenAnswer.read("yes, restart it", asked: "Shall I close it?", money: false) == .unclear)
+    #expect(SpokenAnswer.read("yes, install it", asked: "Shall I open it?", money: false) == .unclear)
+    #expect(SpokenAnswer.read("yes, buy it", asked: "Shall I delete it?", money: false) == .unclear)
+}
+
+@Test func theSameActionInAnotherLanguageIsAYes() {
+    #expect(SpokenAnswer.read("yes, delete it", asked: "Soll ich es löschen?", money: false) == .yes)
+    #expect(SpokenAnswer.read("ja, löschen", asked: "Shall I delete it?", money: false) == .yes)
+    #expect(SpokenAnswer.read("oui, ferme-le", asked: "Shall I close it?", money: false) == .yes)
+    #expect(SpokenAnswer.read("sí, bórralo", asked: "Should I delete it?", money: false) == .yes)
+}
+
+@Test func plainYesToAnyActionStaysAYes() {
+    #expect(SpokenAnswer.read("yes", asked: "Shall I delete it?", money: false) == .yes)
+    #expect(SpokenAnswer.read("go ahead", asked: "Shall I close it?", money: false) == .yes)
+    #expect(SpokenAnswer.read("do it", asked: "Shall I send it?", money: false) == .yes)
+    #expect(SpokenAnswer.read("yes, delete it", asked: "Shall I delete it?", money: false) == .yes)
+    #expect(SpokenAnswer.read("yes, kharid lo", asked: "Should I buy it?", money: true) == .yes)
+}
+
+@Test func aYesToSavingIsNoYesToThrowingChangesAway() {
+    let asked = "Click Don't Save. This can delete something."
+    #expect(SpokenAnswer.read("yes, save it", asked: asked, money: false) != .yes)
+    #expect(SpokenAnswer.read("yes, save it", asked: "Press n. This throws away changes that are not saved.", money: false) != .yes)
+    #expect(SpokenAnswer.read("yes, go ahead", asked: asked, money: false) == .yes)
+    #expect(SpokenAnswer.read("yes, throw it away", asked: asked, money: false) == .yes)
+}
+
+@Test func aQuestionWithoutAKnownActionTakesAnOrdinaryYes() {
+    #expect(SpokenAnswer.read("yes, open it", asked: "Click Run anyway. Windows warns about this program.", money: false) == .yes)
+}
+
+@Test func fileAndFolderNamesInTheQuestionAreNoActionWords() {
+    let asked = "Move Save list.txt from Downloads to the Recycle Bin. This can delete something."
+    let names = ["Save list.txt", "Downloads"]
+    #expect(SpokenAnswer.read("yes, save it", asked: asked, money: false, names: names) == .unclear)
+    #expect(SpokenAnswer.read("yes, delete it", asked: asked, money: false, names: names) == .yes)
+    #expect(SpokenAnswer.read("yes, move it", asked: asked, money: false, names: names) == .yes)
+    // A button label is the action itself, and stays in.
+    #expect(SpokenAnswer.read("yes, save it", asked: "Click Save. This can delete something.", money: false) == .yes)
+}
+
+@Test func aVerbOfAnotherQuestionPaysNothing() {
+    for heard in ["yes, start it", "yes, add it", "yes, send it", "yes"] {
+        #expect(SpokenAnswer.read(heard, asked: "Click Buy now. This can cost money.", money: true) == .unclear, "\(heard)")
+    }
+    #expect(SpokenAnswer.read("yes, buy it", asked: "Click Send. This sends something in your name.", money: false) == .unclear)
+}
+
+@Test func guardMoneyPhrasesAreKnownToSpokenAnswer() {
+    let cases: [(heard: String, asked: String)] = [
+        ("yes, send money", "Click Send money. This can cost money."),
+        ("yes, send it", "Click Send money. This can cost money."),
+        ("yes, send funds", "Click Send funds. This can cost money."),
+        ("yes, transfer money", "Click Transfer money. This can cost money."),
+        ("yes, transfer funds", "Click Transfer funds. This can cost money."),
+        ("yes, transfer it", "Click Transfer funds. This can cost money."),
+        ("yes, add funds", "Click Add funds. This can cost money."),
+        ("yes, add it", "Click Add funds. This can cost money."),
+        ("yes, top up", "Click Top up. This can cost money."),
+        ("yes, topup", "Click Top-up. This can cost money."),
+        ("yes, recharge", "Click Recharge. This can cost money."),
+        ("yes, start subscription", "Click Start subscription. This can cost money."),
+        ("yes, start it", "Click Start your subscription. This can cost money."),
+        ("yes, start a membership", "Click Start a membership. This can cost money."),
+        ("yes, renew it", "Click Renew your subscription. This can cost money."),
+        ("yes, renew membership", "Click Renew membership. This can cost money."),
+        ("yes, renew your subscription", "Click Renew subscription. This can cost money."),
+    ]
+    for one in cases {
+        #expect(SpokenAnswer.read(one.heard, asked: one.asked, money: true) == .yes, "\(one.heard)")
+    }
+    // A bare yes stays too little for paying.
+    for asked in ["Click Send money. This can cost money.", "Click Start subscription. This can cost money.",
+                  "Click Renew your subscription. This can cost money."] {
+        #expect(SpokenAnswer.read("yes", asked: asked, money: true) == .unclear, "\(asked)")
+        #expect(SpokenAnswer.read("yes, please", asked: asked, money: true) == .unclear, "\(asked)")
+    }
+}
+
+
+// MARK: Refusing the way, asking for the action another way
+
+@Test func refusingTheWayAndAskingForTheSameActionAnotherWayIsNotANo() {
+    let asked = "Press Alt+F4 once. This closes a window."
+    let examples = [
+        "Don't close it with Alt+F4, close it with the mouse",
+        "Nicht mit Alt+F4, schließ es mit der Maus",
+        "Schließ es nicht mit Alt+F4, schließ es mit der Maus",
+        "Alt+F4 se band mat karo, mouse se band karo",
+        "Alt+F4 से बंद मत करो, माउस से बंद करो",
+    ]
+    for heard in examples {
+        #expect(SpokenAnswer.read(heard, asked: asked, money: false) == .otherWay, "\(heard)")
+    }
+}
+
+@Test func aPlainNoAndAnythingUnclearStayANo() {
+    let asked = "Press Alt+F4 once. This closes a window."
+    for heard in ["no, don't close it", "no", "Don't close it with Alt+F4", "Don't close it with Alt+F4, don't close it",
+                  "Don't close it with Alt+F4, maybe later", "no, close it"] {
+        #expect(SpokenAnswer.read(heard, asked: asked, money: false) == .no, "\(heard)")
+    }
 }

@@ -5,11 +5,14 @@ import { FakeBridge } from "./fakeBridge";
 
 /** A host that answers session.start only when the test says so. */
 class SlowStartBridge extends FakeBridge {
-  answer: () => void = () => {};
+  private answers: Array<() => void> = [];
+  answer = () => {
+    this.answers.shift()?.();
+  };
   override async invoke<T = unknown>(method: string, payload?: unknown): Promise<T> {
     if (method === BridgeMethods.sessionStart) {
       this.invokes.push({ method, payload });
-      await new Promise<void>((resolve) => (this.answer = resolve));
+      await new Promise<void>((resolve) => this.answers.push(resolve));
       return { ok: true } as T;
     }
     return super.invoke<T>(method, payload);
@@ -45,6 +48,17 @@ afterEach(() => {
 });
 
 describe("starting a PC", () => {
+  it("identifies the pending start when Cancel is pressed", async () => {
+    snap("Idle");
+    const pending = start();
+    await controller.stop();
+    const { startId } = bridge.invoked(BridgeMethods.sessionStart)[0].payload as { startId: string };
+    expect(startId).toBeTruthy();
+    expect(bridge.invoked(BridgeMethods.sessionStop)[0].payload).toEqual({ startId });
+    bridge.answer();
+    await pending;
+  });
+
   it("asks the host once, however often it is pressed", async () => {
     snap("Idle");
     const first = start();
@@ -73,6 +87,45 @@ describe("starting a PC", () => {
     expect(controller.state.cooldownSecLeft).toBeNull();
     bridge.answer();
     await pending;
+  });
+
+  it("keeps the same cancellable attempt while the last session closes", async () => {
+    snap("Idle");
+    const pending = start();
+    const { startId } = bridge.lastPayload<{ startId: string }>(BridgeMethods.sessionStart)!;
+    snap("Cooldown");
+    expect(controller.state.snapshot.startWaits).toBe(true);
+    expect(controller.sessionId).toBe(startId);
+    snap("Cooldown");
+    expect(controller.sessionId).toBe(startId);
+    await controller.stop();
+    expect(bridge.lastPayload(BridgeMethods.sessionStop)).toEqual({ startId });
+    bridge.answer();
+    await pending;
+    expect(controller.sessionId).toBeUndefined();
+  });
+
+  it("lets go of a cancelled start so the next one sends its own id", async () => {
+    snap("Idle");
+    const first = start();
+    const firstId = bridge.lastPayload<{ startId: string }>(BridgeMethods.sessionStart)!.startId;
+    await controller.stop();
+    const second = start();
+    expect(bridge.invoked(BridgeMethods.sessionStart)).toHaveLength(2);
+    const secondId = bridge.lastPayload<{ startId: string }>(BridgeMethods.sessionStart)!.startId;
+    expect(secondId).not.toBe(firstId);
+
+    snap("Cooldown");
+    expect(controller.sessionId).toBe(secondId);
+    bridge.answer();
+    await first;
+    // The old start ending must not touch the new one.
+    expect(controller.sessionId).toBe(secondId);
+    expect(controller.state.snapshot.startWaits).toBe(true);
+    await controller.stop();
+    expect(bridge.lastPayload(BridgeMethods.sessionStop)).toEqual({ startId: secondId });
+    bridge.answer();
+    await second;
   });
 
   it("is a normal cooldown again after the waiting start was called off", async () => {

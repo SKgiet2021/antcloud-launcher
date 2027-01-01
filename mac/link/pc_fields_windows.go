@@ -4,7 +4,6 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"os"
 	"runtime"
 	"time"
@@ -80,11 +79,7 @@ func fieldsHelperMain() int {
 			res.Res, aerr = runFieldAction(fieldWindows{}, req, time.Now().Add(pcFieldsRead))
 			return aerr
 		})
-		if errors.Is(err, errPCSlow) {
-			res.Slow = true
-		} else if err != nil {
-			res.Failed = true
-		}
+		markFieldsResult(&res, err)
 	}
 	out, jerr := json.Marshal(res)
 	if jerr != nil {

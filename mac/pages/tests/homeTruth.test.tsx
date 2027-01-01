@@ -44,6 +44,7 @@ import { goStart } from "@/lib/nova/sessionActions";
 import { ERRORS } from "@/lib/nova/errors";
 import { HistoryScreen } from "@/components/nova/screens/HistoryScreen";
 import { CooldownScreen } from "@/components/nova/screens/CooldownScreen";
+import { STOP_NOT_SENT } from "@/lib/nova/failureText";
 
 const plan = {
   planName: "Pro",
@@ -147,6 +148,21 @@ afterEach(() => {
   container?.remove();
   root = null;
   container = null;
+});
+
+describe("home while the stream opens", () => {
+  it("says the PC is on, and never that it is off", async () => {
+    h.state = makeState({ snapshot: { state: "Connecting", keepAliveEnabled: false, reconnectOffered: false } });
+    await render(
+      <MemoryRouter>
+        <DashboardScreen />
+      </MemoryRouter>,
+    );
+    const text = container!.textContent ?? "";
+    expect(text).toContain("Your PC is on, the stream is opening");
+    expect(text).not.toMatch(/PC is off/i);
+    expect(container!.querySelector('a[href="/launch"]')).toBeTruthy();
+  });
 });
 
 describe("leave choice replaces the keep-alive switch", () => {
@@ -543,5 +559,48 @@ describe("data usage and history report metered data honestly", () => {
     h.state = makeState({ ...empty, plan: null });
     await rerender(page());
     expect(container!.textContent).not.toContain("No plan yet");
+  });
+});
+
+describe("a stop that did not reach the server", () => {
+  it("says so on Home and in its labels", async () => {
+    h.state = makeState({
+      snapshot: { state: "Cooldown", keepAliveEnabled: false, error: "stopNotSent" },
+      cooldownSecLeft: 60,
+    });
+    await render(
+      <MemoryRouter>
+        <DashboardScreen />
+      </MemoryRouter>,
+    );
+    expect(container!.querySelector(".fg-status")?.textContent).toBe(STOP_NOT_SENT);
+    expect(container!.textContent).toContain("May still be on");
+    expect(container!.textContent).not.toContain("Stop not sent");
+  });
+
+  it("shows the normal off view on Cooldown once the countdown is over", async () => {
+    const page = () => (
+      <MemoryRouter>
+        <CooldownScreen />
+      </MemoryRouter>
+    );
+    h.state = makeState({
+      snapshot: { state: "Cooldown", keepAliveEnabled: false, error: "stopNotSent" },
+      cooldownSecLeft: 60,
+    });
+    await render(page());
+    expect(container!.querySelector(".flow-title")?.textContent).toBe("Your PC may still be on");
+    expect(container!.querySelector(".cool-note")?.textContent).toBe(STOP_NOT_SENT);
+
+    h.state = makeState({
+      snapshot: { state: "Idle", keepAliveEnabled: false, error: "stopNotSent" },
+      cooldownSecLeft: 0,
+    });
+    await rerender(page());
+    expect(container!.querySelector(".flow-title")?.textContent).toBe("Your PC is off");
+    expect(container!.querySelector(".cool-note")?.textContent).toBe(
+      "It saves your disk first. This takes about 90 seconds, then you can start it again.",
+    );
+    expect(container!.textContent).not.toContain(STOP_NOT_SENT);
   });
 });

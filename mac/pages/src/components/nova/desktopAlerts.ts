@@ -220,12 +220,14 @@ export function desktopAlertKindsBetween(
   }
 
   // A stream the user hides has no failure, and a PC they stop goes to Cooldown:
-  // Idle straight after a session means it ended without them.
+  // Idle straight after a session means it ended without them. Once a failure
+  // was announced, the end of the kept PC is not news a second time.
   const live = previous.state === "Streaming" || previous.state === "KeepAlive";
   if (
     (previous.state === "Streaming" &&
       (current.state === "Error" || current.state === "Ready")) ||
-    (live && current.state === "Idle") ||
+    (previous.state === "KeepAlive" && current.state === "Error" && !previous.streamFailure) ||
+    (live && current.state === "Idle" && !previous.streamFailure) ||
     (current.state === "KeepAlive" && !previous.streamFailure && !!current.streamFailure)
   ) {
     kinds.push("lost");

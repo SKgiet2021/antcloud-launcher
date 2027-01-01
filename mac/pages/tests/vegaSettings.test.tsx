@@ -31,9 +31,11 @@ import { SettingsScreen } from "@/components/nova/screens/SettingsScreen";
 import { ModelSymbols } from "@/components/nova/ModelSymbols";
 import {
   defaultVegaSettings,
+  useVega,
   vegaAsk,
   vegaGet,
   vegaSet,
+  type VegaApi,
 } from "@/lib/nova/vega";
 
 const dialogPrototype = (window.HTMLDialogElement ?? window.HTMLElement).prototype as {
@@ -546,6 +548,72 @@ describe("Settings → Vega", () => {
     expect(state.settings.brain).toEqual({ service: "", model: "" });
   });
 
+  it("keeps an Other key only for the same origin while editing the Base URL", async () => {
+    await openVega();
+    await click(buttonBy("Add a service"));
+    await click(optionByText("Service to add", "Other"));
+    await type("Name", "My service");
+    await type("Base URL", "https://a.example/v1");
+    const secret = "sk-only-for-a-12345";
+    const key = await type("Key", secret);
+    await type("Base URL", "https://A.EXAMPLE:443/v2/");
+    expect(key.value).toBe(secret);
+
+    await type("Base URL", "https://b.example/v1");
+    expect(key.value).toBe("");
+    await click(buttonBy("Add"), 150);
+    expect(JSON.stringify(calls)).not.toContain(secret);
+  });
+
+  it("keeps an Other key entered before the address, until that address changes", async () => {
+    await openVega();
+    await click(buttonBy("Add a service"));
+    await click(optionByText("Service to add", "Other"));
+    const key = await type("Key", "sk-typed-first-12345");
+    for (const part of ["https://", "https://a.ex", "https://a.example/v1"]) await type("Base URL", part);
+    expect(key.value).toBe("sk-typed-first-12345");
+    await act(async () => {
+      const address = document.querySelector<HTMLInputElement>('[aria-label="Base URL"]')!;
+      address.focus();
+      address.blur();
+    });
+    await type("Base URL", "https://b.example/v1");
+    expect(key.value).toBe("");
+  });
+
+  it("forgets an Other key entered first when a pasted address is replaced by another", async () => {
+    await openVega();
+    await click(buttonBy("Add a service"));
+    await click(optionByText("Service to add", "Other"));
+    const key = await type("Key", "sk-typed-first-12345");
+    await type("Base URL", "https://a.example/v1");
+    expect(key.value).toBe("sk-typed-first-12345");
+    await type("Base URL", "https://b.example/v1");
+    expect(key.value).toBe("");
+  });
+
+  it("clears an Other key on a port, scheme or incomplete address change", async () => {
+    await openVega();
+    await click(buttonBy("Add a service"));
+    await click(optionByText("Service to add", "Other"));
+    for (const next of ["https://localhost:8443/v1", "http://localhost/v1", "https://"]) {
+      await type("Base URL", "https://localhost/v1");
+      const key = await type("Key", "sk-only-for-https-12345");
+      await type("Base URL", next);
+      expect(key.value).toBe("");
+    }
+  });
+
+  it("forgets a typed key when another service is chosen", async () => {
+    await openVega();
+    await click(buttonBy("Add a service"));
+    await type("Key", "sk-only-for-openai");
+    await click(optionByText("Service to add", "Anthropic"));
+    expect(document.querySelector<HTMLInputElement>('input[aria-label="Key"]')?.value).toBe("");
+    await click(buttonBy("Add"), 150);
+    expect(JSON.stringify(calls)).not.toContain("sk-only-for-openai");
+  });
+
   it("replaces a key inline, fetches models again and clears the typed key at once", async () => {
     await openVega();
     await addPreset("Anthropic", "sk-wrong-key-12345");
@@ -568,6 +636,50 @@ describe("Settings → Vega", () => {
     expect(calls.filter((call) => call.method === "vega.models").length).toBe(before + 1);
     expect(calls.some((call) => call.method === "vega.setKey" && (call.payload as { key?: string }).key === secret)).toBe(true);
     expect(await host.invoke<{ models: VegaModel[] }>("vega.models", { service: (await hostState()).settings.services[0].id })).toBeTruthy();
+  });
+
+  it("closes the key row once the key is saved while its models still load", async () => {
+    await openVega();
+    await addPreset("Anthropic", "sk-wrong-key-12345");
+    overrides.set("vega.models", () => new Promise(() => {}));
+    await click(buttonBy("Replace key for Anthropic"));
+    const secret = "sk-new-secret-12345678";
+    await type("Key for Anthropic", secret);
+    await click(buttonBy("Save key for Anthropic"), 150);
+    await tick(60);
+    expect(maybeControlBy("Key for Anthropic")).toBeNull();
+    expect(text()).not.toContain("Saving…");
+    expect(text()).toContain("Saved in your Keychain");
+    expect(calls.some((call) => call.method === "vega.setKey" && (call.payload as { key?: string }).key === secret)).toBe(true);
+  });
+
+  it("reads the state again after two changes overlapped", async () => {
+    const added = await host.invoke<VegaState & { added: string }>("vega.addService", {
+      name: "OpenAI",
+      format: "openai",
+      address: OPENAI_ADDRESS,
+      key: "sk-overlap-key-12345",
+    });
+    const id = added.added;
+    await host.invoke("vega.removeKey", { service: id });
+    const api: { current: VegaApi | null } = { current: null };
+    function Probe() {
+      api.current = useVega();
+      return <span>{api.current.state?.keys[id] ? "key" : "no key"}</span>;
+    }
+    await render(<Probe />);
+    overrides.set("vega.setKey", async (payload) => {
+      await tick(120);
+      return host.invoke("vega.setKey", payload);
+    });
+
+    const saving = api.current!.setKey(id, "sk-overlap-key-67890");
+    await tick(10);
+    await api.current!.publish((settings) => ({ ...settings, everyStep: true }));
+    await saving;
+    await tick(80);
+    expect(api.current!.state?.keys[id]).toBe(true);
+    expect(api.current!.state?.settings.everyStep).toBe(true);
   });
 
   it("clears a test result as soon as the model it was about changes", async () => {
@@ -775,6 +887,20 @@ describe("Settings → Vega", () => {
     expect((await hostState()).settings.brain).toEqual({ service: anthropic.id, model: "my-own-model" });
     expect(text()).toContain("my-own-model");
     expect(text()).toContain("Not sure");
+  });
+
+  it("warns when the host ignores the request to stop watching live", async () => {
+    await openVega();
+    overrides.set("vega.set", hostState);
+    await click(controlBy("Watch the screen live"));
+    expect(setCalls().at(-1)).toEqual({ watchesLive: false });
+    expect(controlBy("Watch the screen live").getAttribute("aria-checked")).toBe("true");
+    expect(text()).toContain("Vega can still watch the screen during a talk.");
+
+    overrides.delete("vega.set");
+    await click(controlBy("Watch the screen live"));
+    expect((await hostState()).settings.watchesLive).toBe(false);
+    expect(text()).not.toContain("Vega can still watch the screen during a talk.");
   });
 
   it("lets two quick changes both survive, sends only the part changed and ignores an older answer", async () => {
@@ -1150,6 +1276,27 @@ describe("Settings → Vega", () => {
     await tick(60);
     expect(text()).toContain("The voice name was not saved.");
     expect(controlBy("Voice name").value).toBe("nova");
+  });
+
+  it("keeps letters typed while a field is being saved", async () => {
+    await openVega();
+    await addPreset("OpenAI", "sk-good-voice-12345");
+    await click(optionByText("Answers aloud", "A model"));
+    let finish: () => void = () => {};
+    overrides.set("vega.set", (payload) =>
+      new Promise((resolve) => {
+        finish = async () => resolve(await host.invoke<VegaState>("vega.set", payload));
+      }),
+    );
+    const input = controlBy("Voice name") as HTMLInputElement;
+    await type("Voice name", "nova");
+    await keyDown(input, "Enter");
+    await type("Voice name", "novax");
+    await act(async () => {
+      finish();
+      await tick(60);
+    });
+    expect(controlBy("Voice name").value).toBe("novax");
   });
 
   it("shows a web search save error even while web search is off", async () => {

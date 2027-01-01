@@ -447,17 +447,93 @@ public sealed class FileSendTests : IDisposable
         var path = WriteFile("draft.txt", "blue");
         var link = new FakeFileLink
         {
-            Upload = (name, _, _, _, _) =>
+            Upload = (_, _, _, _, _) =>
             {
                 File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5));
-                return Task.FromResult(new FileUploadResult(FileUploadOutcome.Sent, name));
+                return Task.FromResult(new FileUploadResult(FileUploadOutcome.Sent, "draft (2).txt"));
             }
         };
-        using var service = Create(link);
+        var notes = new ConcurrentQueue<string>();
+        using var service = Create(link, notes.Enqueue);
+        service.OnState(SessionState.Streaming);
+        service.Send([path]);
+        await Until(() => service.Current.Items[0].State == "failed");
+        var item = service.Current.Items[0];
+        Assert.Equal("changedSaved", item.Error);
+        Assert.Equal("draft (2).txt", item.SavedName);
+        Assert.Contains(notes, note =>
+            note == "draft.txt not sent: it changed while it was being sent. The copy on your PC may be incomplete. Send it again.");
+    }
+
+    [Fact]
+    public async Task A_file_that_changed_before_the_answer_still_keeps_its_own_words()
+    {
+        var path = WriteFile("draft.txt", "blue");
+        var link = new FakeFileLink
+        {
+            Upload = (_, _, _, _, _) =>
+            {
+                File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5));
+                return Task.FromException<FileUploadResult>(new IOException("lost"));
+            }
+        };
+        var notes = new ConcurrentQueue<string>();
+        using var service = Create(link, notes.Enqueue);
         service.OnState(SessionState.Streaming);
         service.Send([path]);
         await Until(() => service.Current.Items[0].State == "failed");
         Assert.Equal("changed", service.Current.Items[0].Error);
+        Assert.Null(service.Current.Items[0].SavedName);
+        Assert.Contains(notes, note => note == "draft.txt not sent: it changed while it was being sent. Send it again.");
+    }
+
+    [Theory]
+    [InlineData(5, "unconfirmed")]
+    [InlineData(3, "connection")]
+    public async Task Turning_the_PC_off_after_the_last_byte_does_not_claim_the_file_is_missing(long sent, string error)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var link = new FakeFileLink
+        {
+            Upload = async (_, _, _, progress, ct) =>
+            {
+                progress?.Report(sent);
+                entered.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                return new FileUploadResult(FileUploadOutcome.Sent);
+            }
+        };
+        using var service = Create(link);
+        service.OnState(SessionState.Streaming);
+        service.Send([WriteFile("a.txt", "hello")]);
+        await entered.Task;
+        service.OnState(SessionState.Idle);
+        await Until(() => service.Current.Items[0].State == "failed");
+        Assert.Equal(error, service.Current.Items[0].Error);
+    }
+
+    [Theory]
+    [InlineData(5, "unconfirmed", "a.txt not sent: the connection stopped at the end. Look in Downloads\\From Mac before you send it again.")]
+    [InlineData(3, "connection", "a.txt not sent: the connection stopped.")]
+    public async Task A_stalled_upload_after_the_last_byte_says_the_answer_is_missing(long sent, string error, string note)
+    {
+        var link = new FakeFileLink
+        {
+            Upload = async (_, _, _, progress, ct) =>
+            {
+                progress?.Report(sent);
+                await Task.Delay(Timeout.Infinite, ct);
+                return new FileUploadResult(FileUploadOutcome.Sent);
+            }
+        };
+        var notes = new ConcurrentQueue<string>();
+        using var service = Create(link, notes.Enqueue);
+        service.StallTimeout = TimeSpan.FromMilliseconds(80);
+        service.OnState(SessionState.Streaming);
+        service.Send([WriteFile("a.txt", "hello")]);
+        await Until(() => service.Current.Items[0].State == "failed", 2000);
+        Assert.Equal(error, service.Current.Items[0].Error);
+        Assert.Contains(notes, n => n == note);
     }
 
     [Fact]

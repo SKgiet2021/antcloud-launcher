@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// A problem with a sentence the person can read, on the page and in messages.
@@ -44,13 +45,30 @@ public struct VegaKeys: Sendable {
     public static let addressProblem = "The address must begin with https://"
     public static let keyProblem = "A key must be 8 to 512 characters long, with only letters, numbers and symbols, and no spaces."
     public static let idProblem = "A service id can only have lowercase letters, numbers and dashes."
+    static let didNotAnswer = "The Mac's keychain did not answer. Try again."
+
+    /// How long the security tool may run. Reading a key can show macOS's question to the owner.
+    struct Limits: Sendable {
+        var plain: Duration = .seconds(20)
+        var prompt: Duration = .seconds(90)
+    }
 
     public let service: String
     private let runner: Runner
 
     public init(service: String = VegaKeys.defaultService, runner: Runner? = nil) {
         self.service = service
-        self.runner = runner ?? VegaKeys.runSecurity
+        self.runner = runner ?? { arguments, input in
+            try await VegaKeys.runSecurity(arguments, input)
+        }
+    }
+
+    /// For tests: the tool and its time limits are replaceable.
+    init(service: String = VegaKeys.defaultService, tool: URL, limits: Limits = Limits()) {
+        self.service = service
+        self.runner = { arguments, input in
+            try await VegaKeys.runSecurity(arguments, input, tool: tool, limits: limits)
+        }
     }
 
     // MARK: Keys
@@ -135,8 +153,10 @@ public struct VegaKeys: Sendable {
             return try await runner(arguments, input)
         } catch let failure as VegaFailure {
             throw failure
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
-            throw VegaFailure("The Keychain did not answer. Try again.")
+            throw VegaFailure(Self.didNotAnswer)
         }
     }
 
@@ -149,36 +169,178 @@ public struct VegaKeys: Sendable {
             .replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
-    private static func runSecurity(_ arguments: [String], _ input: String?) async throws -> Outcome {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(with: Result { try runSecurityNow(arguments, input) })
-            }
-        }
+    /// Reading a key may show macOS's question to the owner; everything else gets the short limit.
+    static func timeLimit(for arguments: [String], _ limits: Limits = Limits()) -> Duration {
+        if arguments.first == "find-generic-password", arguments.contains("-w") { return limits.prompt }
+        return limits.plain
     }
 
-    private static func runSecurityNow(_ arguments: [String], _ input: String?) throws -> Outcome {
-        let tool = Process()
-        tool.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        tool.arguments = arguments
+    private static func runSecurity(_ arguments: [String], _ input: String?) async throws -> Outcome {
+        try await runSecurity(arguments, input, tool: URL(fileURLWithPath: "/usr/bin/security"), limits: Limits())
+    }
+
+    static func runSecurity(_ arguments: [String], _ input: String?, tool: URL, limits: Limits) async throws -> Outcome {
+        let process = Process()
+        process.executableURL = tool
+        process.arguments = arguments
         let outPipe = Pipe(), errPipe = Pipe()
-        tool.standardOutput = outPipe
-        tool.standardError = errPipe
-        if let input {
-            let inPipe = Pipe()
-            tool.standardInput = inPipe
-            try tool.run()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        var inPipe: Pipe?
+        if input != nil {
+            let pipe = Pipe()
+            process.standardInput = pipe
+            inPipe = pipe
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
+        let exit = ExitWaiter()
+        process.terminationHandler = { _ in exit.finish() }
+        let out = PipeReader(outPipe.fileHandleForReading)
+        let err = PipeReader(errPipe.fileHandleForReading)
+        let running = RunningTool(process)
+        try process.run()
+        // Close this side's writing ends so both readers see the end of the output.
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+        if let input, let inPipe {
             if let data = input.data(using: .utf8) {
                 try? inPipe.fileHandleForWriting.write(contentsOf: data)
             }
             try? inPipe.fileHandleForWriting.close()
-        } else {
-            tool.standardInput = FileHandle.nullDevice
-            try tool.run()
         }
-        let output = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let error = errPipe.fileHandleForReading.readDataToEndOfFile()
-        tool.waitUntilExit()
-        return Outcome(status: tool.terminationStatus, output: output, error: error)
+        if Task.isCancelled { running.stop() }
+        let limit = timeLimit(for: arguments, limits)
+        let timedOut = await withTaskCancellationHandler {
+            await withTaskGroup(of: Bool?.self) { group in
+                group.addTask {
+                    await exit.wait()
+                    return false
+                }
+                group.addTask {
+                    do { try await Task.sleep(for: limit) } catch { return nil }
+                    if Task.isCancelled { return nil }
+                    guard running.isRunning else { return false }
+                    running.stop()
+                    return true
+                }
+                var out: Bool?
+                for await result in group {
+                    guard let result else { continue }
+                    out = result
+                    group.cancelAll()
+                    break
+                }
+                return out ?? false
+            }
+        } onCancel: {
+            running.stop()
+        }
+        let output = await out.finish()
+        let error = await err.finish()
+        await exit.wait()
+        if Task.isCancelled { throw CancellationError() }
+        if timedOut { throw VegaFailure(didNotAnswer) }
+        return Outcome(status: process.terminationStatus, output: output, error: error)
+    }
+}
+
+/// Resumes once when the process ends.
+private final class ExitWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func finish() {
+        let resume: CheckedContinuation<Void, Never>? = lock.withLock {
+            guard !done else { return nil }
+            done = true
+            let waiter = self.waiter
+            self.waiter = nil
+            return waiter
+        }
+        resume?.resume()
+    }
+
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let ready: Bool = lock.withLock {
+                if done { return true }
+                waiter = continuation
+                return false
+            }
+            if ready { continuation.resume() }
+        }
+    }
+}
+
+/// Collects a pipe's output away from any thread of Swift's cooperative pool.
+private final class PipeReader: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var closed = false
+    private var waiter: CheckedContinuation<Data, Never>?
+
+    init(_ handle: FileHandle) {
+        handle.readabilityHandler = { [weak self] pipe in
+            let chunk = pipe.availableData
+            if chunk.isEmpty {
+                pipe.readabilityHandler = nil
+                self?.close()
+            } else {
+                self?.append(chunk)
+            }
+        }
+    }
+
+    private func append(_ chunk: Data) {
+        lock.withLock { if !closed { buffer.append(chunk) } }
+    }
+
+    private func close() {
+        let resume: CheckedContinuation<Data, Never>? = lock.withLock {
+            guard !closed else { return nil }
+            closed = true
+            let waiter = self.waiter
+            self.waiter = nil
+            return waiter
+        }
+        guard let resume else { return }
+        resume.resume(returning: lock.withLock { buffer })
+    }
+
+    func finish() async -> Data {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Data, Never>) in
+            let ready: Data? = lock.withLock {
+                if closed { return buffer }
+                waiter = continuation
+                return nil
+            }
+            if let ready { continuation.resume(returning: ready) }
+        }
+    }
+}
+
+/// Stops a running tool: a polite end first, then a hard one shortly after.
+private final class RunningTool: @unchecked Sendable {
+    private let process: Process
+    private let lock = NSLock()
+    private var stopped = false
+
+    init(_ process: Process) { self.process = process }
+
+    var isRunning: Bool { lock.withLock { process.isRunning } }
+
+    func stop() {
+        let pid: Int32? = lock.withLock {
+            guard !stopped, process.isRunning else { return nil }
+            stopped = true
+            return process.processIdentifier
+        }
+        guard let pid else { return }
+        process.terminate()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) { [self] in
+            if lock.withLock({ process.isRunning }) { kill(pid, SIGKILL) }
+        }
     }
 }

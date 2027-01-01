@@ -2,6 +2,8 @@ namespace AntcloudClone.Core.Models;
 
 public sealed record PlanSnapshot
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? AccountHash { get; init; }
     public string? AccountName { get; init; }
     public string? AccountLastName { get; init; }
     public string? AccountEmail { get; init; }

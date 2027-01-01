@@ -30,7 +30,7 @@ const BAR_W = 22;
 const WEEKDAY = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 function matchesFilter(r: SessionRecord, f: HistoryFilter): boolean {
-  if (f === "stream") return r.held === 0 && (r.ended === "you" || r.ended === "lost");
+  if (f === "stream") return r.held === 0 && r.ended !== "kept";
   if (f === "keep") return r.held > 0 || r.ended === "kept";
   if (f === "problems") return r.ended === "error" || r.ended === "plan" || r.ended === "reset" || r.ended === "lost";
   return true;
@@ -42,22 +42,70 @@ interface DayBucket {
   held: number;
 }
 
+const dayKey = (d: Date) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+
 /** Sum minutes by local day for the last 14 days, today included. */
-function buildDays(all: SessionRecord[], now: Date): DayBucket[] {
-  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+export function buildDays(all: SessionRecord[], now: Date): DayBucket[] {
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const d = now.getDate();
   const days: DayBucket[] = [];
   for (let i = DAYS - 1; i >= 0; i--) {
-    const d = new Date(startToday);
-    d.setDate(d.getDate() - i);
-    days.push({ date: d, minutes: 0, held: 0 });
+    days.push({ date: new Date(y, m, d - i), minutes: 0, held: 0 });
   }
+  const byDay = new Map(days.map((b, i) => [dayKey(b.date), i]));
+  const windowStart = days[0].date.getTime();
+  const nowMs = now.getTime();
+
+  // Splits [from, to) at local midnights and gives each day its exact share of `total`.
+  const spread = (from: number, to: number, total: number, field: "minutes" | "held") => {
+    if (to <= from || total <= 0) return;
+    const pieces: Array<{ i: number; ms: number }> = [];
+    let t = from;
+    while (t < to) {
+      const cur = new Date(t);
+      // Local midnight, so 23- and 25-hour days split where the clock says.
+      const next = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + 1).getTime();
+      const end = Math.min(to, next);
+      const i = byDay.get(dayKey(cur));
+      if (i !== undefined) pieces.push({ i, ms: end - t });
+      t = end;
+    }
+    let left = total;
+    for (let k = 0; k < pieces.length; k++) {
+      const part = k === pieces.length - 1 ? left : (pieces[k].ms / (to - from)) * total;
+      days[pieces[k].i][field] += part;
+      left -= part;
+    }
+  };
+
   for (const r of all) {
-    const dayStart = new Date(r.start.getFullYear(), r.start.getMonth(), r.start.getDate());
-    const offset = Math.round((startToday.getTime() - dayStart.getTime()) / 86_400_000);
-    if (offset < 0 || offset >= DAYS) continue;
-    const bucket = days[DAYS - 1 - offset];
-    bucket.minutes += r.minutes;
-    bucket.held += Math.min(r.held, r.minutes);
+    const start = r.start.getTime();
+    const end = start + r.minutes * 60_000;
+    const clippedEnd = Math.min(end, nowMs);
+    if (clippedEnd <= windowStart || start >= nowMs) continue;
+    const from = Math.max(start, windowStart);
+    const totalMs = clippedEnd - from;
+    // Full sessions keep their stored minute counts exactly; clipped ones scale.
+    const minutes = from === start && clippedEnd === end ? r.minutes : (r.minutes * totalMs) / Math.max(1, end - start);
+    spread(from, clippedEnd, minutes, "minutes");
+
+    const held = Math.min(r.held, r.minutes);
+    if (held <= 0) continue;
+    const spans = (r.heldSpans ?? [])
+      .map((span) => ({ from: Math.max(start, Date.parse(span.start)), to: Math.min(end, Date.parse(span.end)) }))
+      .filter((span) => span.to > span.from);
+    const heldMs = spans.reduce((sum, span) => sum + (span.to - span.from), 0);
+    if (!heldMs) {
+      // Older records only have the total. Give each day the same fraction.
+      spread(from, clippedEnd, minutes * held / r.minutes, "held");
+      continue;
+    }
+    for (const span of spans) {
+      const a = Math.max(from, span.from);
+      const b = Math.min(clippedEnd, span.to);
+      spread(a, b, held * (b - a) / heldMs, "held");
+    }
   }
   return days;
 }

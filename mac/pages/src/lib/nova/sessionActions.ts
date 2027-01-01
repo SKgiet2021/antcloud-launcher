@@ -38,9 +38,16 @@ function startLifecycle(action: () => Promise<void>): Promise<void> {
   return current;
 }
 
+/** A numbered place in the queue for a free PC. */
+export function inQueue(queuePosition: number | null | undefined): boolean {
+  return queuePosition != null && queuePosition > 0;
+}
+
 /** Before the PC is on there is nothing to save, only a start to call off. */
 function stopQuestion() {
-  const state = nova.state.snapshot?.state;
+  const snapshot = nova.state.snapshot;
+  const state = snapshot?.state;
+  const queued = inQueue(snapshot?.queuePosition);
   if (state !== "Starting" && state !== "Booting") {
     return {
       title: "Stop your PC now?",
@@ -50,7 +57,7 @@ function stopQuestion() {
   }
   return {
     title: "Cancel this start?",
-    body: state === "Starting" ? "Your PC isn't on yet." : "Your PC is still starting. It shuts down again.",
+    body: state === "Starting" || queued ? "Your PC isn't on yet." : "Your PC is still starting. It shuts down again.",
     confirmLabel: "Cancel start",
     cancelLabel: "Keep going",
   };
@@ -73,13 +80,14 @@ export function requestStop(options?: { ask?: boolean }): Promise<void> {
       return;
     }
     const before = nova.state.snapshot?.state;
+    const wasQueued = inQueue(nova.state.snapshot?.queuePosition);
     try {
       await nova.stop();
       // Only a start that was still waiting for a PC goes straight back to off.
       if (nova.state.snapshot?.state === "Idle") toast.ok("Stopped waiting");
       else {
         toast.ok(
-          before === "Starting" ? "Start cancelled" : "Your PC is shutting down",
+          before === "Starting" || wasQueued ? "Start cancelled" : "Your PC is shutting down",
           "You can start it again in about 90 seconds.",
         );
       }

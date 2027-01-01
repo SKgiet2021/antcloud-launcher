@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using AntcloudClone.Core.Contracts;
 using AntcloudClone.Host;
+using AntcloudClone.TestSupport;
 
 namespace AntcloudClone.Integration.Tests;
 
@@ -235,6 +236,30 @@ public sealed class ClipboardSyncTests
 
         Assert.Equal("after", await FakeAgentServer.ReadFrameAsync(stream, TimeSpan.FromSeconds(5)));
         Assert.Equal("Too much text to copy to your PC", Assert.Single(notes));
+    }
+
+    [Fact]
+    public async Task Text_too_long_for_the_first_copy_after_a_link_says_so_once()
+    {
+        await using var server = new FakeAgentServer();
+        var clipboard = new FakeClipboard();
+        clipboard.SetLocal(new string('x', 1_100_000));
+        var notes = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var log = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var sync = new ClipboardSync(
+            new StaticLocator("127.0.0.1"), clipboard, log: log.Enqueue, port: server.Port, note: notes.Enqueue);
+        sync.Start();
+
+        using (var first = await server.AcceptAsync(TimeSpan.FromSeconds(5)))
+        {
+            await Wait.UntilAsync(() => !notes.IsEmpty, 5000);
+        }
+
+        using var second = await server.AcceptAsync(TimeSpan.FromSeconds(15));
+        await Task.Delay(500);
+
+        Assert.Equal("Too much text to copy to your PC", Assert.Single(notes));
+        Assert.Contains(log, line => line.Contains("over 1 MB", StringComparison.Ordinal));
     }
 
     [Fact]

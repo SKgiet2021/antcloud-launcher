@@ -847,6 +847,12 @@ static void micBufferReady(void* context, AudioQueueRef queue, AudioQueueBufferR
     _micCursor = AudioTrackCursor();
     std::fill(_ring.begin(), _ring.end(), 0.0f);
 
+    // A busy encoder may have left pictures from before the pause.
+    for (QueuedPicture& item : _pending) {
+        CVPixelBufferRelease(item.buffer);
+    }
+    _pending.clear();
+
     // The picture may have changed while paused.
     CVPixelBufferRef latest = [self copyLatestPicture];
     if (latest != nullptr) {

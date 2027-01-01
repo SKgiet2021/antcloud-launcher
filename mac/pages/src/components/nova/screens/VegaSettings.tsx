@@ -45,6 +45,16 @@ type ErrorKey = "top" | "brain" | "hearing" | "speaking" | "live" | "search" | "
 type ResultKey = VegaJob | "search";
 type AddChoice = (typeof VEGA_PRESETS)[number]["id"] | "other";
 
+/** The server an address leads to, or "" while it is no address yet. */
+function serviceOrigin(address: string): string {
+  try {
+    const { protocol, origin } = new URL(address.trim());
+    return protocol === "https:" || protocol === "http:" ? origin : "";
+  } catch {
+    return "";
+  }
+}
+
 const AGENT_OPTIONS: ReadonlyArray<{ id: VegaAgent; title: string; description: string }> = [
   {
     id: "live",
@@ -259,7 +269,8 @@ function TextField({
       return;
     }
     const ok = await onCommit(next);
-    if (ok) setDraft(null);
+    // Letters typed while the save ran are a newer draft; keep them.
+    if (ok) setDraft((current) => (current === draft ? null : current));
   };
 
   return (
@@ -758,6 +769,7 @@ function VegaSettingsBody({ vega, state }: { vega: VegaApi; state: VegaState }) 
   const [addOpen, setAddOpen] = useState(false);
   const [addChoice, setAddChoice] = useState<AddChoice>("openai");
   const [addKey, setAddKey] = useState("");
+  const addKeyOrigin = useRef("");
   const [addLocalAddress, setAddLocalAddress] = useState(VEGA_PRESET_BY_ID.local.address);
   const [addOtherName, setAddOtherName] = useState("");
   const [addOtherAddress, setAddOtherAddress] = useState("");
@@ -894,7 +906,8 @@ function VegaSettingsBody({ vega, state }: { vega: VegaApi; state: VegaState }) 
   const chooseAdd = (choice: AddChoice) => {
     setAddChoice(choice);
     setAddError(null);
-    if (choice === "local") setAddKey("");
+    // A key belongs to the service it was typed for: it must never be saved for another one.
+    if (choice !== addChoice) setAddKey("");
   };
 
   const closeAddForm = () => {
@@ -1385,7 +1398,18 @@ function VegaSettingsBody({ vega, state }: { vega: VegaApi; state: VegaState }) 
                       autoCapitalize="off"
                       autoCorrect="off"
                       spellCheck={false}
-                      onChange={(event) => setAddOtherAddress(event.target.value)}
+                      onChange={(event) => {
+                        const address = event.target.value;
+                        // A key belongs to the server it was entered for.
+                        // One entered first goes with the first whole address, which may still grow while it is typed.
+                        const origin = addKeyOrigin.current || (address.startsWith(addOtherAddress) ? "" : serviceOrigin(addOtherAddress));
+                        if (addKey && origin && serviceOrigin(address) !== origin) setAddKey("");
+                        setAddOtherAddress(address);
+                      }}
+                      onBlur={() => {
+                        // The key came first: from here on it belongs to this address.
+                        if (addKey && !addKeyOrigin.current) addKeyOrigin.current = serviceOrigin(addOtherAddress);
+                      }}
                     />
                   </label>
                   <div className="vega-field">
@@ -1439,7 +1463,10 @@ function VegaSettingsBody({ vega, state }: { vega: VegaApi; state: VegaState }) 
                       autoCorrect="off"
                       spellCheck={false}
                       disabled={addBusy}
-                      onChange={(event) => setAddKey(event.target.value)}
+                      onChange={(event) => {
+                        addKeyOrigin.current = addChoice === "other" ? serviceOrigin(addOtherAddress) : "";
+                        setAddKey(event.target.value);
+                      }}
                       onKeyDown={(event) => {
                         if (event.key === "Enter") {
                           event.preventDefault();
@@ -1804,6 +1831,16 @@ function VegaSettingsBody({ vega, state }: { vega: VegaApi; state: VegaState }) 
               checked={settings.everyStep}
               onChange={(checked) => void savePatch("how", () => ({ everyStep: checked }))}
               label="Ask before every step"
+            />
+          </Row>
+          <Row
+            title="Watch the screen live"
+            note="During a talk, Vega notices by herself when something opens or finishes. Pictures go to your voice service only when something changes."
+          >
+            <Toggle
+              checked={settings.watchesLive !== false}
+              onChange={(checked) => void savePatch("how", () => ({ watchesLive: checked }))}
+              label="Watch the screen live"
             />
           </Row>
           <Row title="Remember how tasks were done" note="Kept on this Mac, to make the next time faster.">

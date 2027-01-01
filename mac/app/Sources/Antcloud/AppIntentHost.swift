@@ -1,6 +1,7 @@
 import AntcloudKit
 import AppKit
 import Foundation
+import VegaKit
 import WidgetKit
 
 /// Carries Siri's actions over the app's one engine connection and keeps the
@@ -14,8 +15,11 @@ final class AppIntentHost {
     private var nextCallId: Int64 = -2
     private var pending: [Int64: CheckedContinuation<EngineCallResult, Never>] = [:]
     private var timeouts: [Int64: Task<Void, Never>] = [:]
+    private var handedOver: Set<Int64> = []
     private var snapshotValue: JSONValue?
     private var planValue: JSONValue?
+    /// The last time left the engine gave; a start sends none and the plan's own value is from sign-in.
+    private var lastTimeLeftMinutes: Int?
     private var lastSummary: SessionSummary?
     private var lastWriteAt: Date?
     private var engineStartedAt: Date?
@@ -37,6 +41,9 @@ final class AppIntentHost {
             showStream: { [weak self] in
                 guard let self else { return false }
                 return await self.showRunningStream()
+            },
+            rememberedMinutes: { [weak self] in
+                await MainActor.run { self?.lastTimeLeftMinutes }
             }
         )
         self.control = control
@@ -51,12 +58,15 @@ final class AppIntentHost {
         }
         let id = nextCallId
         nextCallId -= 1
-        return await withCheckedContinuation { continuation in
+        let result = await withCheckedContinuation { continuation in
             pending[id] = continuation
             timeouts[id] = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(10))
-                guard !Task.isCancelled else { return }
-                self?.finish(id: id, result: .failure(.notReady))
+                guard !Task.isCancelled, let self else { return }
+                // A connect or start already handed over is still running, not missing.
+                let slow = (method == "session.connect" || method == "session.start")
+                    && self.handedOver.contains(id)
+                self.finish(id: id, result: .failure(slow ? .underWay : .notReady))
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -67,6 +77,7 @@ final class AppIntentHost {
                             try? await Task.sleep(for: .milliseconds(100))
                             continue
                         }
+                        self.handedOver.insert(id)
                         engine.callFromApp(id: .int(id), method: method, payload: payload)
                         return
                     }
@@ -76,6 +87,11 @@ final class AppIntentHost {
                 self.finish(id: id, result: .failure(.notReady))
             }
         }
+        if method == "session.current", case .success(let value) = result {
+            if let plan = value["plan"] { note(plan: plan) }
+            if let snapshot = value["snapshot"] { note(snapshot: snapshot) }
+        }
+        return result
     }
 
     /// Returns true for answers to the app's own calls, which the page never sees.
@@ -95,6 +111,7 @@ final class AppIntentHost {
 
     private func finish(id: Int64, result: EngineCallResult) {
         timeouts.removeValue(forKey: id)?.cancel()
+        handedOver.remove(id)
         guard let continuation = pending.removeValue(forKey: id) else { return }
         continuation.resume(returning: result)
     }
@@ -105,13 +122,28 @@ final class AppIntentHost {
         switch event.event {
         case "session.snapshotChanged":
             snapshotValue = event.payload
+            note(snapshot: event.payload)
             publish(force: false)
         case "session.planChanged":
-            planValue = event.payload
+            note(plan: event.payload)
             publish(force: false)
         default:
             break
         }
+    }
+
+    private func note(snapshot: JSONValue) {
+        if snapshot["state"]?.stringValue == "LoggedOut" {
+            lastTimeLeftMinutes = nil
+        } else if let minutes = snapshot["timeLeftMinutes"]?.intValue {
+            lastTimeLeftMinutes = Int(minutes)
+        }
+    }
+
+    private func note(plan: JSONValue) {
+        let next = plan == .null ? nil : plan
+        if next != planValue { lastTimeLeftMinutes = nil }
+        planValue = next
     }
 
     func engineDidStart() {
@@ -134,14 +166,14 @@ final class AppIntentHost {
               let snapshot = value["snapshot"]
         else { return }
         snapshotValue = snapshot
-        if let plan = value["plan"] {
-            planValue = plan == .null ? nil : plan
-        }
+        if let plan = value["plan"] { planValue = plan == .null ? nil : plan }
         publish(force: force)
     }
 
     private func publish(force: Bool) {
-        guard let snapshotValue, let status = PCStatus(snapshot: snapshotValue, plan: planValue) else { return }
+        guard let snapshotValue,
+              let status = PCStatus(snapshot: snapshotValue, plan: planValue, rememberedMinutes: lastTimeLeftMinutes)
+        else { return }
         let now = Date()
         let summary = status.summary(checkedAt: now)
         if !force, let lastSummary,
@@ -158,9 +190,7 @@ final class AppIntentHost {
     // MARK: Stream window
 
     private func showRunningStream() async -> Bool {
-        let visible = NSRunningApplication.runningApplications(
-            withBundleIdentifier: AppKitWindowService.streamID
-        ).contains { $0.activationPolicy == .regular }
+        let visible = StreamProcess.mainStream()?.activationPolicy == .regular
         _ = await showStreamHandler()
         return visible
     }
@@ -169,6 +199,7 @@ final class AppIntentHost {
         PCIntentRuntime.shared.install(nil)
         for task in timeouts.values { task.cancel() }
         timeouts.removeAll()
+        handedOver.removeAll()
         let waiting = Array(pending.values)
         pending.removeAll()
         for continuation in waiting {

@@ -36,7 +36,8 @@ public sealed class HttpRedirectTests
         var error = await Assert.ThrowsAsync<AntcloudApiException>(() => call);
         await Task.Delay(200);
 
-        Assert.Equal(statusCode, error.StatusCode);
+        // A redirect is not an answer of the service, whichever status it had.
+        Assert.Equal(502, error.StatusCode);
         Assert.Equal(1, redirect.Connections);
         Assert.Equal(0, target.Connections);
     }

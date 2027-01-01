@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import os
 import VegaKit
 
@@ -73,6 +74,7 @@ final class Model {
     func forgetSession() {
         guard !busy else { return }
         lastResult = nil
+        talk = []
         Task { await story.clear() }
     }
 
@@ -118,8 +120,10 @@ final class Model {
     @ObservationIgnored private var trust = SpokenTrust()
     /// The last no was said, not clicked.
     @ObservationIgnored private var noIsSpoken = false
+    /// What the last spoken question came to, when the owner refused only the way.
+    @ObservationIgnored private var lastSpokenReply: ApprovalReply = .no
     private var reply: CheckedContinuation<String?, Never>?
-    private var talk: [(asked: String, said: String)] = []
+    var talk: [(asked: String, said: String)] = []
     /// The one use of the PC of the running task, from its first look to letting go.
     @ObservationIgnored private var turn: StreamTurn?
     /// A look the live voice asked for on a turn of its own, until it has let go of the PC.
@@ -142,6 +146,21 @@ final class Model {
     @ObservationIgnored private var agentApp: AgentApp?
     @ObservationIgnored private var agentGate: AgentGate?
     @ObservationIgnored private var agentHand: AgentHand?
+    /// The newest view of the live voice's box, to keep pictures back while a password field is open.
+    @ObservationIgnored private var lastAgentView: AgentView?
+    /// A small grey copy of the newest picture the voice got, to skip a clean one when nothing changed.
+    @ObservationIgnored private var lastShown: (grey: [UInt8], jpeg: Data)?
+    /// A short look for a clean picture while no job runs. A job waits for its end: the stream takes one at a time.
+    @ObservationIgnored private var cleanLook: Task<CGImage?, Never>?
+    /// The held connection for small grey peeks of the live watcher while no job has a turn open.
+    @ObservationIgnored private var peeker: PeekLine?
+    @ObservationIgnored private var peekerClosing: Task<Void, Never>?
+    /// A full live look on a short turn of its own, while no job has a turn open.
+    @ObservationIgnored private var liveWatchLookTask: Task<LiveLook?, Never>?
+    /// Wakes the act "wait" that runs now, when the screen changed and stood still.
+    @ObservationIgnored private var agentWaitWaker: AgentOnce<Void>?
+    /// Web results with orders for an assistant, so each live job's Guard knows them as Pilot's does.
+    @ObservationIgnored private var webOrderTexts: [String] = []
     @ObservationIgnored private var agentNotes: [(at: Date, kind: String)] = []
     @ObservationIgnored private var agentStartedAt = Date.now
     /// The to-do list of the live voice's job: shown while it runs and with its answer after.
@@ -156,18 +175,20 @@ final class Model {
     @ObservationIgnored private let ears = Ears()
     @ObservationIgnored private let diary = Diary()
     @ObservationIgnored private let voice = Voice()
-    @ObservationIgnored private let speaker = Speaker()
+    @ObservationIgnored private let speaker: Speaker
     /// The live conversation, while one is on. Ended it is nil again.
     private(set) var talkLine: Conversation?
     /// The microphone sends silence while muted; the pieces still go out.
     private(set) var muted = false
+    /// The mute shortcut is registered right now; the button's help names the key only then.
+    var muteShortcut = false
     /// Vega's own voice in a live conversation is playing.
     private(set) var speaking = false
     /// The first-time card: nothing opens until the person has said yes here.
     private(set) var talkOffer = false
     @ObservationIgnored private var talkRun: Task<Void, Never>?
     @ObservationIgnored private var talkGate: TalkGate?
-    @ObservationIgnored private var pretendLine: PretendLine?
+    @ObservationIgnored private(set) var pretendLine: PretendLine?
     private(set) var listening = false
     /// A speech service is turning the recording into words.
     private(set) var writing = false
@@ -206,23 +227,37 @@ final class Model {
 
     @ObservationIgnored private var pretending = false
 
-    init(supply: Supply, notesFile: URL = Model.notesFile) {
+    init(supply: Supply, notesFile: URL = Model.notesFile, speaker: Speaker = Speaker()) {
         self.supply = supply
         self.notes = Notes(file: notesFile)
+        self.speaker = speaker
         speaker.onTrouble = { [weak self] why in
             guard let self else { return }
             // A voice that fails never stops the work; the steps say what happened.
             self.steps.append(Line(text: why, refused: true))
         }
-        voice.onSpeaking = { [weak self] on in self?.speaking = on }
+        voice.onSpeaking = { [weak self] on in
+            guard let self else { return }
+            self.speaking = on
+            if !on { self.talkLine?.voicePlayed() }
+        }
         voice.onTrouble = { [weak self] why in self?.voiceLost(why) }
-        // The stream window closed: a watch can no longer see the PC.
+        // The stream window closed: a watch can no longer see the PC. The second display has the
+        // same bundle id; only the main stream ending ends a watch.
         streamObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
-            let gone = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let gone = app?.bundleIdentifier
+            let pid = app?.processIdentifier ?? 0
             Task { @MainActor [weak self] in
                 guard gone == OpenStream.bundle else { return }
+                if let main = StreamProcess.mainStream() {
+                    // Another stream process still runs: the one that ended was the second display.
+                    guard main.processIdentifier == pid else { return }
+                } else if StreamProcess.wasSecondDisplay(pid: pid) {
+                    return
+                }
                 self?.streamEnded()
             }
         }
@@ -252,10 +287,19 @@ final class Model {
             finish: { [weak self] say, done, job in
                 await self?.agentFinish(say: say, done: done, job: job)
             },
+            ownerInput: { [weak self] in self?.agentHand?.ownerInput() },
             look: { [weak self] in
                 guard let self else { return nil }
                 return await self.agentQuietLook()
-            }
+            },
+            clean: { [weak self] reason in
+                guard let self else { return nil }
+                return await self.cleanPicture(reason)
+            },
+            web: { [weak self] in await self?.supply.web() },
+            notes: notes,
+            remembers: { [weak self] in self?.remembers ?? false },
+            checksDone: true
         )
     }
 
@@ -263,7 +307,9 @@ final class Model {
     private func agentQuietLook() async -> AgentView? {
         guard let gate = agentGate, !gate.isOver, let hand = agentHand else { return nil }
         do {
-            return try await hand.quietLook()
+            // A look to check stale numbers is the newest view for the hand too.
+            if talkLine?.desk?.ownerTurn == true { return try await hand.quietLook() }
+            return try await hand.look()
         } catch {
             if let pilot = error as? PilotError, case .noStream = pilot {
                 gate.close(.failed(say: PilotError.noStream.localizedDescription))
@@ -271,6 +317,142 @@ final class Model {
             }
             return nil
         }
+    }
+
+    /// A clean picture of the PC's screen now for the live voice: the stream's picture, without numbers,
+    /// no OCR and no helper. nil when none may go out (not shown, muted, a secret field, nothing changed).
+    private func cleanPicture(_ reason: AgentCleanReason) async -> Data? {
+        guard talkLine?.state == .listening, !muted, OpenStream.running, OpenStream.area() != nil else { return nil }
+        guard talkLine?.ownerTurn != true else { return nil }
+        if let view = lastAgentView, view.hasSecretField { return nil }
+        if reason != .speech { lastShown = nil }
+        let image: CGImage?
+        if let turn {
+            image = try? await turn.pc.look()
+        } else {
+            // The live watcher's short looks use the stream too: let them finish and let go first.
+            while true {
+                if let live = liveWatchLookTask { _ = await live.value; continue }
+                if peeker != nil { await closePeeker(); continue }
+                break
+            }
+            guard !busy, lookTask == nil, watchTask == nil, cleanLook == nil else { return nil }
+            let look = Task { @MainActor in
+                guard let made = try? await StreamTurn.begin(hand: {}) else { return nil as CGImage? }
+                let seen = try? await made.pc.look()
+                await made.end()
+                return seen
+            }
+            cleanLook = look
+            image = await look.value
+            cleanLook = nil
+        }
+        guard let image, !Task.isCancelled else { return nil }
+        let shown = AgentClean.fingerprint(image)
+        if let lastShown, talkLine?.lastReceivedPicture == lastShown.jpeg, AgentClean.same(lastShown.grey, shown) { return nil }
+        guard let jpeg = AgentClean.picture(image) else { return nil }
+        lastShown = (shown, jpeg)
+        return jpeg
+    }
+
+    /// The voice gets this view as a numbered picture.
+    private func gotView(_ view: AgentView) {
+        lastAgentView = view
+        lastShown = view.fingerprint.map { ($0, view.jpeg) }
+    }
+
+    // MARK: Live watching of the stream
+
+    /// Small grey peeks and full looks for the live watcher.
+    private func makeLiveSources() -> LiveSources {
+        return LiveSources(
+            peek: { [weak self] in await self?.liveWatchPeek() },
+            look: { [weak self] in await self?.liveWatchLook() },
+            visible: { OpenStream.running && OpenStream.area() != nil },
+            wakeWait: { [weak self] in self?.wakeAgentWait() },
+            shown: { [weak self] in self?.lastAgentView?.liveGrey }
+        )
+    }
+
+    /// One small grey peek of the newest stream picture, without reading any text.
+    private func liveWatchPeek() async -> LiveWatchCore.Sample? {
+        guard talkLine?.state == .listening, !muted, OpenStream.running, OpenStream.area() != nil else { return nil }
+        guard talkLine?.ownerTurn != true else { return nil }
+        // A job has a turn open on the stream: its picture is the newest.
+        if let turn {
+            guard let image = try? await turn.pc.look(), let grey = LiveWatchCore.grey(of: image) else { return nil }
+            return LiveWatchCore.Sample(grey: grey)
+        }
+        guard !busy, agentGate == nil, lookTask == nil, watchTask == nil, cleanLook == nil, liveWatchLookTask == nil,
+              let app = OpenStream.app else { return nil }
+        let line = peeker ?? PeekLine()
+        peeker = line
+        return await line.peek(pid: app.processIdentifier)
+    }
+
+    /// One full look of the screen for the live watcher: the numbered picture and its list.
+    private func liveWatchLook() async -> LiveLook? {
+        guard talkLine?.state == .listening, !muted, OpenStream.running, OpenStream.area() != nil else { return nil }
+        guard talkLine?.ownerTurn != true else { return nil }
+        // A job of the live voice runs: look through its hand, so the numbers she uses stay those of the newest view.
+        if let hand = agentHand, let gate = agentGate, !gate.isOver {
+            guard talkLine?.desk?.liveBusy != true else { return nil }
+            guard let view = try? await hand.look() else { return nil }
+            gotView(view)
+            return view.hasSecretField ? nil : Self.liveLook(of: view)
+        }
+        guard !busy, agentGate == nil, lookTask == nil, watchTask == nil, cleanLook == nil, liveWatchLookTask == nil else { return nil }
+        let talk = talkLine
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return nil as LiveLook? }
+            // Cleared here and not by the caller: whoever waits for this look must find it gone when it is over.
+            defer { self.liveWatchLookTask = nil }
+            await self.closePeeker()
+            guard !Task.isCancelled, let made = try? await StreamTurn.begin(hand: {}) else { return nil }
+            let view = try? await AgentEyes.look(made.pc, self.helper, ownerWords: self.guardOwnerWords())
+            await made.end()
+            // A look of a talk that is over tells the next one nothing.
+            guard !Task.isCancelled, self.talkLine === talk, let view else { return nil }
+            self.gotView(view)
+            return view.hasSecretField ? nil : Self.liveLook(of: view)
+        }
+        liveWatchLookTask = task
+        return await task.value
+    }
+
+    private nonisolated static func liveLook(of view: AgentView) -> LiveLook {
+        LiveLook(
+            jpeg: view.jpeg,
+            list: AgentEyes.list(view),
+            dialog: AgentPopup.sort(view) != nil,
+            window: view.window ?? "",
+            words: view.sight.words.map(\.text),
+            secret: view.hasSecretField
+        )
+    }
+
+    /// Lets the held stream connection of the live watcher go, so a turn of its own can begin.
+    private func closePeeker() async {
+        if let old = peeker {
+            peeker = nil
+            let before = peekerClosing
+            peekerClosing = Task { await before?.value; await old.finish() }
+        }
+        // Everyone waits until the stream is really free, also when someone else began to close it.
+        await peekerClosing?.value
+    }
+
+    /// A watch wish may be met by the words a live look just read: tell the owner at once instead of at the next turn.
+    func watchFromLive(_ words: [String]) -> Bool {
+        guard let wish = watching, let watcher, WatchWords.meets(wish, words: words) else { return false }
+        _ = watcher.stop()
+        watchTold(wish, .happened)
+        return true
+    }
+
+    /// Something changed on the screen during an act "wait": answer that wait now instead of after its seconds.
+    private func wakeAgentWait() {
+        agentWaitWaker?.offer(())
     }
 
     /// What the owner said for this job, as their microphone gave it. Never the voice model's text.
@@ -296,6 +478,7 @@ final class Model {
         why = nil
         silent = false
         news = []
+        lookOnly = false
         jobStarted = .now
         byVoice = true
         quickActs = []
@@ -324,14 +507,20 @@ final class Model {
                 // Asked again for every job: the PC may have started, or been paired, since the last one.
                 let helper = await self.readyHelper()
                 try Task.checkCancellation()
+                self.talkLine?.setHelper(helper)
                 let hand = AgentHand(pc: made.pc, helper: helper, on: { [weak self] line in
                     await self?.agentLine(line)
                 }, approve: { [weak self] step, why in
                     await self?.approve(step, why) ?? false
                 }, ownerWords: { [weak self] in
                     await self?.guardOwnerWords() ?? ""
+                }, teacher: TeachNotes(onTeaching: { [weak self] teaching in
+                    self?.turn?.heedsHand = !teaching
+                }), answer: { [weak self] step, why in
+                    await self?.approveAnswer(step, why) ?? .no
                 })
                 self.agentHand = hand
+                for text in self.webOrderTexts { await hand.rememberWebOrders(text) }
                 ready.offer(.hand(hand))
             } catch {
                 if error is CancellationError {
@@ -349,10 +538,11 @@ final class Model {
             await turn?.end()
             await self.endAgent(end)
             self.agentHand = nil
+            self.lastAgentView = nil
             self.agentGate = nil
             self.agentRunning = false
             self.run = nil
-            self.restoreMode()
+            self.endChain()
         }
         let opening = await ready.wait()
         guard case .hand(let hand) = opening else { return AgentRun.overReply(for: gate.end) }
@@ -371,9 +561,10 @@ final class Model {
     /// One look for the voice, answered over when the job ends meanwhile.
     private func agentLook(hand: AgentHand, gate: AgentGate) async -> AgentReply {
         let call: AgentOnce<AgentReply> = gate.once(of: AgentReply.self)
-        let work = Task { @MainActor in
+        let work = Task { @MainActor [weak self] in
             do {
                 let view = try await hand.look()
+                self?.gotView(view)
                 let reply = AgentRun.screenReply(jpeg: view.jpeg, list: AgentEyes.list(view), closeUp: view.closeUp)
                 call.offer(reply)
             } catch {
@@ -392,6 +583,12 @@ final class Model {
         return reply
     }
 
+    /// Waking a wait cancels the whole step, including anything that follows it.
+    nonisolated static func canWakeWait(_ step: AgentStep) -> Bool {
+        if case .wait = step.act { return step.then.isEmpty }
+        return false
+    }
+
     /// One step of the live voice's job, answered with the screen after it.
     func agentAct(_ step: AgentStep, job: AgentJob) async -> AgentReply {
         guard let gate = agentGate, !gate.isOver else { return AgentRun.overReply(for: agentGate?.end) }
@@ -399,21 +596,39 @@ final class Model {
         guard let hand = agentHand else { return AgentRun.overReply(for: gate.end) }
         agentNotes.append((at: .now, kind: AgentRun.kind(of: step.act)))
         let call: AgentOnce<AgentReply> = gate.once(of: AgentReply.self)
-        let work = Task { @MainActor in
+        let wait = Self.canWakeWait(step)
+        let race = WaitRace()
+        let signal = AgentOnce<Void>()
+        if wait { agentWaitWaker = signal }
+        let work = Task { @MainActor [weak self] in
+            defer {
+                signal.close()
+                if self?.agentWaitWaker === signal { self?.agentWaitWaker = nil }
+            }
             do {
                 let result = try await hand.perform(step)
+                if result.end == .did || result.changed { self?.trust.carriedOut() }
+                guard race.claimStep() else { return }
+                if let view = result.view {
+                    self?.gotView(view)
+                }
                 let list = result.view.map { AgentEyes.list($0) } ?? ""
-                let reply = AgentRun.actReply(say: result.say, list: list, jpeg: result.view?.jpeg, end: result.end, changed: result.changed, act: step.act, then: step.then, closeUp: result.view?.closeUp)
+                let reply = AgentRun.actReply(say: result.say, list: list, jpeg: result.view?.jpeg, end: result.end, changed: result.changed, act: step.act, then: step.then, closeUp: result.view?.closeUp, actionChanges: result.changes)
                 if TalkLog.on, let view = result.view, let image = AgentRun.image(of: view.jpeg) {
                     TalkLog.picture(image, AgentRun.stepWords(step), closeUp: view.closeUp)
                 }
                 call.offer(reply)
             } catch {
+                if error is CancellationError || Task.isCancelled { return }
+                guard race.claimStep() else { return }
                 if let pilot = error as? PilotError, case .noStream = pilot {
                     call.offer(AgentRun.noStreamReply())
                     gate.close(.failed(say: PilotError.noStream.localizedDescription))
-                } else if !Task.isCancelled, !gate.isOver {
+                } else if !gate.isOver {
                     let fresh = try? await hand.look()
+                    if let fresh {
+                        self?.gotView(fresh)
+                    }
                     let list = fresh.map { AgentEyes.list($0) } ?? ""
                     let reply = AgentRun.errorReply(why: error.localizedDescription, list: list, jpeg: fresh?.jpeg, closeUp: fresh?.closeUp)
                     if TalkLog.on, let view = fresh, let image = AgentRun.image(of: view.jpeg) {
@@ -423,12 +638,34 @@ final class Model {
                 }
             }
         }
+        if wait {
+            // Something changed and stood still while she waits: the wait is answered now, with a fresh look.
+            Task { @MainActor [weak self] in
+                guard await signal.wait() != nil, race.claimEarly() else { return }
+                work.cancel()
+                await work.value
+                guard let self, self.agentGate === gate, !gate.isOver else { return }
+                let fresh = try? await hand.look()
+                if let fresh {
+                    self.gotView(fresh)
+                    let reply = AgentRun.actReply(say: Self.liveWaitSay, list: AgentEyes.list(fresh), jpeg: fresh.jpeg, end: .did, changed: true, act: step.act, then: step.then, closeUp: fresh.closeUp)
+                    if TalkLog.on, let image = AgentRun.image(of: fresh.jpeg) {
+                        TalkLog.picture(image, AgentRun.stepWords(step), closeUp: fresh.closeUp)
+                    }
+                    call.offer(reply)
+                } else {
+                    call.offer(AgentRun.actReply(say: Self.liveWaitSay, list: "", jpeg: nil, end: .did, changed: false, act: step.act, then: step.then))
+                }
+            }
+        }
         guard let reply = await call.wait() else {
             work.cancel()
             return AgentRun.overReply(for: gate.end)
         }
         return reply
     }
+
+    private static let liveWaitSay = "Something changed on the screen."
 
     /// The voice finished the job. It tells the owner itself, so nothing goes back to it.
     func agentFinish(say: String, done: Bool, job: AgentJob) async {
@@ -549,6 +786,7 @@ final class Model {
             return
         }
         guard !busy, !closing else { return }
+        lookOnly = false
         hush()
         watchLine = nil
         // "Mute" and "go back" are for the PC while its picture is open, not a question for the app.
@@ -626,19 +864,23 @@ final class Model {
         switch ask {
         case .pc:
             mode = .pc
+            lookOnly = false
             _ = drive(clean)
         case .ask where OpenStream.running && Instant.asksAboutScreen(clean):
             // Only the PC can tell. A question never changes anything there.
             mode = .pc
-            _ = drive(clean + " (Only look and answer. Click and type nothing.)")
+            lookOnly = true
+            _ = drive(clean + Self.lookOnlyNote)
         case .ask:
             mode = .ask
+            lookOnly = false
             self.ask(clean)
         }
         if busy {
             if ownMode == nil { ownMode = own }
         } else {
             mode = own
+            lookOnly = false
         }
         return nil
     }
@@ -650,6 +892,10 @@ final class Model {
     @ObservationIgnored private var warmed = ContinuousClock.now - .seconds(60)
     /// The person's own picker choice, while give() runs one task in another mode.
     @ObservationIgnored private var ownMode: Mode?
+    /// This job answers a question and only looks: the words added while it runs keep that rule too.
+    @ObservationIgnored private var lookOnly = false
+    /// The note added to a task that only looks and answers.
+    nonisolated static let lookOnlyNote = " (Only look and answer. Click and type nothing.)"
     /// Bumped to drop the reading aloud that was still on its way to the voice.
     @ObservationIgnored private var speakID = 0
     /// Set when the person stopped the run: the ending is shown, not read aloud.
@@ -676,16 +922,23 @@ final class Model {
         mode = own
     }
 
+    /// The whole chain of jobs is over: the person's own mode comes back.
+    private func endChain() {
+        lookOnly = false
+        restoreMode()
+    }
+
     private func showMissing(_ reason: String) {
         gaze = .zero
         pointer.hide()
         hands.endJob()
+        hands.hideNotes()
         steps = []
         todo = []
         phase = .missing(reason)
         // The bar waits for the person again: it may hold the keyboard, unless a conversation does.
         onSeat(talkLine == nil ? .bar : .shared)
-        restoreMode()
+        endChain()
     }
 
     /// "Scroll down", "next tab": done at once, without a look at the screen and without a model.
@@ -697,6 +950,7 @@ final class Model {
         jobStarted = .now
         jobTask = step.say
         additions = []
+        news = []
         steps = [Line(text: step.say)]
         todo = []
         phase = .working(step.say)
@@ -725,15 +979,32 @@ final class Model {
             self.turn = nil
             await turn?.end()
             let halted = Task.isCancelled || self.silent || self.closing
+            var ending = JobEnd.stopped
             if case .say(let say, let good, let kind) = outcome {
                 if halted {
                     self.finish(self.why ?? Self.stopped, good: true, outcome: "stopped")
+                    ending = .stopped
                 } else {
                     self.finish(say, good: good, outcome: kind)
+                    ending = kind == "done" ? .done : kind == "stopped" ? .stopped : .failed
                 }
             }
             self.run = nil
-            self.restoreMode()
+            let added = self.news
+            self.news = []
+            // Words the owner added while the job ended well become the next job; a stop always drops them.
+            if let next = Self.followUp(after: ending, news: added, mode: self.runMode, lookOnly: self.lookOnly, stopped: halted, closing: self.closing).task {
+                self.mode = self.runMode
+                let reason = self.drive(next, withModel: true)
+                if let reason {
+                    if let talk = self.talkLine { talk.finished(reason, good: false) } else { self.fail(reason) }
+                    self.endChain()
+                } else {
+                    return
+                }
+            } else {
+                self.endChain()
+            }
         }
     }
 
@@ -746,6 +1017,7 @@ final class Model {
         jobStarted = .now
         jobTask = task
         additions = []
+        news = []
         steps = [Line(text: say)]
         todo = []
         phase = .working("Setting the sound")
@@ -755,18 +1027,38 @@ final class Model {
             var done = false
             if let helper = await self.readyHelper() { done = (try? await helper.run(command)) != nil }
             self.run = nil
+            let added = self.news
+            self.news = []
             if Task.isCancelled {
                 self.finish(self.why ?? Self.stopped, good: true, outcome: "stopped")
+                self.endChain()
             } else if done {
                 self.finish(say + ".", good: true, outcome: "done")
+                if let next = Self.followUp(after: .done, news: added, mode: self.runMode, lookOnly: self.lookOnly, stopped: false, closing: self.closing).task {
+                    self.mode = self.runMode
+                    let reason = self.drive(next, withModel: true)
+                    if let reason {
+                        if let talk = self.talkLine { talk.finished(reason, good: false) } else { self.fail(reason) }
+                        self.endChain()
+                    } else {
+                        return
+                    }
+                } else {
+                    self.endChain()
+                }
             } else {
                 self.phase = .idle
                 if let reason = self.drive(task, withModel: true, alone: alone) {
                     self.finish(reason, good: false, outcome: "failed")
+                    self.endChain()
+                } else if self.busy {
+                    // The fall-through job carries on with what was said while the helper was tried.
+                    self.news = added + self.news
+                    return
+                } else {
+                    self.endChain()
                 }
-                if self.busy { return }
             }
-            self.restoreMode()
         }
     }
 
@@ -794,6 +1086,7 @@ final class Model {
         why = nil
         silent = false
         news = []
+        lookOnly = false
         jobStarted = .now
         jobTask = plan.task
         additions = []
@@ -822,6 +1115,10 @@ final class Model {
                     await self.quickLine(line)
                 }, approve: { step, why in
                     await self.approve(step, why)
+                }, reply: { step, why in
+                    await self.approveAnswer(step, why)
+                }, carriedOut: { [weak self] in
+                    await MainActor.run { self?.trust.carriedOut() }
                 })
                 switch end {
                 case .done(let say): raw = .done(say)
@@ -871,7 +1168,7 @@ final class Model {
     /// Ends a quick job: finishes it, or lets the assistant take over in the same call of the voice.
     func endQuick(_ outcome: QuickRun.Outcome, plan: QuickPlan, news: [String], alone: Bool = false) async {
         instant = QuickRun.lastInstant(after: outcome, plan: plan, at: .now)
-        switch QuickRun.next(after: outcome, task: plan.task, news: news, closing: closing, show: mode == .show) {
+        switch QuickRun.next(after: outcome, task: plan.task, news: news, closing: closing, show: runMode == .show) {
         case .finish(let say, let good, let ending, let nextJob):
             if ending == .done { await story.happened(QuickRun.remembered(say)) }
             // A Stop pressed while the session was written still wins over the ending.
@@ -882,22 +1179,25 @@ final class Model {
             writeQuickDiary(outcome: finalEnding.outcome)
             finish(finalSay, good: finalGood, outcome: finalEnding.outcome)
             run = nil
-            restoreMode()
-            // Words the owner added while the job ended well become a new job, as after any other job.
+            // Words the owner added while the job ended well become a new job, in the mode it ran in.
             // When this talk does not hand over, there is no assistant for them to become a job for.
             if !alone, let nextJob, !halted {
-                let reason = drive(nextJob, withModel: true)
+                let next = lookOnly ? nextJob + Self.lookOnlyNote : nextJob
+                mode = runMode
+                let reason = drive(next, withModel: true)
                 if let reason {
                     if let talk = talkLine { talk.finished(reason, good: false) } else { fail(reason) }
+                    endChain()
                 } else {
                     return
                 }
+            } else {
+                endChain()
             }
             if let brain = try? await supply.brain() { await story.tidy(brain: brain) }
         case .takeOver(let task):
             writeQuickDiary(outcome: "handed over")
             run = nil
-            restoreMode()
             if alone {
                 let note: String
                 switch outcome {
@@ -906,12 +1206,17 @@ final class Model {
                 default: note = ""
                 }
                 finish(AgentRun.notDone(note), good: false, outcome: QuickRun.Ending.refused.outcome)
-            } else if let reason = drive(task, withModel: true) {
-                finish(reason, good: false, outcome: QuickRun.Ending.failed.outcome)
+                endChain()
             } else {
-                // Drive cleared the bar for its start; this tells the owner why the job changed hands.
-                steps.append(Line(text: QuickRun.closerLook))
-                phase = .working(QuickRun.closerLook)
+                mode = runMode
+                if let reason = drive(task, withModel: true) {
+                    finish(reason, good: false, outcome: QuickRun.Ending.failed.outcome)
+                    endChain()
+                } else {
+                    // Drive cleared the bar for its start; this tells the owner why the job changed hands.
+                    steps.append(Line(text: QuickRun.closerLook))
+                    phase = .working(QuickRun.closerLook)
+                }
             }
         }
     }
@@ -937,8 +1242,11 @@ final class Model {
         }
         // A job is just starting or ending: no second turn may open for a look.
         if busy { return QuickRun.notSeenJob }
+        while let live = liveWatchLookTask { _ = await live.value }
+        await closePeeker()
         // The watcher's look has the PC for a moment: wait for it to let go, then look as usual.
         while let watch = watchTask { _ = await watch.value }
+        while let look = cleanLook { _ = await look.value; await Task.yield() }
         guard !busy, turn == nil else { return QuickRun.notSeenJob }
         guard let task = lookTask else {
             let fresh = Task { @MainActor [weak self] in
@@ -992,6 +1300,8 @@ final class Model {
     private func lookNewTurn() async -> String {
         if Task.isCancelled { return QuickRun.notSeenStopped }
         do {
+            while let live = liveWatchLookTask { _ = await live.value }
+            await closePeeker()
             let made = try await StreamTurn.begin { }
             let line = await lookText(on: made.pc)
             await made.end()
@@ -1011,7 +1321,8 @@ final class Model {
 
     /// The words on the PC's screen now for the watcher, nil when there is no look now.
     func watchLookNow() async -> [String]? {
-        guard Self.watchCanLook(stream: OpenStream.running, busy: busy, looking: lookTask != nil || watchTask != nil, turn: turn != nil) else { return nil }
+        guard Self.watchCanLook(stream: OpenStream.running, busy: busy, looking: lookTask != nil || watchTask != nil || cleanLook != nil, turn: turn != nil) else { return nil }
+        while let live = liveWatchLookTask { _ = await live.value }
         if let watchRead { return await watchRead() }
         watchTry += 1
         let mine = watchTry
@@ -1034,6 +1345,8 @@ final class Model {
     private func watchOwnTurn() async -> [String]? {
         if Task.isCancelled { return nil }
         do {
+            while let live = liveWatchLookTask { _ = await live.value }
+            await closePeeker()
             let made = try await StreamTurn.begin { }
             var words: [String]?
             if !Task.isCancelled, let image = try? await made.pc.look(), !Task.isCancelled,
@@ -1101,6 +1414,7 @@ final class Model {
 
     /// The stream closed: a watch cannot see the PC any more, and the owner is told once.
     func streamEnded() {
+        Task { [weak self] in await self?.closePeeker() }
         guard let wish = watching else { return }
         watching = nil
         watchLine = nil
@@ -1155,6 +1469,15 @@ final class Model {
             watch.cancel()
             _ = await watch.value
         }
+        while let look = cleanLook {
+            _ = await look.value
+            await Task.yield()
+        }
+        while let live = liveWatchLookTask {
+            live.cancel()
+            _ = await live.value
+        }
+        await closePeeker()
         try Task.checkCancellation()
         return try await StreamTurn.begin(hand: hand)
     }
@@ -1189,6 +1512,21 @@ final class Model {
         }
     }
 
+    /// What follows a job that ended: the added words as the next task, in the mode the job ran in.
+    struct FollowUp: Equatable {
+        let task: String?
+        let mode: Mode
+        let restoreOwn: Bool
+    }
+
+    /// The added words start the next job in the mode of the job that just ran, not the person's picker,
+    /// which comes back only when the whole chain is over. A question that only looks keeps its note.
+    nonisolated static func followUp(after ending: JobEnd, news: [String], mode: Mode, lookOnly: Bool, stopped: Bool, closing: Bool) -> FollowUp {
+        let next = !stopped && !closing && mode != .show ? nextJob(after: ending, news: news) : nil
+        let task = next.map { lookOnly ? $0 + lookOnlyNote : $0 }
+        return FollowUp(task: task, mode: mode, restoreOwn: task == nil)
+    }
+
     /// nil when the task started; otherwise the sentence to give back, also shown in the bar.
     /// `effort` comes from the live voice; typed and other tasks get their guess from the words.
     func drive(_ task: String, effort: Effort? = nil, withModel: Bool = false, alone: Bool = false) -> String? {
@@ -1201,9 +1539,13 @@ final class Model {
             quickSound(sound.command, say: sound.say, task: task, alone: alone)
             return nil
         }
-        if runMode == .pc, !everyStep, let step = Instant.step(for: task, after: instant), Guard.check(step) == .go {
-            quick(step)
-            return nil
+        if runMode == .pc, !everyStep, let step = Instant.step(for: task, after: instant) {
+            if let keys = Instant.checkedKey(step) {
+                if OpenStream.running { return quickFromTalk(QuickPlan(steps: [.press(keys)], task: task), alone: alone) }
+            } else if Guard.check(step) == .go {
+                quick(step)
+                return nil
+            }
         }
         if alone { return AgentRun.noHandOver }
         guard supply.isReady else {
@@ -1258,7 +1600,11 @@ final class Model {
                 let pc: any PC = showing
                     ? GuidePC(stream: made.pc, pointer: self.pointer, nudge: self.nudge) { [weak self] in self?.tell($0) }
                     : made.pc
-                let pilot = Pilot(pc: pc, brain: brain, limits: plan, helper: helper, web: web)
+                let pilot = Pilot(pc: pc, brain: brain, limits: plan, helper: helper, web: web, reply: { step, why in
+                    await self.approveAnswer(step, why)
+                }, carriedOut: { [weak self] in
+                    await MainActor.run { self?.trust.carriedOut() }
+                })
                 let end = try await pilot.run(task, on: { event in Task { @MainActor in self.heard(event) } }, approve: { step, why in await self.approve(step, why) }, answer: { question in await self.question(question) }, news: { await self.heardNews() }, noGoesOn: { await self.noIsSpoken })
                 switch end {
                 case .done(let say): ending = .done; outcome = .say(say, good: true, outcome: "done")
@@ -1298,19 +1644,23 @@ final class Model {
             case .none: break
             }
             self.run = nil
-            self.restoreMode()
-            // Words the owner added while the job ended well become a new job; a stop always drops them.
+            // Words the owner added while the job ended well become a new job in the mode it ran in;
+            // a stop always drops them. The person's own mode comes back when the chain is over.
             let added = self.news
             self.news = []
             let stopped = Task.isCancelled || self.silent
-            if !self.closing, !showing, self.mode != .show, !stopped,
-               let next = Self.nextJob(after: ending, news: added) {
+            let follow = Self.followUp(after: ending, news: added, mode: self.runMode, lookOnly: self.lookOnly, stopped: stopped, closing: self.closing)
+            if let next = follow.task {
+                self.mode = follow.mode
                 let reason = self.drive(next, withModel: true)
                 if let reason {
                     if let talk = self.talkLine { talk.finished(reason, good: false) } else { self.fail(reason) }
+                    self.endChain()
                 } else {
                     return
                 }
+            } else {
+                self.endChain()
             }
             // A long session is made shorter now, while nobody waits for it. A new job goes first.
             if !showing, let brain = try? await self.supply.brain() { await self.story.tidy(brain: brain) }
@@ -1355,21 +1705,36 @@ final class Model {
 
     /// Asks the owner, in the talk or here in the bar, and waits for the click on Go ahead.
     func approve(_ step: Step, _ why: String) async -> Bool {
+        await approveAnswer(step, why) == .yes
+    }
+
+    /// Like `approve`, and says when the owner refused the way and asked for the step another way.
+    func approveAnswer(_ step: Step, _ why: String) async -> ApprovalReply {
         // Only showing skips the ask: GuidePC does nothing, the person does it.
-        guard runMode != .show else { tell("\(step.say). \(why)"); return true }
+        guard runMode != .show else { tell("\(step.say). \(why)"); return .yes }
         // Stopped just before this step: nothing is asked and nothing is read aloud.
-        guard !Task.isCancelled else { return false }
+        guard !Task.isCancelled else { return .no }
         let jarvis = talkLine != nil && byVoice && !muted && supply.settings.confirm == .voice, rule = why
-        if jarvis, !everyStep, trust.covers(step, why: rule) { return true }
+        if jarvis, !everyStep, trust.covers(step, why: rule, front: Guard.frontTitle) { return .yes }
         var say = step.say.isEmpty ? "Do the next step" : step.say, why = why
         if let real = step.pressing {
             if !step.say.isEmpty { why = "\(why) My reason: \(step.say)" }
             say = real
         }
+        lastSpokenReply = .no
         if let talkLine, jarvis {
-            talkLine.asksAloud(say, why: why, money: Self.costsMoney(say, why), goesOn: quickActs.isEmpty) { [weak self] end in
+            let names = Self.spokenNames(in: step)
+            // A file called "Buy milk.txt" costs nothing.
+            var files: [String] = []
+            if case .command = step.move { files = names }
+            talkLine.asksAloud(say, why: why, money: Self.costsMoney(say, why, files: files), goesOn: quickActs.isEmpty, names: names) { [weak self] end in
                 guard let self, self.approval != nil else { return }
                 self.noIsSpoken = end != .yes
+                switch end {
+                case .yes: self.lastSpokenReply = .yes
+                case .no, .noAnswer: self.lastSpokenReply = .no
+                case .otherWay(let said): self.lastSpokenReply = .otherWay(said)
+                }
                 self.decide(end == .yes)
             }
             aloud = true
@@ -1383,21 +1748,58 @@ final class Model {
         turn?.heedsHand = false
         let yes = await wait { self.approval = $0; self.asked = .now; self.phase = .approve(say, why: why) } ?? false
         settleAloud()
+        let reply: ApprovalReply = yes ? .yes : (noIsSpoken ? lastSpokenReply : .no)
         guard yes else {
             trust = SpokenTrust()
             // A spoken no leaves out this one step: the job goes on.
             if noIsSpoken, !Task.isCancelled {
                 turn?.heedsHand = true
-                phase = .working("Left out: \(say)")
+                if case .otherWay = reply { phase = .working("Not this way") }
+                else { phase = .working("Left out: \(say)") }
                 onSeat(.shared)
             }
-            return false
+            return reply
         }
-        trust.agreed(step, why: rule)
+        trust.agreed(step, why: rule, front: Guard.frontTitle)
         turn?.heedsHand = true
         phase = .working(step.say)
         onSeat(.shared)
-        return true
+        return .yes
+    }
+
+    /// The file and folder names a step names, so the spoken answer does not take them for actions.
+    static func spokenNames(in step: Step) -> [String] {
+        var names: [String] = []
+        func add(_ text: String?) {
+            let clean = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !clean.isEmpty && !names.contains(clean) { names.append(clean) }
+        }
+        if case .command(let command) = step.move,
+           ["delete_file", "rename_file", "move_file", "send_to_mac", "open_folder", "list_folder"].contains(command.act) {
+            add(command.name); add(command.folder); add(command.to)
+        }
+        // The words on the thing a click hits stay: "Delete" there is the action, no name.
+        var label: String?
+        if case .click(_, _, _, let on) = step.move { label = on.lowercased() }
+        func isLabel(_ text: String) -> Bool {
+            guard let label else { return false }
+            let word = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return label.isEmpty || word.isEmpty || label.contains(word) || word.contains(label)
+        }
+        let quoted = #""([^"]{1,120})"|“([^”]{1,120})”|„([^“”]{1,120})[“”]|«([^»]{1,120})»"#
+        let text = step.say as NSString
+        if let re = try? NSRegularExpression(pattern: quoted) {
+            for match in re.matches(in: step.say, range: NSRange(location: 0, length: text.length)) {
+                for group in 1...4 {
+                    if match.range(at: group).location != NSNotFound {
+                        let name = text.substring(with: match.range(at: group))
+                        if !isLabel(name) { add(name) }
+                        break
+                    }
+                }
+            }
+        }
+        return names
     }
 
     private func settleAloud() {
@@ -1406,8 +1808,8 @@ final class Model {
     }
 
     /// Paying needs more than a yes.
-    nonisolated static func costsMoney(_ say: String, _ why: String) -> Bool {
-        why.contains("cost money") || Guard.costsMoney(say)
+    nonisolated static func costsMoney(_ say: String, _ why: String, files: [String] = []) -> Bool {
+        why.contains("cost money") || Guard.costsMoney(SpokenAnswer.withoutNames(files, in: say))
     }
 
     private func wait(_ show: (CheckedContinuation<Bool, Never>) -> Void) async -> Bool? {
@@ -1472,6 +1874,7 @@ final class Model {
         why = because
         silent = true
         hands.dismiss()
+        hands.hideNotes()
         hush()
         if let gate = agentGate, !gate.isOver {
             let told = AgentRun.stopTold(because: because, closing: closing)
@@ -1491,6 +1894,7 @@ final class Model {
         gaze = .zero
         pointer.hide()
         hands.endJob()
+        hands.hideNotes()
         phase = .answer(say, good: good)
         diary.close(say, outcome: outcome)
         // `own`: a job of the live voice itself, which already knows how it ended.
@@ -1827,7 +2231,9 @@ final class Model {
         }
     }
 
-    private func beginTalking(_ line: any LiveLine, web lookup: (any WebLook)?, choice: LiveChoice, alone: Bool) {
+    func beginTalking(_ line: any LiveLine, web lookup: (any WebLook)?, choice: LiveChoice, alone: Bool) {
+        // An answer still on its way to the voice would speak over the new talk.
+        hush()
         if listening || writing { dropListening() }
         let gate = TalkGate()
         let web = Lookup(web: lookup)
@@ -1841,7 +2247,10 @@ final class Model {
             busy: { [weak self] in self?.busy ?? false },
             answer: { [weak self] words in self?.answerFromTalk(words) ?? false },
             stop: { [weak self] in self?.stop() },
-            play: { [weak self] sound in self?.voice.play(sound) },
+            play: { [weak self] sound in
+                guard let self else { return }
+                if !self.voice.play(sound), !self.voice.speaking { self.talkLine?.voicePlayed() }
+            },
             hush: { [weak self] in self?.voice.hush() },
             search: { words, news in await web.search(words, news: news) },
             open: { number in await web.open(number) },
@@ -1870,13 +2279,25 @@ final class Model {
                 guard let self else { return "I am not watching anything." }
                 return self.unwatchFromTalk()
             },
-            watching: { [weak self] in self?.watching != nil }
+            watching: { [weak self] in self?.watching != nil },
+            rememberOrders: { [weak self] text in
+                guard let self else { return }
+                self.webOrderTexts.append(text)
+                if let hand = self.agentHand { await hand.rememberWebOrders(text) }
+            },
+            muted: { [weak self] in self?.muted ?? false },
+            secretOnScreen: { [weak self] in self?.lastAgentView?.hasSecretField ?? false },
+            asking: { [weak self] in self?.waits ?? false },
+            watchNow: { [weak self] words in self?.watchFromLive(words) ?? false }
         )
         // The live voice's own box, only with Agent.on and Gemini; otherwise nothing changes.
         let agent: AgentApp? = Agent.on && supply.liveGemini ? makeAgentApp() : nil
         agentApp = agent
-        let talk = Conversation(line: line, app: app, agent: agentApp, alone: alone)
+        let talk = Conversation(line: line, app: app, agent: agentApp, alone: alone, live: makeLiveSources())
+        talk.setLiveWatching(supply.settings.watchesLive)
         talkLine = talk
+        lastAgentView = nil
+        lastShown = nil
         talkChoice = choice
         talkGate = gate
         muted = false
@@ -1917,6 +2338,9 @@ final class Model {
     private func talkEnded(_ talk: Conversation) {
         guard talkLine === talk else { return }
         stopAgent()
+        liveWatchLookTask?.cancel()
+        Task { [weak self] in await self?.closePeeker() }
+        webOrderTexts = []
         talkLine = nil
         talkChoice = nil
         talkHandsOver = false
@@ -1959,7 +2383,12 @@ final class Model {
         hush()
         guard let talk = talkLine else { return }
         stopAgent()
+        liveWatchLookTask?.cancel()
+        Task { [weak self] in await self?.closePeeker() }
+        webOrderTexts = []
         talkLine = nil
+        lastAgentView = nil
+        lastShown = nil
         talkChoice = nil
         talkHandsOver = false
         aloud = false
@@ -2054,7 +2483,7 @@ final class Model {
                 self.run = nil
                 self.why = nil
                 self.phase = .idle
-                self.restoreMode()
+                self.endChain()
                 return
             } catch PilotError.noKey where !Task.isCancelled {
                 self.run = nil
@@ -2065,7 +2494,7 @@ final class Model {
                 self.run = nil
                 self.why = nil
                 self.phase = Task.isCancelled ? .idle : .answer(error.localizedDescription, good: false)
-                self.restoreMode()
+                self.endChain()
                 return
             }
             self.run = nil
@@ -2073,7 +2502,7 @@ final class Model {
             let answer = said.isEmpty ? "I have no answer to that." : said
             self.phase = .answer(answer, good: !said.isEmpty)
             self.sayAloud(answer)
-            self.restoreMode()
+            self.endChain()
         }
     }
 
@@ -2086,6 +2515,13 @@ final class Model {
         }
         if talkLine != nil, !supply.hasLive || talkChoice != supply.settings.live {
             endTalking()
+        }
+        if let talkLine {
+            talkLine.setLiveWatching(supply.settings.watchesLive)
+            if !supply.settings.watchesLive {
+                liveWatchLookTask?.cancel()
+                Task { [weak self] in await self?.closePeeker() }
+            }
         }
         if talkWaiting, !supply.hasLive || pendingChoice != supply.settings.live {
             cancelTalkingStart()
@@ -2102,6 +2538,8 @@ final class Model {
         todo = []
         agentGate = nil
         agentHand = nil
+        lastAgentView = nil
+        lastShown = nil
         agentRunning = false
         talk = []
         talkOffer = false
@@ -2203,6 +2641,75 @@ private final class QuickWait {
         if answer == nil { lookup?.cancel() }
         lookup = nil
         wait.resume(returning: answer)
+    }
+}
+
+/// One held stream connection for the live watcher's small grey peeks while no job has a turn open.
+/// It sends no input, asks for a small picture each time, and lets go when a turn of its own begins.
+private actor PeekLine {
+    private var line: StreamLine?
+    private var pid: Int32 = 0
+    private var finished = false
+    private var peeking = false
+
+    func peek(pid: Int32) async -> LiveWatchCore.Sample? {
+        guard !finished, !peeking else { return nil }
+        peeking = true
+        defer { peeking = false }
+        if line == nil || self.pid != pid {
+            await close()
+            guard let made = try? StreamLine(pid: pid) else { return nil }
+            do {
+                _ = try await made.begin()
+            } catch {
+                await made.close()
+                return nil
+            }
+            line = made
+            self.pid = pid
+        }
+        guard !finished, let line else { return nil }
+        do {
+            let picture = try await line.look(maxWidth: LiveWatchCore.width, quality: 0.6)
+            guard picture.age >= 0, picture.age <= 2000,
+                  let source = CGImageSourceCreateWithData(picture.jpeg as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                  let grey = LiveWatchCore.grey(of: image) else { return nil }
+            return LiveWatchCore.Sample(grey: grey, age: .milliseconds(picture.age))
+        } catch {
+            await close()
+            return nil
+        }
+    }
+
+    /// Lets the stream go for good. A peek on its way ends first, so it cannot leave a connection behind.
+    func finish() async {
+        finished = true
+        for _ in 0..<150 where peeking { try? await Task.sleep(for: .milliseconds(20)) }
+        await close()
+    }
+
+    private func close() async {
+        guard let old = line else { return }
+        line = nil
+        pid = 0
+        try? await old.end()
+        await old.close()
+    }
+}
+
+/// Which of two came first: the step's own result, or the screen changing while she waited.
+@MainActor private final class WaitRace {
+    private var state = 0
+    func claimStep() -> Bool {
+        guard state == 0 else { return false }
+        state = 1
+        return true
+    }
+    func claimEarly() -> Bool {
+        guard state == 0 else { return false }
+        state = 2
+        return true
     }
 }
 

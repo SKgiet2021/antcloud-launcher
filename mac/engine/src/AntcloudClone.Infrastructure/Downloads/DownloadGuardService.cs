@@ -75,6 +75,7 @@ public sealed class DownloadGuardService : IDisposable
 
     /// <summary>True while one of our own uploads runs; the PC must stay on then.</summary>
     public Func<bool>? UploadBusy { get; set; }
+    internal Func<bool>? GpuBusy { get; set; }
 
     public event EventHandler<UiDownloadsStatus>? Changed;
 
@@ -163,7 +164,7 @@ public sealed class DownloadGuardService : IDisposable
         bool changed = false;
         Mutate(() =>
         {
-            if (_disposed || (!_armed && _phase == "off"))
+            if (_disposed || _phase == "turningOff" || (!_armed && _phase == "off"))
             {
                 return;
             }
@@ -215,6 +216,12 @@ public sealed class DownloadGuardService : IDisposable
                 return;
             }
 
+            // A committed stop owns the phase until it succeeds or fails.
+            if (_phase == "turningOff")
+            {
+                return;
+            }
+
             if (_armed || _phase != "off")
             {
                 _armed = false;
@@ -246,7 +253,7 @@ public sealed class DownloadGuardService : IDisposable
         bool gap;
         lock (_gate)
         {
-            if (_disposed || !_armed)
+            if (_disposed || !_armed || _phase == "turningOff")
             {
                 return;
             }
@@ -389,6 +396,14 @@ public sealed class DownloadGuardService : IDisposable
         }
 
         var idleEnough = inputIdle.Value >= InputIdleFor;
+        // Reading the link files can take time. Let input and Cancel through while we wait.
+        idleEnough = idleEnough && GpuBusy?.Invoke() != true;
+        if (!_link.IsConnected)
+        {
+            ApplyBlocked(gen, "linkOff", "unknown", "unknown", "unknown");
+            return;
+        }
+
         bool stopNow = false;
         bool notifyNow = false;
         Mutate(() =>
@@ -436,6 +451,8 @@ public sealed class DownloadGuardService : IDisposable
                     // The one point of no return. Until here "Keep it on", a key press or an upload wins.
                     // "Turned off" is said only once the stop is through.
                     _stopCommitted = true;
+                    _phase = "turningOff";
+                    _turnOffAt = null;
                     stopNow = true;
                 }
 
@@ -511,7 +528,7 @@ public sealed class DownloadGuardService : IDisposable
         {
             try
             {
-                await _controller.StopAsync(CancellationToken.None).ConfigureAwait(false);
+                var result = await _controller.StopWithResultAsync(CancellationToken.None).ConfigureAwait(false);
                 Mutate(() =>
                 {
                     if (_disposed || !_armed || gen != _generation)
@@ -520,12 +537,25 @@ public sealed class DownloadGuardService : IDisposable
                     }
 
                     _armed = false;
-                    _phase = "off";
-                    _reason = "turnedOff";
                     _turnOffAt = null;
                     _quietSince = null;
-                    _sawDownload = false;
+                    _stopCommitted = false;
                     _generation++;
+                    if (result.Sent)
+                    {
+                        _phase = "off";
+                        _reason = "turnedOff";
+                        _sawDownload = false;
+                    }
+                    else
+                    {
+                        // The stop never reached the server, so the PC may still be on.
+                        _phase = "blocked";
+                        _reason = "stopFailed";
+                        _helper = "unknown";
+                        _steam = "unknown";
+                        _epic = "unknown";
+                    }
                 });
             }
             catch (Exception ex)
@@ -546,6 +576,7 @@ public sealed class DownloadGuardService : IDisposable
                     _epic = "unknown";
                     _turnOffAt = null;
                     _quietSince = null;
+                    _stopCommitted = false;
                     _generation++;
                 });
             }
@@ -632,7 +663,7 @@ public sealed class DownloadGuardService : IDisposable
                 return;
             }
 
-            if (!_armed && _phase == "off")
+            if (_phase == "turningOff" || (!_armed && _phase == "off"))
             {
                 return;
             }

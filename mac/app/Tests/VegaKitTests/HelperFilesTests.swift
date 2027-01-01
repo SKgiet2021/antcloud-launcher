@@ -57,6 +57,9 @@ private struct OldHelper: Helper {
     #expect(changed?.done == true)
     let counted = FileAnswer(json: ["say": "The bin has 12 items.", "count": 12])
     #expect(counted?.count == 12)
+    let snapped = FileAnswer(json: ["say": "The bin has 2 items.", "count": 2, "bytes": 40, "snapshot": "snap-1"])
+    #expect(snapped?.snapshot == "snap-1")
+    #expect(counted?.snapshot == nil)
     #expect(FileAnswer(json: nil) == nil)
 }
 

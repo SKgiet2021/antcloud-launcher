@@ -250,6 +250,18 @@ public class HostErrorMapperTests
         Assert.Equal(expected, HostErrorMapper.Map(input));
     }
 
+    [Theory]
+    [InlineData("VM did not become connected.", "videonotstarting")]
+    [InlineData("Pairing with the Virtual PC failed.", "videonotstarting")]
+    [InlineData("Pairing with the Virtual PC timed out.", "videonotstarting")]
+    [InlineData("The streaming client exited while pairing.", "videonotstarting")]
+    [InlineData("The stream window closed before the picture started.", "videonotstarting")]
+    [InlineData("The stream window closed right after it opened.", "videonotstarting")]
+    [InlineData("Failed to start the streaming client.", "videonotstarting")]
+    [InlineData("The Antcloud streaming client was not found.", "clientMissing")]
+    public void Maps_stream_start_failures_of_our_own(string input, string expected)
+        => Assert.Equal(expected, HostErrorMapper.Map(input));
+
     [Fact]
     public void A_server_that_fails_is_not_a_wrong_password()
         => Assert.Equal("serverProblem", HostErrorMapper.FromException(new AntcloudApiException("login failed.", 502, "<html>")));
@@ -896,6 +908,18 @@ public class HostBridgeServiceTests
     }
 
     [Fact]
+    public async Task Cancel_can_reach_the_bridge_before_its_start()
+    {
+        var controller = new FakeSessionController();
+        var (bridge, _) = Create(controller);
+        await bridge.InvokeAsync("session.stop", Payload(new { startId = "first" }));
+        await bridge.InvokeAsync("session.start", Payload(new { startId = "first", settings = new { fps = 60 } }));
+        Assert.Equal(0, controller.StartCalls);
+        await bridge.InvokeAsync("session.start", Payload(new { startId = "next", settings = new { fps = 60 } }));
+        Assert.Equal(1, controller.StartCalls);
+    }
+
+    [Fact]
     public async Task Duplicate_session_start_is_ignored_while_streaming()
     {
         var controller = new FakeSessionController
@@ -1171,6 +1195,31 @@ public class HostBridgeServiceTests
         Assert.Equal(0, controller.MutatingCalls);
         Assert.Equal(0, controller.EnableKeepAliveCalls);
         Assert.Equal(0, controller.SetKeepAliveIntentCalls);
+    }
+
+    [Fact]
+    public void History_keeps_each_hold_where_it_happened()
+    {
+        var controller = new FakeSessionController { Snapshot = new SessionSnapshot { State = SessionState.Idle } };
+        var start = new DateTimeOffset(2026, 12, 22, 23, 30, 0, TimeSpan.Zero);
+        var clock = new FakeClock { UtcNow = start };
+        var (bridge, _, _, history, _) = CreateWithDeps(controller, clock);
+        using (bridge)
+        {
+            controller.RaiseSnapshot(new SessionSnapshot { State = SessionState.KeepAlive });
+            clock.UtcNow = start.AddMinutes(30);
+            controller.RaiseSnapshot(new SessionSnapshot { State = SessionState.Streaming });
+            clock.UtcNow = start.AddMinutes(90);
+            controller.RaiseSnapshot(new SessionSnapshot { State = SessionState.KeepAlive });
+            clock.UtcNow = start.AddMinutes(95);
+            controller.RaiseSnapshot(new SessionSnapshot { State = SessionState.Idle });
+
+            var record = Assert.Single(history.Snapshot());
+            Assert.Equal(35, record.Held);
+            Assert.Collection(record.HeldSpans!,
+                first => Assert.Equal(new UiHeldSpan(start, start.AddMinutes(30)), first),
+                last => Assert.Equal(new UiHeldSpan(start.AddMinutes(90), clock.UtcNow), last));
+        }
     }
 
     [Fact]

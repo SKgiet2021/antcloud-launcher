@@ -89,6 +89,21 @@ public sealed class HostNativeShellTests
     }
 
     [Fact]
+    public async Task Refused_text_tells_the_owner_to_open_the_full_stream()
+    {
+        var host = new FakeHost();
+        var shell = new HostNativeShell(host.CallAsync, typeText: _ => Task.FromResult(false));
+
+        var refused = await shell.PasteClipboardAsync("hello");
+
+        Assert.False(refused.Ok);
+        Assert.Equal(
+            "Open the stream in its full size first, then send the text.",
+            refused.Message);
+        Assert.DoesNotContain(host.Calls, call => call.Method == "window.showStream");
+    }
+
+    [Fact]
     public async Task Text_is_refused_without_a_stream_or_without_text()
     {
         var host = new FakeHost();

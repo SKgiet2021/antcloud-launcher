@@ -13,6 +13,14 @@ const SAYS: Record<string, string> = {
   secondDisplayUnavailable: "This version does not include the second display.",
 };
 
+/** Stop was pressed on a reconnect offer: this Mac was never connected to the PC. */
+export const STOP_NOT_CONNECTED =
+  "This Mac is not connected to your PC, so it could not stop it. Connect first and then stop it, or stop it on the device that is streaming it.";
+
+/** Stop was pressed with the connection to the server gone; the PC turns itself off in time. */
+export const STOP_NOT_SENT =
+  "The stop may not have reached your PC. Without a connection it usually turns itself off after about 90 seconds.";
+
 /** What to say when a call to the app failed. The app answers with a sentence or
  *  with a code such as "offline"; a code is never shown as it is. */
 export function failureText(error: unknown, fallback = "Try again."): string {

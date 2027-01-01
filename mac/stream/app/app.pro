@@ -175,7 +175,9 @@ macx {
 SOURCES += \
     backend/nvaddress.cpp \
     backend/nvapp.cpp \
+    backend/seconddisplay.cpp \
     cli/pair.cpp \
+    cli/seconddisplaycli.cpp \
     main.cpp \
     backend/computerseeker.cpp \
     backend/identitymanager.cpp \
@@ -217,7 +219,9 @@ SOURCES += \
 HEADERS += \
     backend/nvaddress.h \
     backend/nvapp.h \
+    backend/seconddisplay.h \
     cli/pair.h \
+    cli/seconddisplaycli.h \
     settings/compatfetcher.h \
     settings/mappingfetcher.h \
     utils.h \

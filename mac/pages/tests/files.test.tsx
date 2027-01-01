@@ -92,6 +92,7 @@ describe("FileTray", () => {
         { id: "f-9", name: "bad?.bin", totalBytes: 5, sentBytes: 0, state: "failed", error: "badName" },
         { id: "f-10", name: "x.bin", totalBytes: 5, sentBytes: 0, state: "failed", error: "helperOld" },
         { id: "f-11", name: "y.bin", totalBytes: 5, sentBytes: 0, state: "failed", error: "failed" },
+        { id: "f-12", name: "moved.bin", totalBytes: 5, sentBytes: 5, state: "failed", error: "changedSaved" },
       ],
     });
     const target = await mount();
@@ -107,6 +108,7 @@ describe("FileTray", () => {
       "The name cannot be used on a PC. Rename it and try again.",
       "The helper on your cloud PC needs an update before it can take files.",
       "The file was not sent. Try again.",
+      "It changed while it was being sent. The copy on your PC may be incomplete. Send it again.",
       "PC helper settings",
     ]) {
       expect(target.textContent).toContain(text);

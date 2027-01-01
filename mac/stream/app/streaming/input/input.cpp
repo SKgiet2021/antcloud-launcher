@@ -4,6 +4,7 @@
 #include "streaming/session.h"
 #include "settings/mappingmanager.h"
 #include "path.h"
+#include "backend/seconddisplay.h"
 #include "utils.h"
 #ifdef Q_OS_DARWIN
 #include "backend/macrawmouse.h"
@@ -27,6 +28,7 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
       m_PendingMouseButtonsAllUpOnVideoRegionLeave(false),
       m_PointerRegionLockActive(false),
       m_PointerRegionLockToggledByUser(false),
+      m_MouseButtonHolds(),
       m_MouseButtonsDown(),
       m_ButtonsHeldFromCapture(0),
       m_FakeCaptureActive(false),
@@ -49,6 +51,12 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     // System keys are always captured when running without a DE
     if (!WMUtils::isRunningDesktopEnvironment()) {
         m_CaptureSystemKeysMode = StreamingPreferences::CSK_ALWAYS;
+    }
+
+    if (SecondDisplay::isEnabled()) {
+        // Always absolute and never captured, with no keyboard grab.
+        m_AbsoluteMouseMode = true;
+        m_CaptureSystemKeysMode = StreamingPreferences::CSK_OFF;
     }
 
     // Allow gamepad input when the app doesn't have focus if requested
@@ -163,6 +171,16 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     m_SpecialKeyCombos[KeyComboSaveReplay].enabled = false;
 #endif
 
+    SDL_zero(m_GamepadState);
+    SDL_zero(m_LastTouchDownEvent);
+    SDL_zero(m_LastTouchUpEvent);
+    SDL_zero(m_TouchDownEvent);
+    if (SecondDisplay::isEnabled()) {
+        // Only the main connection should add controllers to the PC.
+        m_GamepadMask = 0;
+        return;
+    }
+
     m_OldIgnoreDevices = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES);
     m_OldIgnoreDevicesExcept = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);
 
@@ -237,11 +255,6 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     // causing gamepads to unexpectedly disappear and reappear on the host
     // during stream startup as we detect currently attached gamepads one at a time.
     m_GamepadMask = getAttachedGamepadMask();
-
-    SDL_zero(m_GamepadState);
-    SDL_zero(m_LastTouchDownEvent);
-    SDL_zero(m_LastTouchUpEvent);
-    SDL_zero(m_TouchDownEvent);
 }
 
 SdlInputHandler::~SdlInputHandler()
@@ -269,6 +282,10 @@ SdlInputHandler::~SdlInputHandler()
     SDL_RemoveTimer(m_LeftButtonReleaseTimer);
     SDL_RemoveTimer(m_RightButtonReleaseTimer);
     SDL_RemoveTimer(m_DragTimer);
+
+    if (SecondDisplay::isEnabled()) {
+        return;
+    }
 
 #if !SDL_VERSION_ATLEAST(2, 0, 9)
     SDL_QuitSubSystem(SDL_INIT_HAPTIC);
@@ -300,9 +317,9 @@ SdlInputHandler::~SdlInputHandler()
 void SdlInputHandler::setWindow(SDL_Window *window)
 {
 #ifdef Q_OS_DARWIN
-    if (window != nullptr) {
+    if (window != nullptr && !SecondDisplay::isEnabled()) {
         macStartRawMouse([this](int dx, int dy) {
-            if (!m_AbsoluteMouseMode && isCaptureActive() && SDL_GetKeyboardFocus() == m_Window) {
+            if (!m_Watching && !m_AbsoluteMouseMode && isCaptureActive() && SDL_GetKeyboardFocus() == m_Window) {
                 LiSendMouseMoveEvent((short)dx, (short)dy);
             }
         });
@@ -327,7 +344,13 @@ void SdlInputHandler::raiseAllKeys()
                 (int)m_KeysDown.count());
 
     for (auto keyDown : m_KeysDown) {
-        LiSendKeyboardEvent(keyDown, KEY_ACTION_UP, 0);
+        PendingRelease release = {};
+        release.isKey = true;
+        release.highBit = false;
+        release.keyCode = keyDown;
+        release.modifiers = 0;
+        release.flags = 0;
+        sendOrQueueRelease(release);
     }
 
     m_KeysDown.clear();
@@ -337,11 +360,130 @@ void SdlInputHandler::raiseAllMouseButtons()
 {
     for (int i = SDL_BUTTON_LEFT; i <= SDL_BUTTON_X2; i++) {
         if (m_MouseButtonsDown[i] != 0) {
-            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, m_MouseButtonsDown[i]);
+            const int button = m_MouseButtonsDown[i];
             m_MouseButtonsDown[i] = 0;
             m_ButtonsHeldFromCapture |= SDL_BUTTON(i);
+            releaseMouseButton(button, MouseButtonHolderMouse);
         }
     }
+}
+
+void SdlInputHandler::releaseOwnerMouseButtons()
+{
+    raiseAllMouseButtons();
+    for (GamepadState& state : m_GamepadState) {
+        if (state.controller != nullptr) {
+            releaseControllerMouseButtons(&state);
+        }
+    }
+}
+
+bool SdlInputHandler::pressMouseButton(int button, MouseButtonHolder holder)
+{
+    if (button < BUTTON_LEFT || button > BUTTON_X2) {
+        return false;
+    }
+    if (holder != MouseButtonHolderGamepad && m_MouseButtonHolds[holder][button] > 0) {
+        return true;
+    }
+
+    // A press must not jump ahead of a release of the same button the PC refused.
+    flushPendingRelease(false, 0, button);
+
+    int holders = 0;
+    for (int i = 0; i < MouseButtonHolderCount; i++) {
+        holders += m_MouseButtonHolds[i][button];
+    }
+    if (holders == 0 && LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button) != 0) {
+        return false;
+    }
+    m_MouseButtonHolds[holder][button]++;
+    return true;
+}
+
+bool SdlInputHandler::releaseMouseButton(int button, MouseButtonHolder holder)
+{
+    if (button < BUTTON_LEFT || button > BUTTON_X2 ||
+            m_MouseButtonHolds[holder][button] <= 0) {
+        return true;
+    }
+    m_MouseButtonHolds[holder][button]--;
+
+    int holders = 0;
+    for (int i = 0; i < MouseButtonHolderCount; i++) {
+        holders += m_MouseButtonHolds[i][button];
+    }
+    if (holders != 0) {
+        return true;
+    }
+
+    PendingRelease release = {};
+    release.isKey = false;
+    release.button = button;
+    if (holder == MouseButtonHolderVega) {
+        // Vega retries a refused release itself, so its hold stays until then.
+        if (!sendRelease(release)) {
+            m_MouseButtonHolds[holder][button]++;
+            return false;
+        }
+        return true;
+    }
+    sendOrQueueRelease(release);
+    return true;
+}
+
+void SdlInputHandler::releaseControllerMouseButtons(GamepadState* state)
+{
+    for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
+        const int bit = 1 << (button - 1);
+        if (state->emulatedMouseButtons & bit) {
+            state->emulatedMouseButtons &= ~bit;
+            releaseMouseButton(button, MouseButtonHolderGamepad);
+        }
+    }
+}
+
+bool SdlInputHandler::sendRelease(const PendingRelease& release)
+{
+    if (release.isKey) {
+        const short keyCode = release.highBit ? (short)(0x8000 | release.keyCode) : release.keyCode;
+        return LiSendKeyboardEvent2(keyCode, KEY_ACTION_UP, release.modifiers, release.flags) == 0;
+    }
+    return LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, release.button) == 0;
+}
+
+void SdlInputHandler::sendOrQueueRelease(const PendingRelease& release)
+{
+    if (!sendRelease(release)) {
+        m_PendingReleases.append(release);
+    }
+}
+
+void SdlInputHandler::flushPendingRelease(bool isKey, short keyCode, int button)
+{
+    for (int i = 0; i < m_PendingReleases.size(); ) {
+        const PendingRelease& release = m_PendingReleases[i];
+        if (release.isKey == isKey &&
+                (isKey ? release.keyCode == keyCode : release.button == button)) {
+            // The new press decides the order: send the old release now or drop it.
+            sendRelease(release);
+            m_PendingReleases.removeAt(i);
+        }
+        else {
+            i++;
+        }
+    }
+}
+
+bool SdlInputHandler::retryPendingReleases()
+{
+    while (!m_PendingReleases.isEmpty()) {
+        if (!sendRelease(m_PendingReleases.first())) {
+            return false;
+        }
+        m_PendingReleases.removeFirst();
+    }
+    return true;
 }
 
 void SdlInputHandler::notifyMouseLeave()
@@ -352,7 +494,7 @@ void SdlInputHandler::notifyMouseLeave()
     //
     // On macOS and X11, capturing the mouse allows us to receive mouse motion outside the
     // window (button up already worked without capture).
-    if (m_AbsoluteMouseMode && isCaptureActive()) {
+    if (m_AbsoluteMouseMode && isCaptureActive() && !SecondDisplay::isEnabled()) {
         // NB: Not using SDL_GetGlobalMouseState() because we want our state not the system's
         Uint32 mouseState = SDL_GetMouseState(nullptr, nullptr);
         for (Uint32 button = SDL_BUTTON_LEFT; button <= SDL_BUTTON_X2; button++) {
@@ -401,7 +543,8 @@ bool SdlInputHandler::isCaptureActive()
 void SdlInputHandler::updateKeyboardGrabState()
 {
     // Always update the grab state so the runtime toggle can ungrab too.
-    bool shouldGrab = m_CaptureSystemKeysMode != StreamingPreferences::CSK_OFF && isCaptureActive();
+    bool shouldGrab = !SecondDisplay::isEnabled() &&
+            m_CaptureSystemKeysMode != StreamingPreferences::CSK_OFF && isCaptureActive();
     Uint32 windowFlags = SDL_GetWindowFlags(m_Window);
     if (m_CaptureSystemKeysMode == StreamingPreferences::CSK_FULLSCREEN &&
             !(windowFlags & SDL_WINDOW_FULLSCREEN)) {
@@ -463,7 +606,7 @@ void SdlInputHandler::setCaptureActive(bool active)
 {
     if (active) {
         // If we're in relative mode, try to activate SDL's relative mouse mode
-        if (m_AbsoluteMouseMode || SDL_SetRelativeMouseMode(SDL_TRUE) < 0) {
+        if (m_AbsoluteMouseMode || SecondDisplay::isEnabled() || SDL_SetRelativeMouseMode(SDL_TRUE) < 0) {
             // Relative mouse mode didn't work or was disabled, so we'll just hide the cursor
             SDL_ShowCursor(m_MouseCursorCapturedVisibilityState);
             m_FakeCaptureActive = true;
@@ -518,7 +661,7 @@ void SdlInputHandler::setCaptureActive(bool active)
 
 void SdlInputHandler::setMouseFree(bool free, bool capture)
 {
-    if (m_AbsoluteMouseMode == free) {
+    if (SecondDisplay::isEnabled() || m_AbsoluteMouseMode == free) {
         return;
     }
 

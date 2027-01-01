@@ -32,11 +32,23 @@ public class AutoQualityBridgeTests
                 }
             }
         }
+
+        public List<(string Event, object? Payload)> Events
+        {
+            get
+            {
+                lock (_events)
+                {
+                    return _events.ToList();
+                }
+            }
+        }
     }
 
     private sealed class SwitchRecordingService : IRecordingService
     {
         private UiRecordingStatus _status = new() { State = "Idle" };
+        private readonly List<(bool Enabled, int Seconds)> _replayConfigures = new();
         public UiRecordingStatus Status => _status;
         public event EventHandler<UiRecordingStatus>? Changed;
         public Task<UiRecordingStatus> StartAsync(UiRecordingRequest? request, CancellationToken ct = default) => Task.FromResult(_status);
@@ -44,6 +56,28 @@ public class AutoQualityBridgeTests
         public UiRecordingStatus Resume() => _status;
         public UiRecordingStatus Stop() => _status;
         public UiScreenshotResult Screenshot(string? format = null) => new() { Ok = true };
+
+        public (bool Enabled, int Seconds)[] ReplayConfigures
+        {
+            get
+            {
+                lock (_replayConfigures)
+                {
+                    return _replayConfigures.ToArray();
+                }
+            }
+        }
+
+        public Task ConfigureReplayAsync(bool enabled, int seconds, CancellationToken ct = default)
+        {
+            lock (_replayConfigures)
+            {
+                _replayConfigures.Add((enabled, seconds));
+            }
+
+            return Task.CompletedTask;
+        }
+
         public void SetState(string state)
         {
             _status = new UiRecordingStatus { State = state };
@@ -198,6 +232,27 @@ public class AutoQualityBridgeTests
         Assert.Equal(6000, harness.Launcher.LastSettings!.BitrateKbps);
         Assert.Equal(SessionState.Streaming, harness.Controller.Snapshot.State);
         Assert.True(harness.Sink.LastQuality is { Lowered: true, BitrateKbps: 6000 });
+    }
+
+    [Fact]
+    public async Task Replay_settings_are_sent_again_to_the_new_window_after_lowering_the_picture()
+    {
+        using var harness = await StreamingAsync();
+        await harness.Bridge.InvokeAsync("settings.set", Payload(new { instantReplay = true, instantReplaySeconds = 30 }));
+        await Wait.UntilAsync(() => harness.Recording.ReplayConfigures.Contains((true, 30)));
+        var before = harness.Recording.ReplayConfigures.Length;
+        var startedBefore = harness.Sink.Events.Count(e =>
+            e.Event == "session.event" && JsonSerializer.Serialize(e.Payload).Contains("stream-started"));
+
+        await harness.Bridge.InvokeAsync("session.lowerQuality", Payload(new { accept = true }));
+        await Wait.UntilAsync(() => harness.Launcher.LaunchCalls == 2 &&
+                                    harness.Controller.QualityState.Lowered &&
+                                    harness.Recording.ReplayConfigures.Length > before);
+
+        Assert.Equal((true, 30), harness.Recording.ReplayConfigures[^1]);
+        Assert.Equal(SessionState.Streaming, harness.Controller.Snapshot.State);
+        Assert.Equal(startedBefore, harness.Sink.Events.Count(e =>
+            e.Event == "session.event" && JsonSerializer.Serialize(e.Payload).Contains("stream-started")));
     }
 
     [Fact]

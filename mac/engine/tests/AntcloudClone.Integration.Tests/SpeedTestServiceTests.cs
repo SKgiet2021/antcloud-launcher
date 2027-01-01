@@ -318,11 +318,25 @@ public class SpeedTestServiceTests
             TimeSpan.FromMilliseconds(250));
 
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.RunAsync());
+        var error = await Assert.ThrowsAsync<TimeoutException>(() => service.RunAsync());
         clock.Stop();
 
+        Assert.DoesNotContain("cancel", error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5), $"run took {clock.Elapsed}");
         Assert.Null(service.Last);
         Assert.False(service.IsRunning);
+    }
+
+    [Fact]
+    public async Task A_cancelled_caller_is_still_a_cancellation()
+    {
+        using var latency = new LocalLatencyServer();
+        var service = Build(
+            new ScriptedHandler((_, _) => Task.FromResult(FastDownload())),
+            latency.Port);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.RunAsync(ct: cts.Token));
     }
 }

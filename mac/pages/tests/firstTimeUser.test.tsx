@@ -26,6 +26,8 @@ function bridge(state: string) {
   const invoke = vi.fn(async (method: string) => {
     if (method === "link.status") return { available: true, state, canSignIn: false };
     if (method === "games.list") return { helper: "unknown", games: [], pending: null };
+    if (method === "secondDisplay.status")
+      return { running: false, state: "notReady", reason: "linkOff", pin: null };
     return null;
   });
   (window as unknown as { nova?: unknown }).nova = { invoke, on: () => () => {} };
@@ -59,11 +61,11 @@ describe("someone who never set the extras up", () => {
     expect((await show(<GamesScreen />)).textContent).toContain("half a minute");
   });
 
-  it("cannot press the second display, which would only answer with an error", async () => {
+  it("says the second display waits for the private link on this Mac", async () => {
     const invoke = bridge("off");
-    const button = (await show(<SecondDisplayPilot />)).querySelector("button")!;
-    expect(button.textContent).toContain("coming later");
-    expect(button.disabled).toBe(true);
-    expect(invoke).not.toHaveBeenCalled();
+    const page = await show(<SecondDisplayPilot />);
+    expect(invoke).toHaveBeenCalledWith("secondDisplay.status");
+    expect(page.textContent).toContain("The private link isn't connected yet.");
+    expect(page.querySelector("button")!.textContent).toBe("Try again");
   });
 });

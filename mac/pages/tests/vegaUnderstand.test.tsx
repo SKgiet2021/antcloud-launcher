@@ -24,7 +24,7 @@ function state(patch: Patch = {}): NovaState {
     totalMinutes: 2400,
     reserveMinutes: 60,
     projection: { kind: "none" },
-    settings: defaultSettings(),
+    settings: { ...defaultSettings(), clipboardSync: true },
     stream: null,
     heldSec: 0,
     idleSec: 0,

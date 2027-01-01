@@ -460,7 +460,7 @@ export function ModelPicker({
                   setShowOthers(true);
                 }}
               >
-                Show {others.length} others
+                Show {others.length} {others.length === 1 ? "other" : "others"}
               </Btn>
             </div>
           )}

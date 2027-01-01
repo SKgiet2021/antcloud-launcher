@@ -65,9 +65,14 @@ public sealed class HostNativeShell : INativeShell
             return new UiClipboardResult { Ok = false, Message = "There is no text on the clipboard." };
         }
 
-        if (_typeText is null || !await _typeText(text).ConfigureAwait(false))
+        if (_typeText is null)
         {
             return new UiClipboardResult { Ok = false, Message = "Start a stream first. The stream window is not open." };
+        }
+
+        if (!await _typeText(text).ConfigureAwait(false))
+        {
+            return new UiClipboardResult { Ok = false, Message = "Open the stream in its full size first, then send the text." };
         }
 
         ShowStream();

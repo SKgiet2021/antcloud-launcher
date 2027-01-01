@@ -78,7 +78,9 @@ void SdlInputHandler::sendGamepadState(GamepadState* state)
     // When in single controller mode, merge all gamepad state together
     if (!m_MultiController) {
         for (int i = 0; i < MAX_GAMEPADS; i++) {
-            if (m_GamepadState[i].index == state->index) {
+            // A gamepad in mouse mode is not heard as a gamepad here.
+            if (m_GamepadState[i].index == state->index &&
+                    m_GamepadState[i].mouseEmulationTimer == 0) {
                 buttons |= m_GamepadState[i].buttons;
                 if (lt < m_GamepadState[i].lt) {
                     lt = m_GamepadState[i].lt;
@@ -110,6 +112,21 @@ void SdlInputHandler::sendGamepadState(GamepadState* state)
                                lsY,
                                rsX,
                                rsY);
+}
+
+void SdlInputHandler::sendCombinedGamepadState(short index)
+{
+    // In single controller mode the others still share this index.
+    if (!m_MultiController) {
+        for (int i = 0; i < MAX_GAMEPADS; i++) {
+            if (m_GamepadState[i].controller != nullptr &&
+                    m_GamepadState[i].mouseEmulationTimer == 0) {
+                sendGamepadState(&m_GamepadState[i]);
+                return;
+            }
+        }
+    }
+    LiSendMultiControllerEvent(index, m_GamepadMask, 0, 0, 0, 0, 0, 0, 0);
 }
 
 void SdlInputHandler::releaseAllGamepads()
@@ -175,24 +192,56 @@ void SdlInputHandler::sendGamepadBatteryState(GamepadState* state, SDL_JoystickP
     LiSendControllerBatteryEvent(state->index, batteryState, batteryPercentage);
 }
 
-// A button that is held when the mouse mode ends would stay down on the PC.
-static void releaseMouseButtons()
+static int mouseButtonForControllerButton(Uint8 button)
 {
-    for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
-        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
+    switch (button) {
+    case SDL_CONTROLLER_BUTTON_A:
+        return BUTTON_LEFT;
+    case SDL_CONTROLLER_BUTTON_B:
+        return BUTTON_RIGHT;
+    case SDL_CONTROLLER_BUTTON_X:
+        return BUTTON_MIDDLE;
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
+        return BUTTON_X1;
+    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
+        return BUTTON_X2;
+    default:
+        return 0;
     }
 }
 
 Uint32 SdlInputHandler::mouseEmulationTimerCallback(Uint32 interval, void *param)
 {
+    auto gamepad = reinterpret_cast<GamepadState*>(param);
+    // Only queue the tick; the SDL thread looks up the controller, which may be gone.
+    if (SDL_AtomicCAS(&gamepad->mouseTickPending, 0, 1)) {
+        SDL_Event event = {};
+        event.type = SDL_USEREVENT;
+        event.user.code = SDL_CODE_GAMEPAD_MOUSE_TICK;
+        event.user.data1 = (void*)(uintptr_t)gamepad->jsId;
+        if (SDL_PushEvent(&event) <= 0) {
+            SDL_AtomicSet(&gamepad->mouseTickPending, 0);
+        }
+    }
+    return interval;
+}
+
+void SdlInputHandler::handleMouseEmulationTick(SDL_JoystickID id)
+{
+    GamepadState* gamepad = findStateForGamepad(id);
+    if (gamepad == nullptr) {
+        return;
+    }
+    SDL_AtomicSet(&gamepad->mouseTickPending, 0);
+    if (gamepad->mouseEmulationTimer == 0) {
+        return;
+    }
 #ifdef Q_OS_DARWIN
     // A hidden window or the small watching window must not feed mouse motion to the remote PC.
     if (!Session::isStreamVisible() || Session::isMiniStream()) {
-        return interval;
+        return;
     }
 #endif
-
-    auto gamepad = reinterpret_cast<GamepadState*>(param);
 
     int rawX;
     int rawY;
@@ -223,8 +272,6 @@ Uint32 SdlInputHandler::mouseEmulationTimerCallback(Uint32 interval, void *param
     if (deltaX != 0 || deltaY != 0) {
         LiSendMouseMoveEvent((short)deltaX, (short)deltaY);
     }
-
-    return interval;
 }
 
 void SdlInputHandler::handleControllerAxisEvent(SDL_ControllerAxisEvent* event)
@@ -274,6 +321,11 @@ void SdlInputHandler::handleControllerAxisEvent(SDL_ControllerAxisEvent* event)
         // stick went after the button was pressed, and lose where it was before.
         if (SDL_PeepEvents(&nextEvent, 1, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT) <= 0 ||
                 nextEvent.type != SDL_CONTROLLERAXISMOTION) {
+            break;
+        }
+
+        // While the stream is hidden only centred sticks pass. Leave the others to the event loop, which drops them.
+        if (!Session::isStreamVisible() && nextEvent.caxis.value != 0) {
             break;
         }
 
@@ -331,20 +383,13 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
             state->lastStartDownTime = SDL_GetTicks();
         }
         else if (state->mouseEmulationTimer != 0) {
-            if (event->button == SDL_CONTROLLER_BUTTON_A) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
-            }
-            else if (event->button == SDL_CONTROLLER_BUTTON_B) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_RIGHT);
-            }
-            else if (event->button == SDL_CONTROLLER_BUTTON_X) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_MIDDLE);
-            }
-            else if (event->button == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_X1);
-            }
-            else if (event->button == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_X2);
+            const int button = mouseButtonForControllerButton(event->button);
+            if (button != 0) {
+                const int bit = 1 << (button - 1);
+                if (!(state->emulatedMouseButtons & bit) &&
+                        pressMouseButton(button, MouseButtonHolderGamepad)) {
+                    state->emulatedMouseButtons |= bit;
+                }
             }
             else if (event->button == SDL_CONTROLLER_BUTTON_DPAD_UP) {
                 LiSendScrollEvent(1);
@@ -369,7 +414,7 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
                 if (state->mouseEmulationTimer != 0) {
                     SDL_RemoveTimer(state->mouseEmulationTimer);
                     state->mouseEmulationTimer = 0;
-                    releaseMouseButtons();
+                    releaseControllerMouseButtons(state);
 
                     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                                 "Mouse emulation deactivated");
@@ -378,10 +423,10 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
                 else if (m_GamepadMouse) {
                     // The PC hears nothing more from this gamepad as such, so let go
                     // of everything, also of a stick that is held right now.
-                    LiSendMultiControllerEvent(state->index, m_GamepadMask,
-                                               0, 0, 0, 0, 0, 0, 0);
-
+                    // A tick left from an earlier gamepad must not block this one.
+                    SDL_AtomicSet(&state->mouseTickPending, 0);
                     state->mouseEmulationTimer = SDL_AddTimer(MOUSE_EMULATION_POLLING_INTERVAL, SdlInputHandler::mouseEmulationTimerCallback, state);
+                    sendCombinedGamepadState(state->index);
 
                     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                                 "Mouse emulation active");
@@ -390,20 +435,13 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
             }
         }
         else if (state->mouseEmulationTimer != 0) {
-            if (event->button == SDL_CONTROLLER_BUTTON_A) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
-            }
-            else if (event->button == SDL_CONTROLLER_BUTTON_B) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
-            }
-            else if (event->button == SDL_CONTROLLER_BUTTON_X) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_MIDDLE);
-            }
-            else if (event->button == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_X1);
-            }
-            else if (event->button == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_X2);
+            const int button = mouseButtonForControllerButton(event->button);
+            if (button != 0) {
+                const int bit = 1 << (button - 1);
+                if (state->emulatedMouseButtons & bit) {
+                    state->emulatedMouseButtons &= ~bit;
+                    releaseMouseButton(button, MouseButtonHolderGamepad);
+                }
             }
         }
     }
@@ -772,7 +810,8 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
             if (state->mouseEmulationTimer != 0) {
                 Session::get()->notifyMouseEmulationMode(false);
                 SDL_RemoveTimer(state->mouseEmulationTimer);
-                releaseMouseButtons();
+                state->mouseEmulationTimer = 0;
+                releaseControllerMouseButtons(state);
             }
 
             SDL_GameControllerClose(state->controller);
@@ -796,12 +835,13 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
                         "Gamepad %d is gone",
                         state->index);
 
-            // Send a final event to let the PC know this gamepad is gone
-            LiSendMultiControllerEvent(state->index, m_GamepadMask,
-                                       0, 0, 0, 0, 0, 0, 0);
+            const short index = state->index;
 
             // Clear all remaining state from this slot
             SDL_memset(state, 0, sizeof(*state));
+
+            // Let the PC know this gamepad is gone, or what the others still hold.
+            sendCombinedGamepadState(index);
         }
     }
 }

@@ -1,9 +1,11 @@
 // Antcloud fork modification: see MODIFICATIONS.md in the distributed source archive.
 #include "streaming/session.h"
 #include "backend/ipcmanager.h"
+#include "backend/seconddisplay.h"
 #ifdef Q_OS_DARWIN
 #include "backend/macvisibility.h"
 #include "streaming/macreplay.h"
+#include <CoreFoundation/CoreFoundation.h>
 #endif
 #include "streaming/holdwindow.h"
 
@@ -50,6 +52,9 @@ void SdlInputHandler::typeText(char* text)
 #ifdef Q_OS_DARWIN
 void SdlInputHandler::requestLauncher()
 {
+    if (SecondDisplay::isEnabled()) {
+        return;
+    }
     macYieldToLauncher();
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                 "Antcloud launcher requested");
@@ -64,6 +69,17 @@ void SdlInputHandler::leaveStream()
 
 void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
 {
+    if (SecondDisplay::isEnabled()) {
+        // The second display never announces the main stream's shortcuts.
+        if (combo == KeyComboQuit) {
+            SDL_Event event {};
+            event.type = SDL_QUIT;
+            event.quit.timestamp = SDL_GetTicks();
+            SDL_PushEvent(&event);
+        }
+        return;
+    }
+
     switch (combo) {
     case KeyComboQuit:
 #ifdef Q_OS_DARWIN
@@ -266,67 +282,87 @@ char vegaModifiers(const QList<int>& keys)
 }
 }
 
-bool SdlInputHandler::vegaKey(int vk, bool down)
+SdlInputHandler::VegaResult SdlInputHandler::VegaHeld::key(int vk, bool down)
 {
     if (vk <= 0 || vk > 0xFF) {
-        return false;
+        return VegaResult::Invalid;
     }
+    // A modifier sends its own flag on the way down and not on the way up.
+    auto nextKeys = keys;
     if (down) {
-        if (!m_VegaKeysDown.contains(vk)) {
-            m_VegaKeysDown.append(vk);
+        if (!nextKeys.contains(vk)) {
+            nextKeys.append(vk);
         }
     }
     else {
-        m_VegaKeysDown.removeAll(vk);
+        nextKeys.removeAll(vk);
     }
-    // A modifier sends its own flag on the way down and not on the way up.
-    LiSendKeyboardEvent((short)(0x8000 | vk),
-                        down ? KEY_ACTION_DOWN : KEY_ACTION_UP,
-                        vegaModifiers(m_VegaKeysDown));
-    return true;
+    if (LiSendKeyboardEvent((short)(0x8000 | vk), down ? KEY_ACTION_DOWN : KEY_ACTION_UP,
+                            vegaModifiers(nextKeys)) != 0) {
+        return VegaResult::Busy;
+    }
+    keys = std::move(nextKeys);
+    return VegaResult::Sent;
 }
 
-void SdlInputHandler::vegaText(const QString& text)
+bool SdlInputHandler::vegaText(const QString& text)
 {
     if (text.isEmpty()) {
-        return;
+        return true;
     }
     QByteArray utf8 = text.toUtf8();
     // Like typeText, CRLF is one line ending, not two.
     utf8.replace("\r\n", "\n");
-    LiSendUtf8TextEvent(utf8.constData(), (unsigned int)utf8.size());
+    return LiSendUtf8TextEvent(utf8.constData(), (unsigned int)utf8.size()) == 0;
 }
 
-void SdlInputHandler::releaseVegaInputs()
+bool SdlInputHandler::VegaHeld::release(SdlInputHandler* handler)
 {
-    for (int button : std::as_const(m_VegaButtonsDown)) {
-        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
+    while (!buttons.isEmpty()) {
+        const int button = buttons.last();
+        const bool sent = handler != nullptr ?
+                    handler->releaseMouseButton(button, MouseButtonHolderVega) :
+                    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button) == 0;
+        if (!sent) {
+            return false;
+        }
+        buttons.removeLast();
     }
-    m_VegaButtonsDown.clear();
 
     // Newest first, so a modifier is still reported while the key it belongs to goes up.
-    while (!m_VegaKeysDown.isEmpty()) {
-        const int vk = m_VegaKeysDown.takeLast();
-        LiSendKeyboardEvent((short)(0x8000 | vk), KEY_ACTION_UP, vegaModifiers(m_VegaKeysDown));
+    while (!keys.isEmpty()) {
+        if (key(keys.last(), false) != VegaResult::Sent) {
+            return false;
+        }
     }
+    return true;
 }
 
 void SdlInputHandler::sendStandInKey(short keyCode, bool down)
 {
     if (down) {
+        flushPendingRelease(true, keyCode, 0);
+        const char modifiers = keyCode == CommandKey::VkLeftControl ? MODIFIER_CTRL :
+                    keyCode == CommandKey::VkLeftAlt ? MODIFIER_ALT : MODIFIER_META;
+        if (LiSendKeyboardEvent(0x8000 | keyCode, KEY_ACTION_DOWN, modifiers) != 0) {
+            return;
+        }
         m_KeysDown.insert(keyCode);
+        return;
     }
-    else if (!m_KeysDown.remove(keyCode)) {
+
+    if (!m_KeysDown.remove(keyCode)) {
         // Its own release came through already.
         return;
     }
 
-    char modifiers = 0;
-    if (down) {
-        modifiers = keyCode == CommandKey::VkLeftControl ? MODIFIER_CTRL :
-                    keyCode == CommandKey::VkLeftAlt ? MODIFIER_ALT : MODIFIER_META;
-    }
-    LiSendKeyboardEvent(0x8000 | keyCode, down ? KEY_ACTION_DOWN : KEY_ACTION_UP, modifiers);
+    PendingRelease release = {};
+    release.isKey = true;
+    release.highBit = true;
+    release.keyCode = keyCode;
+    release.modifiers = 0;
+    release.flags = 0;
+    sendOrQueueRelease(release);
 }
 #endif
 
@@ -339,6 +375,12 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
     if (event->repeat) {
         // Ignore repeat key down events
         SDL_assert(event->state == SDL_PRESSED);
+        return;
+    }
+
+    if (SecondDisplay::isEnabled() && m_Window != nullptr &&
+            (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_INPUT_FOCUS) == 0) {
+        // Keys go to the second display only while its window is focused.
         return;
     }
 
@@ -356,8 +398,16 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
 
     // A very quick press comes before macOS has the shortcuts back, so it is passed on from
     // here. With Vega switched off nobody listens, and the PC gets the keys as ever.
-    if (shortcutKeysHeld && event->state == SDL_PRESSED && event->keysym.scancode == SDL_SCANCODE_SPACE) {
-        macPassVegaShortcut();
+    if (!SecondDisplay::isEnabled() && shortcutKeysHeld && event->state == SDL_PRESSED) {
+        if (event->keysym.scancode == SDL_SCANCODE_SPACE) {
+            macPassVegaShortcut();
+        } else if (event->keysym.scancode == SDL_SCANCODE_M) {
+            // Control-Option-M mutes Vega in a live talk. Its own name keeps it apart from Space,
+            // which shows, hides or stops the bar.
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDistributedCenter(),
+                                                 CFSTR("com.antcloud-clone.vega-mute-shortcut"),
+                                                 NULL, NULL, true);
+        }
     }
 #endif
 
@@ -368,7 +418,8 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
         }
         const SDL_Keycode sym = event->keysym.sym;
         const SDL_Scancode scancode = event->keysym.scancode;
-        const Uint8 mods = event->keysym.mod;
+        const Uint16 mods = event->keysym.mod;
+        const bool ctrlAltShift = (mods & KMOD_CTRL) && (mods & KMOD_ALT) && (mods & KMOD_SHIFT);
         const auto pressed = [&](SDL_Keycode key, SDL_Scancode code) {
             return sym == key || scancode == code;
         };
@@ -385,10 +436,14 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
             requestLauncher();
         }
 #endif
-        else if ((mods & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT)) == (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT) &&
-                 pressed(SDLK_p, SDL_SCANCODE_P)) {
+        else if (ctrlAltShift && pressed(SDLK_p, SDL_SCANCODE_P)) {
             performSpecialKeyCombo(KeyComboToggleMini);
         }
+#ifdef Q_OS_DARWIN
+        else if (ctrlAltShift && pressed(SDLK_r, SDL_SCANCODE_R)) {
+            performSpecialKeyCombo(KeyComboSaveReplay);
+        }
+#endif
         return;
     }
 
@@ -777,6 +832,12 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
 
     // Track the key state so we always know which keys are down
     if (event->state == SDL_PRESSED) {
+        // A new press must not jump ahead of a release of this key the PC refused.
+        flushPendingRelease(true, keyCode, 0);
+        if (LiSendKeyboardEvent2(0x8000 | keyCode, KEY_ACTION_DOWN, modifiers, flags) != 0) {
+            // The PC never heard the press.
+            return;
+        }
         m_KeysDown.insert(keyCode);
 #ifdef Q_OS_DARWIN
         if (commandHeld && !(event->keysym.scancode >= SDL_SCANCODE_LCTRL && event->keysym.scancode <= SDL_SCANCODE_RGUI)) {
@@ -785,15 +846,19 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
 #endif
     }
     else {
-        m_KeysDown.remove(keyCode);
+        const bool wasDown = m_KeysDown.remove(keyCode);
 #ifdef Q_OS_DARWIN
         m_CommandKey.forget(keyCode);
 #endif
+        if (!wasDown) {
+            return;
+        }
+        PendingRelease release = {};
+        release.isKey = true;
+        release.highBit = true;
+        release.keyCode = keyCode;
+        release.modifiers = modifiers;
+        release.flags = flags;
+        sendOrQueueRelease(release);
     }
-
-    LiSendKeyboardEvent2(0x8000 | keyCode,
-                         event->state == SDL_PRESSED ?
-                             KEY_ACTION_DOWN : KEY_ACTION_UP,
-                         modifiers,
-                         flags);
 }

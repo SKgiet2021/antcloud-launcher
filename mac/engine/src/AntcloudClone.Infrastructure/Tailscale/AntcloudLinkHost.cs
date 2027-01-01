@@ -76,6 +76,18 @@ public sealed class AntcloudLinkHost : IDisposable
     /// <summary>Process id while the helper runs.</summary>
     public int? Pid { get; private set; }
 
+    /// <summary>When the running helper was started.</summary>
+    public DateTime HelperStartedAt
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _helperStartedAt;
+            }
+        }
+    }
+
     /// <summary>The file outlives the helper, so it only counts while the helper runs.</summary>
     public AntcloudLinkStatus Status
     {

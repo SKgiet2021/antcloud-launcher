@@ -43,6 +43,20 @@ public enum TalkLog {
         }
     }
 
+    /// Keeps a clean picture that went out without numbers, and names it in the log.
+    public static func shown(_ jpeg: Data) {
+        guard on, !jpeg.isEmpty else { return }
+        let number = Int(Date.now.timeIntervalSince1970 * 10)
+        let name = "\(number)-clean.jpg"
+        note("SHOWN  ", name)
+        queue.async {
+            guard let file = ready(name), let handle = try? FileHandle(forWritingTo: file) else { return }
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: jpeg)
+        }
+    }
+
     /// Only the owner's account may read it.
     private static func ready(_ name: String) -> URL? {
         let files = FileManager.default

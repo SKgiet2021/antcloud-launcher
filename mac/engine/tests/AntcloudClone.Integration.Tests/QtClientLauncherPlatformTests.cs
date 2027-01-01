@@ -73,6 +73,8 @@ public class QtClientLauncherPlatformTests
 
         public string[] Snapshot() => _lines.ToArray();
 
+        public bool RefuseType { get; set; }
+
         public async Task<bool> WaitForAsync(Func<string, bool> predicate, TimeSpan timeout)
         {
             var stopwatch = Stopwatch.StartNew();
@@ -117,6 +119,12 @@ public class QtClientLauncherPlatformTests
                             }
                             else
                             {
+                                if (RefuseType && line.Contains("\"cmd\":\"type\"", StringComparison.Ordinal))
+                                {
+                                    await _server.WriteAsync(
+                                        "{\"type\":\"refused\",\"cmd\":\"type\"}\n"u8.ToArray(), _cts.Token);
+                                }
+
                                 _lines.Enqueue(line);
                             }
                         }
@@ -301,6 +309,32 @@ public class QtClientLauncherPlatformTests
             var root = document.RootElement;
             Assert.Equal("mini", root.GetProperty("cmd").GetString());
             Assert.True(root.GetProperty("on").GetBoolean());
+        }
+        finally
+        {
+            Stop(process);
+        }
+    }
+
+    [Fact]
+    public async Task Refused_text_is_not_reported_as_sent_but_other_commands_are()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var process = StartSleep();
+        try
+        {
+            var client = new SystemClientProcess(process);
+            using var pipe = new ClientCommandPipe(QtClientHandshake.PipeName(process.Id))
+            {
+                RefuseType = true
+            };
+
+            Assert.False(await client.TypeTextAsync("hello"));
+            Assert.True(await client.SetMiniStreamAsync(true));
         }
         finally
         {

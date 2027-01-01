@@ -6,8 +6,8 @@
 
 & {
     # Set at release time to the SHA-256 of antcloud-link.exe in this release.
-    $Sha256 = 'A52325AC5A27A487C6050A59B0B947FF69C908F18F0B4432A4D469EF341562D5'
-    $Url = 'https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-1/antcloud-link.exe'
+    $Sha256 = '1F8856107D086C819AA71555FA933AA2C42CE773D3D299AB95F3B6880CB2F3CE'
+    $Url = 'https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-2/antcloud-link.exe'
 
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
@@ -120,7 +120,8 @@
         }
     }
 
-    # Finds a helper through the Startup shortcut, or through a running copy.
+    # Finds a helper through the host's own Startup shortcut. A copy that is
+    # running somewhere else is never taken for it.
     function Find-Installed {
         $link = @(Get-Shortcuts) | Sort-Object { -not $_.Ours } | Select-Object -First 1
         $start = $null
@@ -129,12 +130,6 @@
             $start = $link.Path
             $exe = $link.Target
             if (-not $exe) { Fail 'I could not read the Startup shortcut. Nothing was changed.' }
-        }
-        if (-not $exe) {
-            $proc = Get-Process antcloud-link -ErrorAction SilentlyContinue |
-                Where-Object { $_.Path -and (Split-Path $_.Path -Leaf) -eq 'antcloud-link.exe' } |
-                Select-Object -First 1
-            if ($proc) { $start = $exe = $proc.Path }
         }
         return @{ Start = $start; Exe = $exe }
     }
@@ -154,12 +149,6 @@
             $exe = $found.Exe
             if ($exe -and ((Split-Path $exe -Leaf) -ne 'antcloud-link.exe' -or -not (Test-Path -LiteralPath $exe))) {
                 $exe = $null
-            }
-            if (-not $exe) {
-                $proc = Get-Process antcloud-link -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Path -and (Split-Path $_.Path -Leaf) -eq 'antcloud-link.exe' } |
-                    Select-Object -First 1
-                if ($proc) { $exe = $proc.Path }
             }
             if (-not $exe) {
                 $default = Join-Path $env:LOCALAPPDATA 'AntcloudLink\bin\antcloud-link.exe'
@@ -214,12 +203,6 @@
         $found = Find-Installed
         # Windows may have taken the file away. The shortcut then gets a new one.
         if ($found.Exe -and -not (Test-Path -LiteralPath $found.Exe)) { $found.Exe = $null }
-        # A copy that runs without the shortcut would be gone after a restart.
-        $loose = $null
-        if ($found.Exe -and $found.Start -eq $found.Exe) {
-            $loose = $found.Exe
-            $found = @{ Start = $null; Exe = $null }
-        }
         # A second time in a row: a restart would break off a sign-in under way.
         if ($found.Exe -and (Test-Same $found.Exe) -and (Test-Running $found.Exe)) {
             Write-Host 'The Antcloud helper is already installed and running.'
@@ -318,10 +301,10 @@
                 Fail 'The existing file could not be copied. Nothing was changed.'
             }
         }
+        $wasRunning = Test-Running $exe
         $ok = $false
         try {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
-            if ($loose) { Stop-Helper $loose }
             Stop-Helper $exe
             Retry { Put-File $new $exe }
             Save-Shortcut $lnk $exe
@@ -341,7 +324,12 @@
                 $left = Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | Select-Object -First 1
                 if (-not $left) { Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue }
             }
-            if ($loose) { Start-Process -FilePath $loose -ErrorAction SilentlyContinue }
+            if (Get-Process antcloud-link -ErrorAction SilentlyContinue) {
+                Fail 'Another copy of the helper is already running, so nothing was changed. Close it in Task Manager (antcloud-link) and try again.'
+            }
+            if ($wasRunning) {
+                try { Start-Process -FilePath $exe -ArgumentList 'host' } catch { }
+            }
             Fail 'The helper did not start, so nothing was changed. Windows may have blocked it: look in Windows Security under Protection history.'
         }
         Write-Host 'The Antcloud helper is running.'

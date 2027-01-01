@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import type { ComponentType } from "react";
 import { BridgeMethods } from "@/bridge/types";
+import { STOP_NOT_CONNECTED, STOP_NOT_SENT } from "@/lib/nova/failureText";
 import { FakeBridge } from "./fakeBridge";
 
 class StartingBridge extends FakeBridge {
@@ -42,6 +43,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   bridge.invokes = [];
+  bridge.responses.delete(BridgeMethods.sessionStop);
   actions.takeStartAgain();
   actions.forgetStartWish();
 });
@@ -72,8 +74,8 @@ const open = async (hash: string) => {
   window.location.hash = hash;
   await tick();
 };
-async function show(state: string, hash: string, error: string | null = null) {
-  push(state, error);
+async function show(state: string, hash: string, error: string | null = null, more: object = {}) {
+  push(state, error, more);
   window.location.hash = hash;
   box = document.body.appendChild(document.createElement("div"));
   root = createRoot(box);
@@ -170,6 +172,38 @@ describe("a problem that came while the PC was on", () => {
   });
 });
 
+describe("a stop that did not reach the server", () => {
+  it("stays on the reconnect offer and says this Mac was not connected", async () => {
+    bridge.responses.set(BridgeMethods.sessionStop, { sent: false, cancelled: false });
+    await show("Ready", "#/launch", null, { reconnectOffered: true });
+    expect(box!.textContent).toContain("Your PC is already running");
+    expect(box!.textContent).toContain("To stop it, connect first, or stop it on that device.");
+
+    await act(async () => button("Stop PC")!.click());
+    await tick();
+    expect(here()).toBe("#/launch");
+    expect(box!.textContent).toContain("Your PC is already running");
+    expect(box!.textContent).toContain(STOP_NOT_CONNECTED);
+  });
+
+  it("says on Cooldown that the stop may not have arrived, and keeps counting down", async () => {
+    bridge.responses.set(BridgeMethods.sessionStop, { sent: false, cancelled: false });
+    await show("Streaming", "#/streaming");
+    await act(async () => button("Stop PC")!.click());
+    await tick();
+    expect(box!.textContent).toContain(STOP_NOT_SENT);
+    expect(here()).toBe("#/streaming");
+
+    await change("Cooldown", "stopNotSent");
+    expect(here()).toBe("#/cooldown");
+    expect(box!.querySelector(".flow-title")?.textContent).toBe("Your PC may still be on");
+    expect(box!.querySelector(".cool-note")?.textContent).toBe(STOP_NOT_SENT);
+    expect(box!.textContent).toContain("May still be on");
+    expect(box!.textContent).not.toContain("Stop not sent");
+    expect(button("Start PC")!.disabled).toBe(true);
+  });
+});
+
 describe("a PC that stays on", () => {
   it("says how much data that takes, as the host reports it", async () => {
     await show("KeepAlive", "#/keepalive");
@@ -181,6 +215,22 @@ describe("a PC that stays on", () => {
 });
 
 describe("Turn It Off, chosen in the Mac app's own question", () => {
+  it("accepts only the answer for the session still on", async () => {
+    await show("Streaming", "#/streaming");
+    const { nova } = await import("@/lib/nova/useNova");
+    const old = nova.sessionId;
+    await change("Cooldown");
+    await change("Streaming");
+    expect(nova.sessionId).not.toBe(old);
+    const answer = (id?: string) => act(async () => {
+      window.dispatchEvent(new CustomEvent("nova-native-command", { detail: `stop-now:${id}` }));
+    });
+    await answer(old);
+    expect(bridge.invoked(BridgeMethods.sessionStop)).toHaveLength(0);
+    await answer(nova.sessionId);
+    expect(bridge.invoked(BridgeMethods.sessionStop)).toHaveLength(1);
+  });
+
   it.each([
     ["stop-now", 1],
     ["stop", 0], // the menu item: the page asks first
@@ -193,6 +243,41 @@ describe("Turn It Off, chosen in the Mac app's own question", () => {
 });
 
 describe("a start that waits for the last session to end", () => {
+  it("cancels the waiting start when the owner chooses Turn It Off", async () => {
+    await show("Cooldown", "#/launch", null, { startWaits: true });
+    const { nova } = await import("@/lib/nova/useNova");
+    expect(nova.sessionId).toBeTruthy();
+    expect(nova.state.snapshot.startWaits).toBe(true);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("nova-native-command", { detail: `stop-now:${nova.sessionId}` }));
+    });
+    expect(bridge.invoked(BridgeMethods.sessionStop)).toHaveLength(1);
+  });
+
+  it("cancels a start waiting in line when the Mac app's Cancel Start comes back", async () => {
+    await show("Starting", "#/launch", null, { queuePosition: 3 });
+    const { nova } = await import("@/lib/nova/useNova");
+    expect(nova.sessionId).toBeTruthy();
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("nova-native-command", { detail: `stop-now:${nova.sessionId}` }));
+    });
+    await tick();
+    expect(bridge.invoked(BridgeMethods.sessionStop)).toHaveLength(1);
+    expect(document.querySelector("dialog")).toBeNull();
+  });
+
+  it("cancels a numbered place in line while the state shows Booting too", async () => {
+    await show("Booting", "#/launch", null, { queuePosition: 3 });
+    const { nova } = await import("@/lib/nova/useNova");
+    expect(nova.sessionId).toBeTruthy();
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("nova-native-command", { detail: `stop-now:${nova.sessionId}` }));
+    });
+    await tick();
+    expect(bridge.invoked(BridgeMethods.sessionStop)).toHaveLength(1);
+    expect(document.querySelector("dialog")).toBeNull();
+  });
+
   it("is shown as a start, also when this page did not ask for it", async () => {
     await show("Idle", "#/");
     await act(async () => push("Cooldown", null, { startWaits: true }));

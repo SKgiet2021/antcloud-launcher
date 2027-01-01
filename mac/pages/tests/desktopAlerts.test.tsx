@@ -236,6 +236,10 @@ describe("desktop notification trigger logic", () => {
     expect(desktopAlertKindsBetween(at("KeepAlive"), at("KeepAlive", "lost"))).toEqual(["lost"]);
     expect(desktopAlertKindsBetween(at("Streaming"), at("Idle"))).toEqual(["lost"]);
     expect(desktopAlertKindsBetween(at("KeepAlive"), at("Idle"))).toEqual(["lost"]);
+    expect(desktopAlertKindsBetween(at("KeepAlive"), at("Error"))).toEqual(["lost"]);
+    // Already announced when the stream dropped, so the end is not news again.
+    expect(desktopAlertKindsBetween(at("KeepAlive", "lost"), at("Idle"))).toEqual([]);
+    expect(desktopAlertKindsBetween(at("KeepAlive", "lost"), at("Error"))).toEqual([]);
     // Hidden, stopped, still held after a drop, or the wait line cancelled.
     expect(desktopAlertKindsBetween(at("Streaming"), at("KeepAlive"))).toEqual([]);
     expect(desktopAlertKindsBetween(at("Streaming"), at("Cooldown"))).toEqual([]);

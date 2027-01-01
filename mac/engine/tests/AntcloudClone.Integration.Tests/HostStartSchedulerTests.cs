@@ -19,7 +19,11 @@ public class HostStartSchedulerTests
         public PlanSnapshot? Plan { get; set; } = new() { PlanName = "Supultimate", LeftMinutes = 500 };
         public string? LastStopReason => null;
         public int StartCalls { get; private set; }
+        public int RefreshCalls { get; private set; }
         public int StopCalls { get; private set; }
+        public Func<CancellationToken, Task<bool>>? OnRefreshPlan { get; set; }
+        public StopResult StopReply { get; set; } = new(true);
+        public bool HasRecordedVm { get; set; }
         public StartSessionOptions? LastStartOptions { get; private set; }
         public Func<CancellationToken, Task>? OnStart { get; set; }
         public Func<CancellationToken, Task>? OnStop { get; set; }
@@ -31,6 +35,12 @@ public class HostStartSchedulerTests
         public event EventHandler<string>? Diagnostic { add { } remove { } }
 
         public void SetSnapshot(SessionSnapshot snapshot) => Snapshot = snapshot;
+
+        public Task<bool> RefreshPlanAsync(CancellationToken ct = default)
+        {
+            RefreshCalls++;
+            return OnRefreshPlan is null ? Task.FromResult(false) : OnRefreshPlan(ct);
+        }
 
         public Task StartAsync(StartSessionOptions options, CancellationToken ct = default)
         {
@@ -93,7 +103,12 @@ public class HostStartSchedulerTests
     private sealed class Sink : INovaEventSink
     {
         public List<(string Event, object? Payload)> Events { get; } = new();
-        public void Emit(string eventName, object? payload) => Events.Add((eventName, payload));
+        public Action? OnClaim { get; set; }
+        public void Emit(string eventName, object? payload)
+        {
+            Events.Add((eventName, payload));
+            if (payload is UiScheduleState { StartedByTimer: true }) OnClaim?.Invoke();
+        }
     }
 
     private sealed class Harness : IDisposable
@@ -123,8 +138,17 @@ public class HostStartSchedulerTests
                 Clock,
                 Sink,
                 (_, _) => { },
-                ct => Controller.StartAsync(new StartSessionOptions { Settings = StreamSettings.Default, KeepAlive = false }, ct),
-                ct => Controller.StopAsync(ct),
+                (account, ct) => Controller.StartAsync(new StartSessionOptions
+                {
+                    Settings = StreamSettings.Default,
+                    KeepAlive = false,
+                    ScheduledAccountHash = account
+                }, ct),
+                async ct =>
+                {
+                    await Controller.StopAsync(ct);
+                    return Controller.StopReply;
+                },
                 Utc,
                 keepOn is null ? null : ct => keepOn(Controller, ct));
         }
@@ -143,6 +167,9 @@ public class HostStartSchedulerTests
         LeadMinutes = 10,
         UnusedMinutes = unusedMinutes
     };
+
+    private static PlanSnapshot PlanFor(string? account) =>
+        new() { PlanName = "Supultimate", LeftMinutes = 500, AccountHash = account };
 
     private static JsonElement Payload(object payload)
     {
@@ -289,6 +316,28 @@ public class HostStartSchedulerTests
     }
 
     [Fact]
+    public async Task Owner_connecting_during_the_busy_check_keeps_the_PC_on()
+    {
+        using var harness = new Harness();
+        harness.Store.SetConfig(DueOnce());
+        await harness.Tick();
+        harness.Controller.SetSnapshot(new SessionSnapshot { State = SessionState.Ready });
+        await harness.Tick();
+        harness.Advance(TimeSpan.FromMinutes(25));
+        await harness.Tick();
+        harness.Advance(TimeSpan.FromMinutes(5));
+        harness.Scheduler.Busy = () =>
+        {
+            harness.Scheduler.OwnerDecided();
+            harness.Controller.SetSnapshot(new SessionSnapshot { State = SessionState.Connecting });
+            return false;
+        };
+        await harness.Tick();
+        Assert.Null(harness.Scheduler.UnusedOffAt);
+        Assert.Equal(0, harness.Controller.StopCalls);
+    }
+
+    [Fact]
     public async Task Connecting_while_the_turn_off_is_being_decided_wins()
     {
         using var harness = new Harness(keepOn: (controller, _) =>
@@ -311,6 +360,27 @@ public class HostStartSchedulerTests
         await harness.Tick();
 
         Assert.Equal(0, harness.Controller.StopCalls);
+    }
+
+    [Theory]
+    [InlineData(3, 1)]
+    [InlineData(0, 0)]
+    [InlineData(null, 0)]
+    public async Task A_numbered_wait_expires_but_a_PC_already_booting_is_left_alone(int? position, int stops)
+    {
+        using var harness = new Harness();
+        harness.Store.SetConfig(DueOnce());
+        await harness.Tick();
+        harness.Controller.SetSnapshot(new SessionSnapshot { State = SessionState.Booting, QueuePosition = 3 });
+        harness.Clock.UtcNow = DueNow.AddMinutes(29);
+        await harness.Tick();
+        Assert.Equal(0, harness.Controller.StopCalls);
+
+        harness.Controller.SetSnapshot(harness.Controller.Snapshot with { QueuePosition = position });
+        harness.Clock.UtcNow = DueNow.AddMinutes(30);
+        await harness.Tick();
+        Assert.Equal(stops, harness.Controller.StopCalls);
+        Assert.Equal(stops == 1, harness.Store.Snapshot().Runtime.ActiveUnused is null);
     }
 
     [Fact]
@@ -404,6 +474,42 @@ public class HostStartSchedulerTests
 
         Assert.Null(harness.Store.Snapshot().Runtime.ActiveUnused);
         Assert.Equal(0, harness.Controller.StopCalls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_unsent_scheduled_stop_warns_once_and_keeps_the_claim(bool waiting)
+    {
+        using var harness = new Harness();
+        harness.Store.SetConfig(DueOnce());
+        await harness.Tick();
+        var state = waiting ? SessionState.Starting : SessionState.Ready;
+        harness.Controller.SetSnapshot(new SessionSnapshot { State = state });
+        await harness.Tick();
+        harness.Advance(TimeSpan.FromMinutes(25));
+        await harness.Tick();
+        harness.Controller.StopReply = default;
+        harness.Advance(TimeSpan.FromMinutes(5));
+        await harness.Tick();
+        harness.Controller.SetSnapshot(new SessionSnapshot { State = SessionState.Cooldown, Error = "stopNotSent" });
+        await harness.Tick();
+
+        harness.Controller.HasRecordedVm = true;
+        harness.Controller.SetSnapshot(new SessionSnapshot { State = SessionState.Idle });
+        await harness.Tick();
+        Assert.True(harness.Store.Snapshot().Runtime.ActiveUnused!.StopPending);
+        Assert.Equal(1, harness.Controller.StopCalls);
+        var notice = Assert.Single(harness.Shell.Notices, n => n.Kind == "scheduleStopFailed");
+        Assert.Equal("Your PC may still be on", notice.Title);
+        Assert.Equal("Antcloud could not reach it to turn it off. Open Antcloud to check.", notice.Body);
+        Assert.DoesNotContain(harness.Shell.Notices, n => n.Kind == "scheduleSkipped");
+
+        harness.Controller.SetSnapshot(new SessionSnapshot { State = state });
+        harness.Controller.StopReply = new StopResult(!waiting, waiting);
+        await harness.Tick();
+        Assert.Equal(2, harness.Controller.StopCalls);
+        Assert.Null(harness.Store.Snapshot().Runtime.ActiveUnused);
     }
 
     [Fact]
@@ -590,6 +696,41 @@ public class HostStartSchedulerTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_cancelled_manual_start_does_not_take_a_later_schedule(bool cancelFirst)
+    {
+        using var harness = new Harness(DueNow.AddHours(-1));
+        harness.Store.SetConfig(DueOnce());
+        var bridge = new NovaBridgeService(
+            harness.Controller,
+            new HostSettingsStore(harness.Path + ".settings"),
+            new HostSessionHistoryStore(harness.Path + ".history"),
+            new HostLogBuffer(),
+            new HostEnvironmentService(new FakeAntcloudApi(), clientPath: null),
+            harness.Shell, harness.Clock, harness.Sink, scheduler: harness.Scheduler);
+        var payload = Payload(new { startId = "first", settings = new UiStreamSettings() });
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Controller.OnStart = _ => gate.Task;
+        if (cancelFirst) await bridge.InvokeAsync("session.stop", payload);
+        var start = bridge.InvokeAsync("session.start", payload);
+        if (!cancelFirst) await bridge.InvokeAsync("session.stop", payload);
+        gate.SetResult();
+        await start;
+        Assert.Equal(cancelFirst ? 0 : 1, harness.Controller.StartCalls);
+        harness.Controller.OnStart = _ =>
+        {
+            harness.Controller.SetSnapshot(new SessionSnapshot { State = SessionState.Starting });
+            return Task.CompletedTask;
+        };
+
+        harness.Advance(TimeSpan.FromHours(1));
+        await harness.Tick();
+        Assert.Equal(cancelFirst ? 1 : 2, harness.Controller.StartCalls);
+        Assert.NotNull(harness.Store.Snapshot().Runtime.ActiveUnused);
+    }
+
     [Fact]
     public async Task Bridge_session_start_clears_unused_ownership()
     {
@@ -700,6 +841,100 @@ public class HostStartSchedulerTests
         Assert.Equal("2026-12-30T20:00", harness.Store.Snapshot().Runtime.HandledReadyAt);
         Assert.Equal("Scheduled start skipped", harness.Shell.Notices.Single().Title);
         Assert.Equal("There are fewer than 30 minutes left, so your PC was not started.", harness.Shell.Notices.Single().Body);
+    }
+
+    [Fact]
+    public async Task Renewed_plan_lets_the_scheduled_start_go()
+    {
+        using var harness = new Harness();
+        harness.Store.SetConfig(DueOnce());
+        harness.Controller.Plan = new PlanSnapshot { PlanName = "Supultimate", LeftMinutes = 20 };
+        harness.Controller.OnRefreshPlan = _ =>
+        {
+            harness.Controller.Plan = new PlanSnapshot { PlanName = "Supultimate", LeftMinutes = 500 };
+            return Task.FromResult(true);
+        };
+
+        await harness.Tick();
+
+        Assert.Equal(1, harness.Controller.StartCalls);
+        Assert.Equal(1, harness.Controller.RefreshCalls);
+        Assert.Equal("2026-12-30T20:00", harness.Store.Snapshot().Runtime.HandledReadyAt);
+        Assert.Empty(harness.Shell.Notices);
+    }
+
+    [Fact]
+    public async Task Still_too_little_time_after_one_refresh_skips_with_the_same_message()
+    {
+        using var harness = new Harness();
+        harness.Store.SetConfig(DueOnce());
+        harness.Controller.Plan = new PlanSnapshot { PlanName = "Supultimate", LeftMinutes = 20 };
+        harness.Controller.OnRefreshPlan = _ => Task.FromResult(true);
+
+        await harness.Tick();
+        await harness.Tick();
+
+        Assert.Equal(0, harness.Controller.StartCalls);
+        Assert.Equal(1, harness.Controller.RefreshCalls);
+        Assert.Equal("2026-12-30T20:00", harness.Store.Snapshot().Runtime.HandledReadyAt);
+        var notice = Assert.Single(harness.Shell.Notices);
+        Assert.Equal("Scheduled start skipped", notice.Title);
+        Assert.Equal("There are fewer than 30 minutes left, so your PC was not started.", notice.Body);
+    }
+
+    [Fact]
+    public async Task Cooldown_at_the_start_time_tries_again_when_idle_inside_the_grace()
+    {
+        using var harness = new Harness();
+        harness.Store.SetConfig(DueOnce());
+        harness.Controller.SetSnapshot(new SessionSnapshot { State = SessionState.Cooldown });
+
+        await harness.Tick();
+
+        Assert.Equal(0, harness.Controller.StartCalls);
+        Assert.Null(harness.Store.Snapshot().Runtime.HandledReadyAt);
+        Assert.Empty(harness.Shell.Notices);
+
+        harness.Advance(TimeSpan.FromMinutes(2));
+        harness.Controller.SetSnapshot(new SessionSnapshot { State = SessionState.Idle });
+        await harness.Tick();
+        harness.Advance(TimeSpan.FromMinutes(1));
+        await harness.Tick();
+
+        Assert.Equal(1, harness.Controller.StartCalls);
+        Assert.Equal("2026-12-30T20:00", harness.Store.Snapshot().Runtime.HandledReadyAt);
+        Assert.Empty(harness.Shell.Notices);
+    }
+
+    [Fact]
+    public async Task Error_until_the_grace_ends_says_missed_once_and_starts_nothing()
+    {
+        using var harness = new Harness();
+        harness.Store.SetConfig(DueOnce());
+        harness.Controller.SetSnapshot(new SessionSnapshot { State = SessionState.Error });
+
+        await harness.Tick();
+        Assert.Equal(0, harness.Controller.StartCalls);
+        Assert.Null(harness.Store.Snapshot().Runtime.HandledReadyAt);
+        Assert.Empty(harness.Shell.Notices);
+
+        harness.Advance(TimeSpan.FromMinutes(10)); // 20:00, still inside the grace
+        await harness.Tick();
+        Assert.Null(harness.Store.Snapshot().Runtime.HandledReadyAt);
+        Assert.Empty(harness.Shell.Notices);
+
+        harness.Advance(TimeSpan.FromMinutes(16)); // 20:16, past 20:15
+        await harness.Tick();
+        Assert.Equal(0, harness.Controller.StartCalls);
+        Assert.Equal("2026-12-30T20:00", harness.Store.Snapshot().Runtime.HandledReadyAt);
+        var notice = Assert.Single(harness.Shell.Notices);
+        Assert.Equal("Scheduled start missed", notice.Title);
+        Assert.Equal("The time passed before Antcloud could start your PC, so it was not started.", notice.Body);
+
+        harness.Advance(TimeSpan.FromMinutes(1));
+        await harness.Tick();
+        Assert.Single(harness.Shell.Notices);
+        Assert.Equal(0, harness.Controller.StartCalls);
     }
 
     [Fact]
@@ -908,7 +1143,7 @@ public class HostStartSchedulerTests
         var scheduler = new HostStartScheduler(
             controller, store, shell, clock, new Sink(), (_, _) => { },
             ct => controller.StartAsync(new StartSessionOptions { Settings = StreamSettings.Default, KeepAlive = false }, ct),
-            ct => controller.StopAsync(ct),
+            ct => controller.StopWithResultAsync(ct),
             Utc);
         var bridge = new NovaBridgeService(
             controller,
@@ -966,7 +1201,7 @@ public class HostStartSchedulerTests
         var scheduler = new HostStartScheduler(
             controller, store, new RecordingShell(), clock, new Sink(), (_, _) => { },
             ct => controller.StartAsync(new StartSessionOptions { Settings = StreamSettings.Default, KeepAlive = false }, ct),
-            ct => controller.StopAsync(ct),
+            ct => controller.StopWithResultAsync(ct),
             Utc);
 
         scheduler.OwnerStarted();
@@ -980,5 +1215,302 @@ public class HostStartSchedulerTests
         Assert.Null(store.Snapshot().Runtime.ActiveUnused);
         Assert.Equal("2026-10-27T18:10", store.Snapshot().Runtime.HandledReadyAt);
         scheduler.Dispose();
+    }
+
+    [Fact]
+    public async Task Signed_out_with_a_due_owned_schedule_skips_and_says_to_sign_in_again()
+    {
+        using var harness = new Harness(new DateTimeOffset(2026, 12, 30, 19, 0, 0, TimeSpan.Zero));
+        harness.Controller.Plan = PlanFor("acct-a");
+        await harness.Scheduler.SetScheduleAsync(DueOnce());
+        Assert.Equal("acct-a", harness.Store.Owner);
+
+        harness.Controller.Plan = null;
+        harness.Controller.SetSnapshot(new SessionSnapshot { State = SessionState.LoggedOut });
+        harness.Clock.UtcNow = DueNow;
+        await harness.Tick();
+        Assert.Equal(0, harness.Controller.StartCalls);
+        Assert.Null(harness.Store.Snapshot().Runtime.HandledReadyAt);
+        Assert.True(harness.Scheduler.GetState().Enabled);
+
+        harness.Advance(TimeSpan.FromMinutes(26));
+        await harness.Tick();
+
+        Assert.Equal(0, harness.Controller.StartCalls);
+        Assert.Equal("2026-12-30T20:00", harness.Store.Snapshot().Runtime.HandledReadyAt);
+        Assert.Equal("scheduleSkipped", harness.Shell.Notices.Single().Kind);
+        Assert.Equal("Scheduled start skipped", harness.Shell.Notices.Single().Title);
+        Assert.Equal("Antcloud needs you to sign in again, so your PC was not started.", harness.Shell.Notices.Single().Body);
+        Assert.Equal("acct-a", harness.Store.Owner);
+    }
+
+    [Fact]
+    public async Task Old_file_without_an_owner_is_adopted_by_the_first_account_and_starts()
+    {
+        var path = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(), "antcloud-schedule-" + Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(path, """
+            {"config":{"enabled":true,"mode":"once","time":"20:00","date":"2026-12-30","days":[],"leadMinutes":10,"unusedMinutes":20},"runtime":{}}
+            """);
+        var store = new HostScheduleStore(path);
+        Assert.Null(store.Owner);
+
+        using var harness = new Harness(store: store);
+        harness.Controller.Plan = PlanFor("acct-a");
+        await harness.Tick();
+
+        Assert.Equal(1, harness.Controller.StartCalls);
+        Assert.Equal("acct-a", harness.Controller.LastStartOptions!.ScheduledAccountHash);
+        Assert.Equal("acct-a", store.Owner);
+        Assert.Equal("acct-a", new HostScheduleStore(path).Owner);
+    }
+
+    [Fact]
+    public async Task An_owner_the_disk_refused_is_saved_on_a_later_tick()
+    {
+        var path = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(), "antcloud-schedule-" + Guid.NewGuid().ToString("N") + ".json");
+        var store = new HostScheduleStore(path);
+        using var harness = new Harness(store: store);
+        harness.Controller.Plan = PlanFor("acct-a");
+        Directory.CreateDirectory(path); // Only the final rename fails.
+        await harness.Tick();
+        Assert.Equal("acct-a", store.Owner);
+        Assert.True(store.NeedsOwner("acct-a"));
+        Directory.Delete(path);
+
+        await harness.Tick();
+
+        Assert.Equal("acct-a", new HostScheduleStore(path).Owner);
+        Assert.False(store.NeedsOwner("acct-a"));
+        File.Delete(path);
+    }
+
+    [Fact]
+    public async Task Another_account_sees_no_schedule_and_changes_nothing_until_the_owner_returns()
+    {
+        using var harness = new Harness(new DateTimeOffset(2026, 12, 30, 19, 0, 0, TimeSpan.Zero));
+        harness.Controller.Plan = PlanFor("acct-a");
+        await harness.Scheduler.SetScheduleAsync(DueOnce());
+
+        harness.Controller.Plan = PlanFor("acct-b");
+        harness.Clock.UtcNow = DueNow;
+        var before = File.ReadAllText(harness.Path);
+        Assert.False(harness.Scheduler.GetState().Enabled);
+        Assert.Null(harness.Scheduler.GetState().NextStartAt);
+        await harness.Tick();
+
+        Assert.Equal(0, harness.Controller.StartCalls);
+        Assert.Empty(harness.Shell.Notices);
+        Assert.Equal(before, File.ReadAllText(harness.Path));
+        Assert.Equal("acct-a", harness.Store.Owner);
+        Assert.Null(harness.Store.Snapshot().Runtime.HandledReadyAt);
+        var published = harness.Sink.Events.Where(e => e.Event == "schedule.changed").ToList();
+        Assert.False(Assert.IsType<UiScheduleState>(published[^1].Payload).Enabled);
+
+        harness.Controller.Plan = PlanFor("acct-a");
+        Assert.True(harness.Scheduler.GetState().Enabled);
+        await harness.Tick();
+
+        Assert.Equal(1, harness.Controller.StartCalls);
+        Assert.Equal("acct-a", harness.Controller.LastStartOptions!.ScheduledAccountHash);
+        Assert.Equal("2026-12-30T20:00", harness.Store.Snapshot().Runtime.HandledReadyAt);
+    }
+
+    [Fact]
+    public async Task Another_account_sees_no_unused_timer_and_cannot_clear_it()
+    {
+        using var harness = new Harness(new DateTimeOffset(2026, 12, 30, 19, 0, 0, TimeSpan.Zero));
+        harness.Controller.Plan = PlanFor("acct-a");
+        await harness.Scheduler.SetScheduleAsync(DueOnce());
+        harness.Store.SetActiveUnused(new ActiveUnusedSchedule
+        {
+            OccurrenceReadyAt = "2026-12-30T20:00",
+            UnusedMinutes = 20,
+            ReadyAt = "2026-12-30T19:50:00+00:00",
+            WarnAt = "2026-12-30T20:15:00+00:00",
+            OffAt = "2026-12-30T20:20:00+00:00"
+        });
+        Assert.NotNull(harness.Scheduler.UnusedOffAt);
+
+        harness.Controller.Plan = PlanFor("acct-b");
+        Assert.Null(harness.Scheduler.UnusedOffAt);
+        harness.Scheduler.OwnerDecided();
+        Assert.NotNull(harness.Store.Snapshot().Runtime.ActiveUnused);
+
+        harness.Controller.Plan = PlanFor("acct-a");
+        Assert.NotNull(harness.Scheduler.UnusedOffAt);
+    }
+
+    [Fact]
+    public async Task Skipping_from_another_account_is_stale_and_changes_nothing()
+    {
+        using var harness = new Harness(new DateTimeOffset(2026, 12, 30, 19, 0, 0, TimeSpan.Zero));
+        harness.Controller.Plan = PlanFor("acct-a");
+        var state = await harness.Scheduler.SetScheduleAsync(DueOnce());
+        var before = File.ReadAllText(harness.Path);
+
+        harness.Controller.Plan = PlanFor("acct-b");
+        foreach (var undo in new[] { false, true })
+        {
+            var error = await Assert.ThrowsAsync<NovaBridgeException>(
+                () => harness.Scheduler.SkipAsync(state.NextReadyAt!, undo));
+            Assert.Equal("scheduleStale", error.Code);
+        }
+
+        Assert.Equal(before, File.ReadAllText(harness.Path));
+    }
+
+    [Fact]
+    public async Task Another_account_setting_a_schedule_replaces_it_with_a_clean_runtime()
+    {
+        using var harness = new Harness(new DateTimeOffset(2026, 12, 30, 19, 0, 0, TimeSpan.Zero));
+        harness.Controller.Plan = PlanFor("acct-a");
+        await harness.Scheduler.SetScheduleAsync(DueOnce());
+        await harness.Scheduler.SkipAsync(Iso(2026, 12, 30, 20, 0), undo: false);
+        Assert.True(harness.Store.TryClaim("2026-12-30T20:00", new ActiveUnusedSchedule
+        {
+            OccurrenceReadyAt = "2026-12-30T20:00",
+            UnusedMinutes = 20
+        }));
+        var old = harness.Store.Snapshot().Runtime;
+        Assert.NotNull(old.SkippedReadyAt);
+        Assert.NotNull(old.HandledReadyAt);
+        Assert.NotNull(old.ActiveUnused);
+
+        harness.Controller.Plan = PlanFor("acct-b");
+        var replaced = await harness.Scheduler.SetScheduleAsync(new StartSchedule
+        {
+            Enabled = true,
+            Mode = "once",
+            Time = "21:00",
+            Date = "2026-12-30",
+            LeadMinutes = 10,
+            UnusedMinutes = 15
+        });
+
+        var (config, runtime) = harness.Store.Snapshot();
+        Assert.Equal(0, harness.Controller.StartCalls);
+        Assert.True(replaced.Enabled);
+        Assert.Equal("acct-b", harness.Store.Owner);
+        Assert.True(config.Enabled);
+        Assert.Equal("21:00", config.Time);
+        Assert.Equal(15, config.UnusedMinutes);
+        Assert.Null(runtime.HandledReadyAt);
+        Assert.Null(runtime.SkippedReadyAt);
+        Assert.Null(runtime.ActiveUnused);
+        Assert.Equal(Iso(2026, 12, 30, 20, 50), replaced.NextStartAt);
+
+        var reloaded = new HostScheduleStore(harness.Path);
+        Assert.Equal("acct-b", reloaded.Owner);
+        Assert.Equal("21:00", reloaded.Snapshot().Config.Time);
+        Assert.Null(reloaded.Snapshot().Runtime.HandledReadyAt);
+        Assert.Null(reloaded.Snapshot().Runtime.SkippedReadyAt);
+        Assert.Null(reloaded.Snapshot().Runtime.ActiveUnused);
+    }
+
+    [Fact]
+    public async Task The_same_account_keeps_its_owner_and_runtime_when_changing_the_schedule()
+    {
+        using var harness = new Harness(new DateTimeOffset(2026, 12, 30, 19, 0, 0, TimeSpan.Zero));
+        harness.Controller.Plan = PlanFor("acct-a");
+        await harness.Scheduler.SetScheduleAsync(DueOnce());
+        await harness.Scheduler.SkipAsync(Iso(2026, 12, 30, 20, 0), undo: false);
+        var skipped = harness.Store.Snapshot().Runtime.SkippedReadyAt;
+        Assert.NotNull(skipped);
+
+        var state = await harness.Scheduler.SetScheduleAsync(new StartSchedule
+        {
+            Enabled = true,
+            Mode = "weekly",
+            Time = "21:00",
+            Days = [3],
+            LeadMinutes = 10,
+            UnusedMinutes = 20
+        });
+
+        Assert.Equal("21:00", state.Time);
+        Assert.Equal("acct-a", harness.Store.Owner);
+        Assert.Equal(skipped, harness.Store.Snapshot().Runtime.SkippedReadyAt);
+    }
+
+    [Fact]
+    public async Task Signed_out_saves_the_schedule_to_the_same_owner()
+    {
+        using var harness = new Harness(new DateTimeOffset(2026, 12, 30, 19, 0, 0, TimeSpan.Zero));
+        harness.Controller.Plan = PlanFor("acct-a");
+        await harness.Scheduler.SetScheduleAsync(DueOnce());
+
+        harness.Controller.Plan = null;
+        var state = await harness.Scheduler.SetScheduleAsync(new StartSchedule
+        {
+            Enabled = true,
+            Mode = "weekly",
+            Time = "21:00",
+            Days = [3],
+            LeadMinutes = 10,
+            UnusedMinutes = 20
+        });
+
+        Assert.True(state.Enabled);
+        Assert.Equal("acct-a", harness.Store.Owner);
+        Assert.Equal("21:00", harness.Store.Snapshot().Config.Time);
+    }
+
+    [Fact]
+    public async Task Setting_a_schedule_with_a_hash_adopts_a_file_without_an_owner()
+    {
+        using var harness = new Harness(new DateTimeOffset(2026, 12, 30, 19, 0, 0, TimeSpan.Zero));
+        Assert.Null(harness.Store.Owner);
+        harness.Controller.Plan = PlanFor("acct-a");
+
+        await harness.Scheduler.SetScheduleAsync(DueOnce());
+
+        Assert.Equal("acct-a", harness.Store.Owner);
+        Assert.Equal("acct-a", new HostScheduleStore(harness.Path).Owner);
+    }
+
+    [Fact]
+    public async Task A_missing_account_at_the_last_check_leaves_time_to_sign_in()
+    {
+        using var harness = new Harness();
+        harness.Controller.Plan = PlanFor("acct-a");
+        harness.Store.SetConfig(DueOnce());
+        harness.Sink.OnClaim = () => harness.Controller.Plan = PlanFor(null);
+        await harness.Tick();
+        Assert.Equal(0, harness.Controller.StartCalls);
+        Assert.Null(harness.Store.Snapshot().Runtime.HandledReadyAt);
+        harness.Sink.OnClaim = null;
+        harness.Controller.Plan = PlanFor("acct-a");
+        await harness.Tick();
+        Assert.Equal(1, harness.Controller.StartCalls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_owned_schedule_waits_for_a_matching_hash_inside_the_grace_time(bool returns)
+    {
+        using var harness = new Harness(new DateTimeOffset(2026, 12, 30, 19, 0, 0, TimeSpan.Zero));
+        harness.Controller.Plan = PlanFor("acct-a");
+        await harness.Scheduler.SetScheduleAsync(DueOnce());
+
+        harness.Controller.Plan = new PlanSnapshot { PlanName = "Supultimate", LeftMinutes = 500 };
+        harness.Clock.UtcNow = DueNow;
+        Assert.True(harness.Scheduler.GetState().Enabled);
+        await harness.Tick();
+
+        Assert.Equal(0, harness.Controller.StartCalls);
+        Assert.Null(harness.Store.Snapshot().Runtime.HandledReadyAt);
+        Assert.Empty(harness.Shell.Notices);
+        if (returns) harness.Controller.Plan = PlanFor("acct-a");
+        harness.Advance(TimeSpan.FromMinutes(returns ? 1 : 26));
+        await harness.Tick();
+        Assert.Equal("acct-a", harness.Store.Owner);
+        Assert.Equal(returns ? 1 : 0, harness.Controller.StartCalls);
+        if (returns)
+            Assert.Equal("acct-a", harness.Controller.LastStartOptions!.ScheduledAccountHash);
+        else
+            Assert.Equal("scheduleSkipped", Assert.Single(harness.Shell.Notices).Kind);
     }
 }

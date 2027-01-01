@@ -25,7 +25,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var showObserver: NSObjectProtocol?
     private var restartRule = RestartRule()
     private var menuState = MenuState() {
-        didSet { updateDockBadge() }
+        didSet {
+            if let id = oldValue.sessionID, !menuState.canTurnOff(id) {
+                windowController?.dismissCloseWarning()
+            } else if oldValue.waiting || oldValue.startWaits, !menuState.waiting, !menuState.startWaits {
+                // "About to start" is over: its Cancel Start would turn off a PC that runs now.
+                windowController?.dismissCloseWarning()
+            }
+            updateDockBadge()
+        }
     }
     private var launcherShortcut: LauncherShortcut?
     private var awake: NSObjectProtocol?
@@ -66,9 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             engine: { [weak self] in self?.engineIsRunning == true ? self?.engine : nil },
             showStream: { [weak self] in
                 guard let self, let windowService = self.windowService else { return false }
-                let visible = NSRunningApplication.runningApplications(
-                    withBundleIdentifier: AppKitWindowService.streamID
-                ).contains { $0.activationPolicy == .regular }
+                let visible = StreamProcess.mainStream()?.activationPolicy == .regular
                 await windowService.showStream()
                 return visible
             },
@@ -91,14 +97,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onPageCall = { [weak self] call in
             self?.forwardPageCall(call)
         }
-        controller.isMachineOn = { [weak self] in
-            self?.menuState.machineOn ?? false
+        controller.machineSession = { [weak self] in
+            guard let self, let id = self.menuState.sessionID, self.menuState.canTurnOff(id) else { return nil }
+            return (id, self.menuState.startWaits)
         }
-        controller.turnOffMachine = { [weak self] in
-            guard let self, self.menuState.allows(.stop) else { return }
+        controller.turnOffMachine = { [weak self] id in
+            guard let self, self.menuState.canTurnOff(id) else { return }
             self.showMainWindowAction(nil)
             // Not the menu's "stop": the page would ask a second time.
-            self.windowController?.dispatchCommand("stop-now")
+            self.windowController?.dispatchCommand("stop-now:\(id)")
         }
         self.windowController = controller
         self.router = router
@@ -134,6 +141,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// A click on the Dock icon, which has already brought the app forward.
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // The engine reads the plan again when its hours are old.
+        Task { @MainActor [weak self] in await self?.intentHost?.refresh(force: false) }
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard !isTerminating else {
             opensAgain = true
@@ -499,6 +511,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch envelope {
         case .event(let event):
             if event.event == AwakeRule.event {
+                if let state = event.payload["state"]?.stringValue,
+                   ["Idle", "Cooldown", "LoggedOut"].contains(state) {
+                    windowController?.dismissCloseWarning()
+                }
                 keepMacAwake(AwakeRule.needsAwake(snapshot: event.payload))
             }
             intentHost?.handle(event: event)
@@ -564,9 +580,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuState = MenuState()
         keepMacAwake(false)
         // It is past finishing anything, so there is little to wait for.
-        engine?.shutdown(graceful: 1) {
+        let hung = engine
+        hung?.shutdown(graceful: 1) {
             MainActor.assumeIsolated {
-                if !self.isTerminating {
+                // If it ended by itself meanwhile, a new one is running already.
+                if !self.isTerminating, self.engine === hung {
                     self.startEngine(reloadingPage: true)
                 }
             }
@@ -714,7 +732,8 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
     ) async {
         if let method = TurnOffNotice.engineMethod(actionIdentifier: response.actionIdentifier) {
             await MainActor.run {
-                engine?.callFromPage(id: .int(-3), method: method, payload: .null)
+                // Its own number: the app's own calls count down from -2.
+                engine?.callFromPage(id: .int(-1_000_000_000), method: method, payload: .null)
             }
             return
         }

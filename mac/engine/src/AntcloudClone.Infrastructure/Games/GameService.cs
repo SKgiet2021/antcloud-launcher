@@ -135,8 +135,25 @@ public sealed class GameService : IDisposable
                 return;
             }
 
+            var had = _contents.Shown.TryGetValue(id, out var previous);
             _contents.Shown[id] = shown;
-            _store.Save(_contents);
+            try
+            {
+                _store.SaveRequired(_contents);
+            }
+            catch
+            {
+                if (had)
+                {
+                    _contents.Shown[id] = previous;
+                }
+                else
+                {
+                    _contents.Shown.Remove(id);
+                }
+
+                throw;
+            }
         }
 
         RaiseChanged();
@@ -238,7 +255,10 @@ public sealed class GameService : IDisposable
             }
 
             _state = state;
-            if (state != SessionState.Streaming && _active is not null)
+            // A hidden stream or a reconnect is still the same PC and game.
+            if ((state is SessionState.Idle or SessionState.Cooldown or SessionState.Error or
+                    SessionState.LoggedOut or SessionState.Starting or SessionState.Booting) &&
+                _active is not null)
             {
                 _active = null;
                 activeCleared = true;
@@ -374,7 +394,7 @@ public sealed class GameService : IDisposable
 
     private async Task OpenAsync(Pending pending)
     {
-        var name = pending.Game.Name.Length > 40 ? pending.Game.Name[..39].TrimEnd() + "…" : pending.Game.Name;
+        var name = Short(pending.Game.Name);
         var ct = pending.Cancelled.Token;
         try
         {
@@ -401,10 +421,12 @@ public sealed class GameService : IDisposable
                         {
                             _contents.Opened[pending.Game.Id] = _clock.UtcNow.ToUnixTimeSeconds();
                             _store.Save(_contents);
-                            if (_state == SessionState.Streaming)
+                            // It can open just after the stream was hidden; showing it again needs its settings.
+                            if (_state is SessionState.Streaming or SessionState.KeepAlive or
+                                SessionState.Connecting or SessionState.Ready)
                             {
                                 _active = new UiPendingGame(pending.Game.Id, pending.Game.Name);
-                                activeSet = true;
+                                activeSet = _state == SessionState.Streaming;
                             }
                         }
                     }
@@ -595,6 +617,14 @@ public sealed class GameService : IDisposable
                 GameMouseMode.Locked => "locked",
                 _ => null
             });
+    }
+
+    private static string Short(string name, int max = 40)
+    {
+        if (name.Length <= max) return name;
+        var end = max - 1;
+        if (char.IsHighSurrogate(name[end - 1])) end--;
+        return name[..end].TrimEnd() + "…";
     }
 
     private void RaiseChanged() => Changed?.Invoke(this, Current);

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 
 const h = vi.hoisted(() => ({
   state: {} as Record<string, unknown>,
@@ -91,6 +91,30 @@ const press = (init: KeyboardEventInit) =>
     window.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
   });
 
+describe("Escape", () => {
+  const Where = () => <p id="where">{useLocation().pathname}</p>;
+  const at = () => document.getElementById("where")!.textContent;
+
+  it("leaves a page only when no dialog is open on it", async () => {
+    root = createRoot(document.body.appendChild(document.createElement("div")));
+    await act(async () =>
+      root!.render(
+        <MemoryRouter initialEntries={["/settings"]}>
+          <GlobalLayer />
+          <Where />
+        </MemoryRouter>,
+      ),
+    );
+    const dialog = document.body.appendChild(document.createElement("div"));
+    dialog.setAttribute("aria-modal", "true");
+    await press({ key: "Escape" });
+    expect(at()).toBe("/settings");
+    dialog.remove();
+    await press({ key: "Escape" });
+    expect(at()).toBe("/");
+  });
+});
+
 /** Every row of the open sheet: what it does, then its keys. */
 const rows = () =>
   [...document.querySelectorAll('[role="dialog"] tr')].map((row) =>
@@ -133,6 +157,14 @@ describe("the shortcuts on a Mac are the real ones", () => {
     await render();
     await press({ key: "/", metaKey: true });
     expect(rows()).toContainEqual(["Small stream on or off", "⌃⌥⇧P", ""]);
+  });
+
+  it("keeps both Alt bits and accepts either side of each modifier while watching", () => {
+    const keyboard = mac("stream/app/streaming/input/keyboard.cpp");
+    expect(keyboard).toContain("const Uint16 mods = event->keysym.mod;");
+    expect(keyboard).toContain("ctrlAltShift = (mods & KMOD_CTRL) && (mods & KMOD_ALT) && (mods & KMOD_SHIFT)");
+    expect(keyboard).toMatch(/ctrlAltShift && pressed\(SDLK_r, SDL_SCANCODE_R\)\) \{\s*performSpecialKeyCombo\(KeyComboSaveReplay\)/);
+    expect(keyboard).toContain("ctrlAltShift && pressed(SDLK_p, SDL_SCANCODE_P)");
   });
 
   it("keeps the small stream shortcut off Windows", async () => {

@@ -185,6 +185,16 @@ private func runWith(_ hand: QuickHand, _ steps: [QuickAct], yes: Bool = true) a
     #expect(helper.commands == [Command(act: "open_folder", name: "Downloads")])
 }
 
+@Test func explorerWindowWithAFolderTitleIsRecognised() async throws {
+    for title in ["Home", "Downloads"] {
+        let helper = FakeHelper(lists: HelperLists(apps: ["File Explorer"], states: [WindowState(title: title, state: "normal", front: true)]))
+        let hand = makeHand(pc: FakePC(), helper: helper, source: SightSource([sight()]))
+        let (end, _) = try await runWith(hand, [.open("File Explorer")])
+        #expect(end == .done("File Explorer is open."))
+        #expect(helper.commands == [Command(act: "open_app", name: "File Explorer")])
+    }
+}
+
 @Test func showBringsNamedWindowToFront() async throws {
     let helper = FakeHelper(lists: HelperLists(windows: ["Untitled - Notepad"]))
     let source = SightSource([sight(window: "Desktop"), sight(window: "Untitled - Notepad")])
@@ -228,6 +238,19 @@ private func runWith(_ hand: QuickHand, _ steps: [QuickAct], yes: Bool = true) a
     let (end2, _) = try await runWith(unknown, [.site("Nowhere", search: nil)])
     guard case .handOver(let why) = end2 else { Issue.record("opened an unknown site"); return }
     #expect(why.contains("don't know a website"))
+}
+
+@Test func unknownSiteSaysItSearchedTheWeb() async throws {
+    let helper = FakeHelper(lists: HelperLists(windows: ["Start"]))
+    let source = SightSource([sight(window: "Start"), sight(window: "q - Google Chrome")])
+    var hand = makeHand(pc: FakePC(), helper: helper, source: source)
+    hand.address = { site, search in QuickNames.address(site, search: search) }
+    let (end, _) = try await runWith(hand, [.site("Nowhere", search: nil)])
+    guard case .done(let text) = end else { Issue.record("did not open the search"); return }
+    #expect(text.contains("searched the web"))
+    #expect(text.contains("Nowhere"))
+    #expect(!text.contains("Nowhere is open"))
+    #expect(helper.commands.count == 1 && helper.commands[0].act == "open_web")
 }
 
 // MARK: Type
@@ -478,7 +501,7 @@ private func runWith(_ hand: QuickHand, _ steps: [QuickAct], yes: Bool = true) a
     var stopped = makeHand(pc: pc, helper: nil, source: SightSource([sight(words: ["End"])]))
     stopped.difference = { _, _ in nil }
     let (end, _) = try await runWith(stopped, [.scroll(down: true, pages: 2)])
-    #expect(end == .done("It is at the end."))
+    #expect(end == .done("Nothing moved, it may be at the end already."))
     #expect(pc.acts == ["scroll down 16 at 0.5,0.5"])
     let pc2 = FakePC()
     let moved = makeHand(pc: pc2, helper: nil, source: SightSource([sight(words: ["A"]), sight(words: ["B"])]))
@@ -760,4 +783,218 @@ private func runWith(_ hand: QuickHand, _ steps: [QuickAct], yes: Bool = true) a
         Issue.record("wrong error: \(error)")
     }
     #expect(pc.acts.isEmpty)
+}
+
+// MARK: Protected fields and keys
+
+@Test func instantKeysThatNeedTheScreenGoThroughTheQuickHand() async throws {
+    let code = Control(id: 1, kind: "edit", name: "Verification code", box: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.08))
+    let protected = sight(window: "Login", controls: [code])
+    let save = sight(words: ["Save changes?", "Yes", "No"])
+    for words in ["Paste", "press shift+insert", "press ctrl+shift+v", "press 1", "press shift+a", "press n", "press alt+n"] {
+        let step = try #require(Instant.step(for: words))
+        let pc = FakePC()
+        do {
+            try await Instant.run(step, on: pc)
+            Issue.record("Ran \(words) without looking")
+        } catch PilotError.cant { }
+        let key = try #require(Instant.checkedKey(step))
+        let answers = key.key == "n"
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([answers ? save : protected]))
+        let (end, log) = try await runWith(hand, [.press(key)], yes: false)
+        guard case .refused = end else { Issue.record("Allowed \(words)"); continue }
+        #expect(log.asked.count == (answers ? 1 : 0))
+        #expect(pc.acts.isEmpty)
+    }
+    for words in ["scroll down", "press home", "zoom in", "reset zoom", "next tab", "copy", "press ctrl+s"] {
+        let step = try #require(Instant.step(for: words))
+        #expect(Instant.checkedKey(step) == nil)
+        let pc = FakePC()
+        try await Instant.run(step, on: pc)
+        #expect(pc.acts.count == 1)
+    }
+}
+
+@Test func aLetterOnlyAnswersTheDialogInFront() async throws {
+    for (words, key) in [(["Do you want to delete setup.exe?", "Yes", "Cancel"], "y"), (["Save", "Don't save", "Cancel"], "d")] {
+        let pc = FakePC()
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([sight(words: words)]))
+        let (end, log) = try await runWith(hand, [.press(try #require(KeyPress(key)))], yes: false)
+        #expect(end == .refused("The owner said no."))
+        #expect(log.asked.count == 1)
+        #expect(pc.acts.isEmpty)
+    }
+}
+
+@Test func answeringASaveQuestionChecksTheFieldAgainAfterApproval() async throws {
+    let code = Control(id: 1, kind: "edit", name: "Verification code", box: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.08))
+    let pc = FakePC()
+    let hand = makeHand(pc: pc, helper: nil, source: SightSource([sight(words: ["Save changes?", "Yes", "No"]), sight(window: "Sign in", controls: [code])]))
+    let (end, log) = try await runWith(hand, [.press(try #require(KeyPress("n")))])
+    guard case .refused = end else { Issue.record("Typed into the code box"); return }
+    #expect(log.asked.count == 1)
+    #expect(pc.acts.isEmpty)
+}
+
+@Test func quickPrintableKeysNeedAKnownFocusOnAProtectedPage() async throws {
+    let field = Control(id: 1, kind: "edit", name: "Password", box: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.08))
+    let pc = FakePC()
+    let hand = makeHand(pc: pc, helper: nil, source: SightSource([sight(window: "Sign in", controls: [field])]))
+    let (end, _) = try await runWith(hand, [.press(try #require(KeyPress("a")))])
+    #expect(end == .refused("Passwords are for the owner to type. To type somewhere else, use the box number of another field."))
+    #expect(pc.acts.isEmpty)
+
+    let pc2 = FakePC()
+    let hand2 = makeHand(pc: pc2, helper: nil, source: SightSource([sight(window: "Sign in", controls: [field])]))
+    let (end2, _) = try await runWith(hand2, [.press(try #require(KeyPress("space")))])
+    guard case .done = end2 else { Issue.record("space was refused: \(end2)"); return }
+    #expect(pc2.acts == ["press space"])
+}
+
+@Test func quickKeysIntoAClickedPasswordFieldAreRefused() async throws {
+    let field = Control(id: 1, kind: "edit", name: "Password", box: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.08))
+    let before = sight(words: ["Sign in"], window: "Sign in", controls: [field])
+    let after = sight(words: ["Sign in", "Password"], window: "Sign in", controls: [field])
+    let pc = FakePC()
+    let spot = QuickSpot(point: CGPoint(x: 0.3, y: 0.14), name: "Password", enabled: true)
+    var hand = makeHand(pc: pc, helper: nil, source: SightSource([before, after]))
+    hand.findSpot = { _, _ in .one(spot) }
+    let (end, _) = try await runWith(hand, [.click("Password", double: false), .press(try #require(KeyPress("a")))])
+    #expect(end == .refused("Passwords are for the owner to type."))
+    #expect(pc.acts.count == 1 && pc.acts[0].hasPrefix("click"))
+}
+
+@Test func quickKeysAfterClickingAnotherFieldAreAllowed() async throws {
+    let email = Control(id: 1, kind: "edit", name: "Email", box: CGRect(x: 0.1, y: 0.1, width: 0.3, height: 0.08))
+    let password = Control(id: 2, kind: "edit", name: "Password", box: CGRect(x: 0.6, y: 0.1, width: 0.3, height: 0.08))
+    let before = sight(words: ["Sign in"], window: "Sign in", controls: [email, password])
+    let after = sight(words: ["Sign in", "Email"], window: "Sign in", controls: [email, password])
+    let pc = FakePC()
+    let spot = QuickSpot(point: CGPoint(x: 0.25, y: 0.14), name: "Email", enabled: true)
+    var hand = makeHand(pc: pc, helper: nil, source: SightSource([before, after]))
+    hand.findSpot = { _, _ in .one(spot) }
+    let (end, _) = try await runWith(hand, [.click("Email", double: false), .press(try #require(KeyPress("a")))])
+    guard case .done = end else { Issue.record("did not press: \(end)"); return }
+    #expect(pc.acts.count == 2 && pc.acts[1] == "press a")
+}
+
+@Test func quickSpaceOnACaptchaPageIsRefused() async throws {
+    let pc = FakePC()
+    let seen = sight(words: ["I'm not a robot"], window: "Form")
+    let hand = makeHand(pc: pc, helper: nil, source: SightSource([seen]))
+    let (end, _) = try await runWith(hand, [.press(try #require(KeyPress("space")))])
+    guard case .refused(let why) = end else { Issue.record("captcha space went through: \(end)"); return }
+    #expect(why.contains("captcha") && why.contains("box number"))
+    #expect(pc.acts.isEmpty)
+}
+
+@Test func quickSpaceOnACaptchaArticleIsNotRefused() async throws {
+    let pc = FakePC()
+    let seen = sight(words: ["What is a CAPTCHA?"], window: "Help")
+    let hand = makeHand(pc: pc, helper: nil, source: SightSource([seen]))
+    let (end, _) = try await runWith(hand, [.press(try #require(KeyPress("space")))])
+    guard case .done = end else { Issue.record("help article space was refused: \(end)"); return }
+    #expect(pc.acts == ["press space"])
+}
+
+@Test func quickTypingInASearchFieldWithEnterDoesNotAskOnAShopPage() async throws {
+    func run(field: String, text: String) async throws -> (end: QuickEnd, log: Log, pc: FakePC) {
+        let edit = Control(id: 1, kind: "edit", name: field, box: CGRect(x: 0.2, y: 0.1, width: 0.4, height: 0.08))
+        let pay = Control(id: 2, kind: "button", name: "Pay now", box: CGRect(x: 0.7, y: 0.8, width: 0.1, height: 0.05))
+        let before = sight(words: [field, "Pay now"], window: "Shop - Google Chrome", controls: [edit, pay])
+        let clicked = sight(words: [field, "Pay now", "Active"], window: "Shop - Google Chrome", controls: [edit, pay])
+        let typed = sight(words: [field, "Pay now", text], window: "Shop - Google Chrome", controls: [edit, pay])
+        let pc = FakePC()
+        var hand = makeHand(pc: pc, helper: nil, source: SightSource([before, clicked, clicked, clicked, typed]))
+        hand.findSpot = { _, _ in .one(QuickSpot(point: CGPoint(x: 0.3, y: 0.14), name: field, enabled: true)) }
+        let (end, log) = try await runWith(hand, [.click(field, double: false), .type(text, enter: true)])
+        return (end, log, pc)
+    }
+    let (searchEnd, searchLog, searchPC) = try await run(field: "Search", text: "Anna")
+    guard case .done = searchEnd else { Issue.record("search typing stopped: \(searchEnd)"); return }
+    #expect(searchLog.asked.isEmpty)
+    #expect(searchPC.acts == ["click 0.30,0.14 x1", "type Anna", "press enter"])
+    let (formEnd, formLog, _) = try await run(field: "Email", text: "Anna")
+    guard case .done = formEnd else { Issue.record("form typing stopped: \(formEnd)"); return }
+    #expect(formLog.asked.count == 1)
+    #expect(formLog.asked.first?.why == "This can cost money.")
+}
+
+@Test func quickGameKeepsItsKeysWithAProtectedLookingField() async throws {
+    let helper = FakeHelper(lists: HelperLists(games: ["Harbor Lights"], windows: ["Harbor Lights"]))
+    let password = Control(id: 1, kind: "edit", name: "Password", box: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.08))
+    let pc = FakePC()
+    let hand = makeHand(pc: pc, helper: helper, source: SightSource([sight(window: "Harbor Lights", controls: [password])]))
+    let (end, _) = try await runWith(hand, [.press(try #require(KeyPress("w")))])
+    guard case .done = end else { Issue.record("game key refused: \(end)"); return }
+    #expect(pc.acts == ["press w"])
+}
+
+@Test func quickTypingOnACaptchaPageIsRefused() async throws {
+    for enter in [false, true] {
+        let pc = FakePC()
+        let seen = sight(words: ["I'm not a robot"], window: "Form", controls: editField)
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([seen]))
+        let (end, log) = try await runWith(hand, [.type("hello", enter: enter)])
+        #expect(end == .refused(AgentOwner.captchaKeysMessage), "enter \(enter): \(end)")
+        #expect(pc.acts.isEmpty && log.asked.isEmpty, "enter \(enter)")
+    }
+}
+
+@Test func quickTypingChecksTheFreshLookForACaptcha() async throws {
+    let pc = FakePC()
+    let ask = sight(words: ["Save changes?", "Save", "Don't Save"], window: "Untitled - Notepad", controls: editField)
+    let captcha = sight(words: ["I'm not a robot"], window: "Untitled - Notepad", controls: editField)
+    let hand = makeHand(pc: pc, helper: nil, source: SightSource([ask, captcha]))
+    let (end, log) = try await runWith(hand, [.type("hello", enter: false)])
+    #expect(end == .refused(AgentOwner.captchaKeysMessage))
+    #expect(log.asked.count == 1)
+    #expect(pc.acts.isEmpty)
+}
+
+@Test func quickClickOnACaptchaPartIsRefusedLikeAgentOwnerClicks() async throws {
+    let pc = FakePC()
+    let seen = sight(words: ["I'm not a robot"], window: "Form")
+    let spot = QuickSpot(point: CGPoint(x: 0.12, y: 0.094), name: "Checkbox", enabled: true)
+    var hand = makeHand(pc: pc, helper: nil, source: SightSource([seen]))
+    hand.findSpot = { _, _ in .one(spot) }
+    let (end, log) = try await runWith(hand, [.click("Checkbox", double: false)])
+    #expect(end == .refused(AgentOwner.refused(AgentOwner.captchaMessage)))
+    #expect(pc.acts.isEmpty && log.asked.isEmpty)
+}
+
+@Test func quickGuardStopsWhenTheLastLookAsksSomethingNew() async throws {
+    func run(last: String) async throws -> (QuickEnd, Log, FakePC) {
+        let pc = FakePC()
+        let spot = QuickSpot(point: CGPoint(x: 0.1, y: 0.1), name: "Yes", enabled: true)
+        let source = SightSource([
+            sight(words: ["Delete"]),
+            sight(words: ["Send"]),
+            sight(words: [last]),
+            sight(words: ["Done"]),
+        ])
+        var hand = makeHand(pc: pc, helper: nil, source: source)
+        hand.findSpot = { _, _ in .one(spot) }
+        let (end, log) = try await runWith(hand, [.click("Yes", double: false)], yes: true)
+        return (end, log, pc)
+    }
+    let (stopped, log, pc) = try await run(last: "Buy")
+    guard case .handOver(let why) = stopped else { Issue.record("clicked though the screen kept asking: \(stopped)"); return }
+    #expect(why.contains("keeps asking something new"))
+    #expect(log.asked.count == 2 && pc.acts.isEmpty)
+    for agreed in ["Delete", "Send"] {
+        let (end, log2, pc2) = try await run(last: agreed)
+        guard case .done = end else { Issue.record("stopped on an agreed question \(agreed): \(end)"); return }
+        #expect(log2.asked.count == 2)
+        #expect(pc2.acts == ["click 0.10,0.10 x1"])
+    }
+}
+
+@Test func chromeRemoteDesktopIsNotTakenForABrowser() async throws {
+    let pc = FakePC()
+    let shown = sight(words: ["hello"], window: "Chrome Remote Desktop", controls: editField)
+    let hand = makeHand(pc: pc, helper: nil, source: SightSource([shown]))
+    let (end, _) = try await runWith(hand, [.type("hello", enter: false)])
+    #expect(end == .done("\"hello\" is typed."))
+    #expect(pc.acts == ["type hello"])
 }

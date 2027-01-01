@@ -216,8 +216,10 @@ export function defaultSettings(): StreamSettings {
     instantReplay: false,
     instantReplaySeconds: 60,
     leaveAction: "Ask",
-    clipboardSync: true,
+    clipboardSync: false,
     micOn: false,
+    filesFromPc: true,
+    gpuShare: false,
   };
 }
 
@@ -309,10 +311,22 @@ export function computeProjection(input: {
   };
 }
 
-/** Night-plan window read from the wall clock (product constant, not host data). */
-export function nightWindow(now: Date, isNightPlan: boolean): { isOpen: boolean; nextOpen: string | null } {
+export function nightWindow(now: Date, isNightPlan: boolean, serverTime?: string | null, receivedAt = now.getTime()) {
   if (!isNightPlan) return { isOpen: true, nextOpen: null };
-  const m = now.getHours() * 60 + now.getMinutes();
+  let m: number;
+  if (serverTime === undefined) {
+    // Only the demo follows the local clock.
+    m = now.getHours() * 60 + now.getMinutes();
+  } else {
+    // Read the hours in the server's offset. With no clock the engine checks at Start.
+    const zone = serverTime?.match(/(Z|[+-]\d\d:\d\d)$/)?.[0];
+    if (!serverTime || !zone || !Number.isFinite(Date.parse(serverTime))) {
+      return { isOpen: true, nextOpen: null };
+    }
+    const wall = Date.parse(serverTime.slice(0, -zone.length) + "Z");
+    const current = new Date(wall + (now.getTime() - receivedAt));
+    m = current.getUTCHours() * 60 + current.getUTCMinutes();
+  }
   const open = 30; // 00:30
   const close = 9 * 60 + 35; // 09:35
   const isOpen = m >= open && m < close;
@@ -333,6 +347,7 @@ export interface AssembleInput {
   keepAlive: boolean;
   vmIp: string | null;
   onSince?: string | null;
+  startWaits?: boolean;
   queuePosition: number | null;
   queueEtaSec: number | null;
   /** Automatic capacity probes run so far while waiting. */
@@ -350,6 +365,7 @@ export interface AssembleInput {
   maintenanceShowOnApp: boolean | null;
   windowsTest: boolean | null;
   serverTime: string | null;
+  serverTimeAt?: number;
   bootStep: number;
   phaseSince?: number | null;
   sessionSec: number;
@@ -399,7 +415,7 @@ export interface AssembleInput {
   diagLogs: LogLine[];
 }
 
-type ErrorReasonLike = import("./types").ErrorReason | null;
+type ErrorReasonLike = import("./types").ErrorReason | "stopNotSent" | null;
 
 export function assembleState(input: AssembleInput): NovaState {
   const liveMin = isLivePhase(input.phase) ? input.sessionSec / 60 : 0;
@@ -416,6 +432,7 @@ export function assembleState(input: AssembleInput): NovaState {
       state: input.phase,
       vmIp: input.vmIp,
       onSince: input.onSince,
+      startWaits: input.startWaits,
       queuePosition: input.queuePosition,
       timeLeftMinutes: active ? Math.ceil(remaining - 1e-6) : null,
       error: input.error,
@@ -488,7 +505,8 @@ export function assembleState(input: AssembleInput): NovaState {
     client: input.client,
     caps: input.caps,
     capsKnown: input.capsKnown,
-    night: nightWindow(input.now, input.plan?.isNightPlan ?? false),
+    night: nightWindow(input.now, input.plan?.isNightPlan ?? false,
+      input.demo ? undefined : input.serverTime ?? null, input.serverTimeAt),
     clipboardHotkey: CLIPBOARD_HOTKEY,
     logs: input.logs,
     diagLogs: input.diagLogs,

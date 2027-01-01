@@ -183,6 +183,10 @@ export interface StreamSettings {
   clipboardSync: boolean;
   /** Send this PC's microphone to the cloud PC while the stream is open. */
   micOn: boolean;
+  /** Let files put in Downloads\To Mac on the PC come to this Mac. */
+  filesFromPc: boolean;
+  /** Use the PC's graphics card and its AI programs on this Mac over the private link. */
+  gpuShare: boolean;
 }
 
 export interface ClipboardCommand {
@@ -327,6 +331,7 @@ export interface SessionRecord {
   minutes: number;
   /** Minutes the PC was held on by keep-alive after you disconnected. */
   held: number;
+  heldSpans?: Array<{ start: string; end: string }>;
   ended: EndReason;
   kind: "stream" | "keep";
   /** Bytes the stream pulled down (metered on the stream interface). */

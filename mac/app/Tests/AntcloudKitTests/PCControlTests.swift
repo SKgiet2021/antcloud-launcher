@@ -51,12 +51,14 @@ private func current(
     timeLeft: Int? = nil,
     left: Int? = nil,
     onSince: String? = nil,
-    hasPlan: Bool = true
+    hasPlan: Bool = true,
+    reconnectOffered: Bool? = nil
 ) -> EngineCallResult {
     var snapshot: [String: JSONValue] = ["state": .string(state)]
     if let queue { snapshot["queuePosition"] = .int(Int64(queue)) }
     if let timeLeft { snapshot["timeLeftMinutes"] = .int(Int64(timeLeft)) }
     if let onSince { snapshot["onSince"] = .string(onSince) }
+    if let reconnectOffered { snapshot["reconnectOffered"] = .bool(reconnectOffered) }
     let plan: JSONValue
     if !hasPlan {
         plan = .null
@@ -125,7 +127,7 @@ private func utc(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: I
 
     @Test func startDismissesAnErrorFirstAndKnowsWhenTheEngineIsNotReady() async {
         let engine = FakeEngine([
-            "session.current": [current("Error")],
+            "session.current": [current("Error"), current("Idle")],
             "session.dismissError": [.success(.null)],
             "settings.get": [.success(settings)],
             "session.start": [.success(.null)],
@@ -133,7 +135,7 @@ private func utc(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: I
         let reply = await makeControl(engine).start()
         #expect(reply.message == PCMessage.started)
         #expect((await engine.recorded()).map { $0.method } == [
-            "session.current", "session.dismissError", "settings.get", "session.start",
+            "session.current", "session.dismissError", "session.current", "settings.get", "session.start",
         ])
 
         let offline = FakeEngine(["session.current": [.failure(.notReady)]])
@@ -146,6 +148,57 @@ private func utc(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: I
             "session.start": [.failure(.failed("night"))],
         ])
         #expect(await makeControl(failed).start().message == PCMessage.couldNotStart)
+    }
+
+    @Test func startAfterDismissingAnErrorLooksAtThePcBeforeStarting() async {
+        for (state, message) in [
+            ("Ready", PCMessage.alreadyOn),
+            ("Starting", PCMessage.alreadyStarting),
+            ("LoggedOut", PCMessage.signIn),
+            ("Cooldown", PCMessage.stillShuttingDown),
+            ("Error", PCMessage.couldNotStart),
+            ("Idle", PCMessage.started),
+        ] {
+            let engine = FakeEngine([
+                "session.current": [current("Error"), current(state)],
+                "session.dismissError": [.success(.null)],
+                "settings.get": [.success(settings)],
+                "session.start": [.success(.null)],
+            ])
+            #expect(await makeControl(engine).start().message == message)
+            let methods = (await engine.recorded()).map { $0.method }
+            if state == "Idle" {
+                #expect(methods == [
+                    "session.current", "session.dismissError", "session.current",
+                    "settings.get", "session.start",
+                ])
+            } else {
+                #expect(methods == ["session.current", "session.dismissError", "session.current"])
+            }
+        }
+
+        let failedDismiss = FakeEngine([
+            "session.current": [current("Error")],
+            "session.dismissError": [.failure(.failed("stuck"))],
+        ])
+        #expect(await makeControl(failedDismiss).start().message == PCMessage.couldNotStart)
+
+        let offlineDismiss = FakeEngine([
+            "session.current": [current("Error")],
+            "session.dismissError": [.failure(.notReady)],
+        ])
+        #expect(await makeControl(offlineDismiss).start().message == PCMessage.notReady)
+    }
+
+    @Test func anUnsentStopIsNotReportedAsOff() async {
+        let failed = EngineCallResult.success(.object(["snapshot": .object([
+            "state": .string("Cooldown"), "error": .string("stopNotSent"),
+        ])]))
+        let engine = FakeEngine(["session.current": [failed, failed, failed]])
+        let control = makeControl(engine)
+        #expect(await control.status().message == PCMessage.stopNotSent)
+        #expect(await control.stopStep() == .reply(PCReply(PCMessage.stopNotSent)))
+        #expect(await control.stopConfirmed(onSince: nil).message == PCMessage.stopNotSent)
     }
 
     @Test func aStartWaitingForCooldownCanStillBeCancelled() async {
@@ -197,6 +250,26 @@ private func utc(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: I
 
         let offline = FakeEngine(["session.current": [.failure(.notReady)]])
         #expect(await makeControl(offline).stopStep() == .reply(PCReply(PCMessage.notReady)))
+    }
+
+    @Test func stopWithoutAControlSocketSaysWhatHappened() async {
+        let offer = FakeEngine([
+            "session.current": [current("Ready", reconnectOffered: true)],
+            "session.stop": [.success(.object(["sent": .bool(false)]))],
+        ])
+        #expect(await makeControl(offer).stopConfirmed(onSince: nil).message == PCMessage.stopNotConnected)
+
+        let connected = FakeEngine([
+            "session.current": [current("Streaming", reconnectOffered: false)],
+            "session.stop": [.success(.object(["sent": .bool(false)]))],
+        ])
+        #expect(await makeControl(connected).stopConfirmed(onSince: nil).message == PCMessage.stopNotSent)
+
+        let unknown = FakeEngine([
+            "session.current": [current("Ready")],
+            "session.stop": [.success(.object(["sent": .bool(false)]))],
+        ])
+        #expect(await makeControl(unknown).stopConfirmed(onSince: nil).message == PCMessage.stopNotSentUnknown)
     }
 
     @Test func stopAfterConfirmationStopsOrSaysThePcIsAlreadyOff() async {
@@ -280,6 +353,28 @@ private func utc(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: I
         #expect(await makeControl(refused).openStream().message == PCMessage.streamDidNotOpen)
     }
 
+    @Test func aConnectOrStartStillUnderWayIsReportedAsGoingOn() async {
+        let show = ShowFlag(false)
+        let connecting = FakeEngine([
+            "session.current": [current("Ready")],
+            "settings.get": [.success(settings)],
+            "session.connect": [.failure(.underWay)],
+        ])
+        #expect(await makeControl(connecting, show: show).openStream().message ==
+            "Opening your stream. It can take a moment.")
+        #expect(await show.count() == 0)
+
+        let starting = FakeEngine([
+            "session.current": [current("Idle")],
+            "settings.get": [.success(settings)],
+            "session.start": [.failure(.underWay)],
+        ])
+        #expect(await makeControl(starting).start().message == PCMessage.started)
+
+        let checking = FakeEngine(["session.current": [.failure(.underWay)]])
+        #expect(await makeControl(checking).status().message == PCMessage.notReady)
+    }
+
     @Test func statusUsesTheEngineAnswerOrSaysItCannotCheck() async {
         let off = FakeEngine(["session.current": [current("Idle", left: 312)]])
         #expect(await makeControl(off).status().message == "Your PC is off. 5 hours and 12 minutes left.")
@@ -352,6 +447,36 @@ private func utc(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: I
         )
         #expect(older?.spokenAnswer(now: utc(2025, 11, 6, 10, 0), timeZone: zone) ==
             "Your PC is on since Mon 3 Nov at 3:15 pm. It is ready to connect. 1 hour and 1 minute left.")
+    }
+
+    @Test func statusUsesRememberedTimeLeftBeforeThePlan() async {
+        let now = utc(2026, 12, 26, 18, 0)
+        let zone = TimeZone(secondsFromGMT: 0)!
+        let plan: JSONValue = .object(["leftMinutes": .int(300)])
+        let snapshot: JSONValue = .object(["state": .string("Ready"), "timeLeftMinutes": .null])
+        let remembered = PCStatus(snapshot: snapshot, plan: plan, rememberedMinutes: 180)
+        #expect(remembered?.minutesLeft == 180)
+        #expect(remembered?.spokenAnswer(now: now, timeZone: zone) ==
+            "Your PC is on. It is ready to connect. 3 hours left.")
+        let fresh = PCStatus(
+            snapshot: .object(["state": .string("Ready"), "timeLeftMinutes": .int(42)]),
+            plan: plan,
+            rememberedMinutes: 180
+        )
+        #expect(fresh?.minutesLeft == 42)
+        let signedOut = PCStatus(
+            snapshot: .object(["state": .string("LoggedOut")]),
+            plan: plan,
+            rememberedMinutes: 180
+        )
+        #expect(signedOut?.minutesLeft == nil)
+
+        let engine = FakeEngine(["session.current": [current("Ready", left: 300)]])
+        let control = PCControl(
+            call: { method, payload in await engine.call(method, payload) },
+            rememberedMinutes: { 180 }
+        )
+        #expect(await control.status().message == "Your PC is on. It is ready to connect. 3 hours left.")
     }
 
     @Test func statusWithoutOnSinceStillSaysThePcIsOn() {

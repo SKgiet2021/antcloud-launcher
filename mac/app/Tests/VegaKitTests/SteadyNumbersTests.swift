@@ -326,26 +326,26 @@ struct SteadyNumbersTests {
     }
 
     @Test func controlsAreNumberedFirstAndFewControlsNeverDropTexts() throws {
-        // No controls: the texts are all she has, up to 90 marks.
+        // No controls: the texts are all she has, up to the limit.
         let manyWords = (0..<120).map { i in
             w(i + 1, "Word \(i)", 0.02 + CGFloat(i % 10) * 0.09, 0.04 + CGFloat(i / 10) * 0.07, 0.08, 0.03)
         }
         let gameMarks = built(seen(manyWords))
-        #expect(gameMarks.count == 90)
-        #expect(gameMarks.map(\.number) == Array(1...90))
+        #expect(gameMarks.count == AgentEyes.mostMarks)
+        #expect(gameMarks.map(\.number) == Array(1...AgentEyes.mostMarks))
 
-        // Few controls: the controls come first, then texts up to 90 marks.
+        // Few controls: the controls come first, then all the texts.
         let controls = [c(1, "button", "One", r(0.02, 0.02, 0.05, 0.03)),
                         c(2, "button", "Two", r(0.10, 0.02, 0.05, 0.03))]
         let words = (0..<90).map { i in
             w(i + 1, "Item \(i)", 0.02 + CGFloat(i % 10) * 0.09, 0.20 + CGFloat(i / 10) * 0.05, 0.08, 0.025)
         }
         let fewMarks = built(seen(words, controls))
-        #expect(fewMarks.count == 90)
+        #expect(fewMarks.count == 92)
         #expect(fewMarks.prefix(2).map(\.name) == ["One", "Two"])
         #expect(fewMarks.dropFirst(2).allSatisfy { $0.kind == "text" })
 
-        // Many controls: at most 90 marks, the controls first, whatever the texts behind read.
+        // The controls first, whatever the texts behind read.
         var eight: [Control] = []
         for i in 1...8 {
             let col = CGFloat((i - 1) % 4)
@@ -369,7 +369,7 @@ struct SteadyNumbersTests {
         let many = seen(head + back, eight)
         let manyMarks = built(many)
         let names = (1...8).map { "B\($0)" }
-        #expect(manyMarks.count == 90)
+        #expect(manyMarks.count == 108)
         #expect(manyMarks.prefix(8).map(\.name) == names)
         #expect(manyMarks.prefix(8).allSatisfy { $0.kind == "button" })
 

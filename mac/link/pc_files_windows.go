@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -30,13 +31,16 @@ const (
 )
 
 var (
-	pcShell32      = windows.NewLazySystemDLL("shell32.dll")
-	pcKernel32File = windows.NewLazySystemDLL("kernel32.dll")
-	pcSHFileOp     = pcShell32.NewProc("SHFileOperationW")
-	pcSHQueryBin   = pcShell32.NewProc("SHQueryRecycleBinW")
-	pcSHEmptyBin   = pcShell32.NewProc("SHEmptyRecycleBinW")
-	pcGetDriveType = pcKernel32File.NewProc("GetDriveTypeW")
-	pcMoveFileEx   = pcKernel32File.NewProc("MoveFileExW")
+	pcShell32          = windows.NewLazySystemDLL("shell32.dll")
+	pcKernel32File     = windows.NewLazySystemDLL("kernel32.dll")
+	pcSHFileOp         = pcShell32.NewProc("SHFileOperationW")
+	pcSHQueryBin       = pcShell32.NewProc("SHQueryRecycleBinW")
+	pcSHEmptyBin       = pcShell32.NewProc("SHEmptyRecycleBinW")
+	pcGetDriveType     = pcKernel32File.NewProc("GetDriveTypeW")
+	pcGetLogicalDrives = pcKernel32File.NewProc("GetLogicalDrives")
+	pcMoveFileEx       = pcKernel32File.NewProc("MoveFileExW")
+	pcFindFirst        = pcKernel32File.NewProc("FindFirstFileW")
+	pcFindClose        = pcKernel32File.NewProc("FindClose")
 
 	pcClsidFileOp = windows.GUID{Data1: 0x3ad05575, Data2: 0x8857, Data3: 0x4850,
 		Data4: [8]byte{0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09}}
@@ -57,12 +61,56 @@ func pcFileAttrs(info os.FileInfo) (uint32, bool) {
 	return d.FileAttributes, true
 }
 
-func pcIsReparse(info os.FileInfo) bool {
+// pcFindDataW is WIN32_FIND_DATAW from minwinbase.h.
+type pcFindDataW struct {
+	FileAttributes    uint32
+	CreationTimeLow   uint32
+	CreationTimeHigh  uint32
+	AccessTimeLow     uint32
+	AccessTimeHigh    uint32
+	WriteTimeLow      uint32
+	WriteTimeHigh     uint32
+	FileSizeHigh      uint32
+	FileSizeLow       uint32
+	Reserved0         uint32
+	Reserved1         uint32
+	FileName          [260]uint16
+	AlternateFileName [14]uint16
+}
+
+// pcReparseTag reads dwReserved0 of a reparse point. Without a tag nothing is
+// allowed to pass.
+func pcReparseTag(path string) (uint32, bool) {
+	p, err := windows.UTF16PtrFromString(pcWindowsPath(path))
+	if err != nil {
+		return 0, false
+	}
+	var data pcFindDataW
+	h, _, _ := pcFindFirst.Call(uintptr(unsafe.Pointer(p)), uintptr(unsafe.Pointer(&data)))
+	runtime.KeepAlive(p)
+	if h == ^uintptr(0) || h == 0 {
+		return 0, false
+	}
+	pcFindClose.Call(h)
+	if data.FileAttributes&pcFileAttrReparsePoint == 0 {
+		return 0, false
+	}
+	return data.Reserved0, true
+}
+
+func pcIsReparse(path string, info os.FileInfo) bool {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return true
 	}
 	attrs, ok := pcFileAttrs(info)
-	return ok && attrs&pcFileAttrReparsePoint != 0
+	if !ok || attrs&pcFileAttrReparsePoint == 0 {
+		return false
+	}
+	tag, ok := pcReparseTag(path)
+	if !ok {
+		return true
+	}
+	return !pcReparseTagAllowed(tag)
 }
 
 func pcHidden(info os.FileInfo) bool {
@@ -70,8 +118,8 @@ func pcHidden(info os.FileInfo) bool {
 	return ok && attrs&(pcFileAttrHidden|pcFileAttrSystem) != 0
 }
 
-func pcBinCount() (int, error) {
-	count := 0
+func pcBinInfo() (int, int64, error) {
+	count, bytes := 0, int64(0)
 	err := pcShellWithin(5*time.Second, func() error {
 		var info shQueryRbInfo
 		info.cbSize = uint32(unsafe.Sizeof(info))
@@ -82,9 +130,56 @@ func pcBinCount() (int, error) {
 		if info.numItems > 0 {
 			count = int(info.numItems)
 		}
+		if info.size > 0 {
+			bytes = info.size
+		}
 		return nil
 	})
+	return count, bytes, err
+}
+
+func pcBinCount() (int, error) {
+	count, _, err := pcBinInfo()
 	return count, err
+}
+
+// pcBinSnapshot reads the $I entries of the current user's Recycle Bin folder
+// on every fixed drive.
+func pcBinSnapshot(ctx context.Context) (string, error) {
+	tok, err := windows.OpenCurrentProcessToken()
+	if err != nil {
+		return "", err
+	}
+	defer tok.Close()
+	u, err := tok.GetTokenUser()
+	if err != nil || u.User.Sid == nil {
+		return "", errors.New("could not read the Recycle Bin")
+	}
+	sid := u.User.Sid.String()
+	mask, _, _ := pcGetLogicalDrives.Call()
+	if mask == 0 {
+		return "", errors.New("could not read the Recycle Bin")
+	}
+	var folders []string
+	for i := 0; i < 26; i++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if mask&(1<<uint(i)) == 0 {
+			continue
+		}
+		root := string(rune('A'+i)) + `:\`
+		rootPtr, err := windows.UTF16PtrFromString(root)
+		if err != nil {
+			continue
+		}
+		kind, _, _ := pcGetDriveType.Call(uintptr(unsafe.Pointer(rootPtr)))
+		runtime.KeepAlive(rootPtr)
+		if uint32(kind) == driveFixed {
+			folders = append(folders, filepath.Join(root, "$Recycle.Bin", sid))
+		}
+	}
+	return pcBinSnapshotFoldersCtx(ctx, folders)
 }
 
 func pcQueryBinRoot(root string) error {
@@ -102,9 +197,26 @@ func pcQueryBinRoot(root string) error {
 	return nil
 }
 
-func pcEmptyBin() error {
-	return pcShellWithin(60*time.Second, func() error {
+func pcEmptyBin(ctx context.Context, snapshot string) error {
+	return pcShellRunCtx(ctx, pcShellBusy, 60*time.Second, func(job *pcShellJob) error {
+		if err := job.check(); err != nil {
+			return err
+		}
 		return onShellThread(func() error {
+			if err := job.check(); err != nil {
+				return err
+			}
+			if err := pcCheckBinSnapshot(snapshot, func() (string, error) {
+				return pcReadBinSnapshot(job.ctx, pcBinSnapshot)
+			}); err != nil {
+				return err
+			}
+			if err := job.check(); err != nil {
+				return err
+			}
+			if err := job.begin(); err != nil {
+				return err
+			}
 			hr, _, _ := pcSHEmptyBin.Call(0, 0, uintptr(sherbNoConfirmation|sherbNoProgressUI|sherbNoSound))
 			if int32(hr) < 0 {
 				return fmt.Errorf("empty recycle bin: %w", windows.Errno(hr))
@@ -121,35 +233,51 @@ func pcEmptyBin() error {
 // larger than the bin allows, a bin turned off, a policy). Should Windows only
 // notice that later, it asks the person on the PC instead of going on.
 func pcRecycle(path string) error {
+	return pcShellRun(20*time.Second, func(job *pcShellJob) error {
+		return pcRecycleJob(job, path, "")
+	})
+}
+
+func pcRecycleJob(job *pcShellJob, path, id string) error {
 	root := filepath.VolumeName(path)
 	if len(root) != 2 || root[1] != ':' {
 		return errPCNoRecycle
 	}
 	root += `\`
-	return pcShellWithin(20*time.Second, func() error {
-		rootPtr, err := windows.UTF16PtrFromString(root)
-		if err != nil {
-			return errPCNoRecycle
-		}
-		kind, _, _ := pcGetDriveType.Call(uintptr(unsafe.Pointer(rootPtr)))
-		runtime.KeepAlive(rootPtr)
-		if uint32(kind) != driveFixed {
-			return errPCNoRecycle
-		}
-		if err := pcQueryBinRoot(root); err != nil {
-			return errPCNoRecycle
-		}
-		return pcRecycleShell(path)
-	})
+	if err := job.check(); err != nil {
+		return err
+	}
+	rootPtr, err := windows.UTF16PtrFromString(root)
+	if err != nil {
+		return errPCNoRecycle
+	}
+	kind, _, _ := pcGetDriveType.Call(uintptr(unsafe.Pointer(rootPtr)))
+	runtime.KeepAlive(rootPtr)
+	if uint32(kind) != driveFixed {
+		return errPCNoRecycle
+	}
+	if err := job.check(); err != nil {
+		return err
+	}
+	if err := pcQueryBinRoot(root); err != nil {
+		return errPCNoRecycle
+	}
+	if err := job.check(); err != nil {
+		return err
+	}
+	return pcRecycleShell(job, path, id)
 }
 
-func pcRecycleShell(path string) error {
+func pcRecycleShell(job *pcShellJob, path, id string) error {
 	pathPtr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return err
 	}
 	defer runtime.KeepAlive(pathPtr)
 	return onShellThread(func() error {
+		if err := job.check(); err != nil {
+			return err
+		}
 		pcSinkReset()
 		var op *comObject
 		hr, _, _ := pcCoCreate.Call(
@@ -163,11 +291,17 @@ func pcRecycleShell(path string) error {
 		if hr := op.call(5, flags); int32(hr) < 0 {
 			return fmt.Errorf("file operation flags: %w", windows.Errno(hr))
 		}
+		if err := job.check(); err != nil {
+			return err
+		}
 		var cookie uint32
 		if hr := op.call(3, pcSinkPointer(), uintptr(unsafe.Pointer(&cookie))); int32(hr) < 0 {
 			return fmt.Errorf("file operation sink: %w", windows.Errno(hr))
 		}
 		defer op.call(4, uintptr(cookie))
+		if err := job.check(); err != nil {
+			return err
+		}
 		var item *comObject
 		hr, _, _ = shCreateItem.Call(uintptr(unsafe.Pointer(pathPtr)), 0,
 			uintptr(unsafe.Pointer(&pcIidShellItem)), uintptr(unsafe.Pointer(&item)))
@@ -175,10 +309,27 @@ func pcRecycleShell(path string) error {
 			return pcRecycleErr(uint32(hr))
 		}
 		defer item.release()
+		if err := job.check(); err != nil {
+			return err
+		}
 		if hr := op.call(18, uintptr(unsafe.Pointer(item)), 0); int32(hr) < 0 {
 			return pcRecycleErr(uint32(hr))
 		}
-		if hr := op.call(21); int32(hr) < 0 {
+		if err := pcCheckFileID(path, id); err != nil {
+			return err
+		}
+		if id != "" {
+			pcSinkSource.Store(&pcRecycleSource{path: path, id: id})
+			defer pcSinkSource.Store(nil)
+		}
+		if err := job.begin(); err != nil {
+			return err
+		}
+		hr = op.call(21)
+		if pcSinkChanged.Load() {
+			return errPCFileChanged
+		}
+		if int32(hr) < 0 {
 			return pcRecycleErr(uint32(hr))
 		}
 		var aborted int32
@@ -227,8 +378,69 @@ func pcMoveErr(err error) error {
 	return err
 }
 
+// pcFileByID already has the shell slot. An empty destination means recycle.
+func pcFileByID(job *pcShellJob, from, to, id string) error {
+	if to == "" {
+		return pcRecycleJob(job, from, id)
+	}
+	err := pcRenameByID(job, from, to, id)
+	if errors.Is(err, windows.ERROR_NOT_SAME_DEVICE) && filepath.Dir(from) != filepath.Dir(to) {
+		if err := job.check(); err != nil {
+			return err
+		}
+		return pcShellFileOp(job, foMove, from, to, id, fofNoConfirmation|fofSilent|fofNoErrorUI)
+	}
+	return err
+}
+
+func pcRenameByID(job *pcShellJob, from, to, id string) error {
+	src, err := windows.UTF16PtrFromString(from)
+	if err != nil {
+		return err
+	}
+	dst, err := windows.UTF16FromString(to)
+	if err != nil {
+		return err
+	}
+	if len(dst) > pcMaxPathUnit {
+		return windows.ERROR_FILENAME_EXCED_RANGE
+	}
+	// Keep the source in place and rename through the handle we checked.
+	h, err := windows.CreateFile(src, windows.DELETE|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		if changed := pcCheckFileID(from, id); changed != nil {
+			return changed
+		}
+		return pcMoveErr(err)
+	}
+	defer windows.CloseHandle(h)
+	now, err := pcHandleID(syscall.Handle(h))
+	if err != nil || now != id {
+		return errPCFileChanged
+	}
+	// FILE_RENAME_INFO with ReplaceIfExists off, including for case changes.
+	var info struct {
+		replace uint32
+		root    windows.Handle
+		length  uint32
+		name    [pcMaxPathUnit]uint16
+	}
+	info.length = uint32(len(dst)-1) * 2
+	copy(info.name[:], dst)
+	if err := job.begin(); err != nil {
+		return err
+	}
+	if err := windows.SetFileInformationByHandle(h, windows.FileRenameInfo,
+		(*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		return pcMoveErr(err)
+	}
+	return nil
+}
+
 func pcRenameFile(from, to string) error {
-	return pcShellWithin(10*time.Second, func() error {
+	return pcShellRun(10*time.Second, func(job *pcShellJob) error {
 		fromPtr, err := windows.UTF16PtrFromString(from)
 		if err != nil {
 			return err
@@ -239,10 +451,19 @@ func pcRenameFile(from, to string) error {
 		}
 		defer runtime.KeepAlive(fromPtr)
 		defer runtime.KeepAlive(toPtr)
+		if err := job.check(); err != nil {
+			return err
+		}
+		if err := job.begin(); err != nil {
+			return err
+		}
 		r, _, e := pcMoveFileEx.Call(uintptr(unsafe.Pointer(fromPtr)), uintptr(unsafe.Pointer(toPtr)), 0)
 		if int32(r) == 0 && strings.EqualFold(from, to) &&
 			(errors.Is(e, windows.ERROR_ALREADY_EXISTS) || errors.Is(e, windows.ERROR_FILE_EXISTS)) {
 			// Only the letter case changes: the name that is there is this file.
+			if err := job.check(); err != nil {
+				return err
+			}
 			r, _, e = pcMoveFileEx.Call(uintptr(unsafe.Pointer(fromPtr)), uintptr(unsafe.Pointer(toPtr)), pcMoveFileReplace)
 		}
 		if int32(r) != 0 {
@@ -253,7 +474,7 @@ func pcRenameFile(from, to string) error {
 }
 
 func pcMoveFile(from, to string) error {
-	return pcShellWithin(30*time.Second, func() error {
+	return pcShellRun(30*time.Second, func(job *pcShellJob) error {
 		fromPtr, err := windows.UTF16PtrFromString(from)
 		if err != nil {
 			return err
@@ -264,18 +485,27 @@ func pcMoveFile(from, to string) error {
 		}
 		defer runtime.KeepAlive(fromPtr)
 		defer runtime.KeepAlive(toPtr)
+		if err := job.check(); err != nil {
+			return err
+		}
+		if err := job.begin(); err != nil {
+			return err
+		}
 		r, _, e := pcMoveFileEx.Call(uintptr(unsafe.Pointer(fromPtr)), uintptr(unsafe.Pointer(toPtr)), 0)
 		if int32(r) != 0 {
 			return nil
 		}
 		if errors.Is(e, windows.ERROR_NOT_SAME_DEVICE) {
-			return pcShellFileOp(foMove, from, to, fofNoConfirmation|fofSilent|fofNoErrorUI)
+			if err := job.check(); err != nil {
+				return err
+			}
+			return pcShellFileOp(job, foMove, from, to, "", fofNoConfirmation|fofSilent|fofNoErrorUI)
 		}
 		return pcMoveErr(e)
 	})
 }
 
-func pcShellFileOp(wFunc uint32, from, to string, flags uint16) error {
+func pcShellFileOp(job *pcShellJob, wFunc uint32, from, to, id string, flags uint16) error {
 	fromW, err := windows.UTF16FromString(from)
 	if err != nil {
 		return err
@@ -288,6 +518,12 @@ func pcShellFileOp(wFunc uint32, from, to string, flags uint16) error {
 	fromW = append(fromW, 0)
 	toW = append(toW, 0)
 	return onShellThread(func() error {
+		if err := pcCheckFileID(from, id); err != nil {
+			return err
+		}
+		if err := job.begin(); err != nil {
+			return err
+		}
 		op := shFileOpStructW{wFunc: wFunc, pFrom: &fromW[0], pTo: &toW[0], fFlags: flags}
 		r, _, _ := pcSHFileOp.Call(uintptr(unsafe.Pointer(&op)))
 		runtime.KeepAlive(fromW)
@@ -316,15 +552,22 @@ func pcShellOpErr(code syscall.Errno) error {
 
 // --- IFileOperationProgressSink: refuses any delete that is not a recycle ---
 
+type pcRecycleSource struct {
+	path, id string
+}
+
 var (
-	pcSinkOnce  sync.Once
-	pcSinkCell  *uintptr
-	pcSinkTable []uintptr
-	pcSinkAbort atomic.Bool
-	pcSinkNuke  atomic.Bool
+	pcSinkSource  atomic.Pointer[pcRecycleSource]
+	pcSinkChanged atomic.Bool
+	pcSinkOnce    sync.Once
+	pcSinkCell    *uintptr
+	pcSinkTable   []uintptr
+	pcSinkAbort   atomic.Bool
+	pcSinkNuke    atomic.Bool
 )
 
 func pcSinkReset() {
+	pcSinkChanged.Store(false)
 	pcSinkAbort.Store(false)
 	pcSinkNuke.Store(false)
 }
@@ -402,6 +645,10 @@ func pcSinkPostCopy(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintpt
 func pcSinkPreDelete(_ uintptr, flags, _ uintptr) uintptr {
 	if flags&tsfRecycleIfPossible == 0 {
 		pcSinkAbort.Store(true)
+		return pcEFileOpAbort
+	}
+	if src := pcSinkSource.Load(); src != nil && pcCheckFileID(src.path, src.id) != nil {
+		pcSinkChanged.Store(true)
 		return pcEFileOpAbort
 	}
 	return 0

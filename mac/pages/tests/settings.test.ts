@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { HostSessionController } from "@/bridge/hostSessionController";
+import { defaultSettings } from "@/lib/nova/assemble";
 import { FakeBridge } from "./fakeBridge";
 
 /* ————————————————————————————————————————————————————————————————————————————
@@ -34,6 +35,163 @@ describe("settings and host actions", () => {
     expect(controller.state.settings.bitrateKbps).toBe(30000);
     expect(controller.state.settings.recordFps).toBe(120);
     expect(controller.state.settings.recordMic).toBe(false);
+    controller.dispose();
+  });
+
+  it("keeps clipboard sharing off by default", () => {
+    expect(defaultSettings().clipboardSync).toBe(false);
+  });
+
+  it("quietly cancels a start during the settings retry", async () => {
+    const bridge = new FakeBridge();
+    bridge.failures.set("settings.get", new Error("engine not ready"));
+    const controller = new HostSessionController(bridge);
+    await new Promise((r) => setTimeout(r, 0));
+    bridge.failures.delete("settings.get");
+    bridge.responses.set("settings.get", defaultSettings());
+    const pending = controller.start({ settings: controller.state.settings, keepAlive: false });
+    expect(bridge.invoked("settings.get")).toHaveLength(2);
+    await controller.stop();
+    await pending;
+    expect(bridge.lastPayload("session.stop")).toEqual({ startId: expect.any(String) });
+    expect(bridge.invoked("session.start")).toHaveLength(0);
+    controller.dispose();
+  });
+
+  it("sends the host's saved settings on start after the startup read failed", async () => {
+    const bridge = new FakeBridge();
+    bridge.failures.set("settings.get", new Error("engine not ready"));
+    const controller = new HostSessionController(bridge);
+    await new Promise((r) => setTimeout(r, 0));
+    bridge.failures.delete("settings.get");
+    bridge.responses.set("settings.get", {
+      preset: "LowLatency",
+      resolution: "P1080",
+      fps: 120,
+      bitrateKbps: 30000,
+    });
+
+    await controller.start({ settings: controller.state.settings, keepAlive: false });
+
+    expect(bridge.invoked("settings.get")).toHaveLength(2);
+    const payload = bridge.lastPayload<{ settings: { preset: string; fps: number } }>("session.start");
+    expect(payload?.settings.preset).toBe("LowLatency");
+    expect(payload?.settings.fps).toBe(120);
+    expect(controller.state.settings.fps).toBe(120);
+    controller.dispose();
+  });
+
+  it("sends the host's saved settings on connect after the startup read failed", async () => {
+    const bridge = new FakeBridge();
+    bridge.failures.set("settings.get", new Error("engine not ready"));
+    const controller = new HostSessionController(bridge);
+    await new Promise((r) => setTimeout(r, 0));
+    bridge.failures.delete("settings.get");
+    bridge.responses.set("settings.get", {
+      preset: "LowLatency",
+      resolution: "P1080",
+      fps: 120,
+      bitrateKbps: 30000,
+    });
+
+    await controller.connect(defaultSettings());
+
+    expect(bridge.invoked("settings.get")).toHaveLength(2);
+    const payload = bridge.lastPayload<{ settings: { bitrateKbps: number } }>("session.connect");
+    expect(payload?.settings.bitrateKbps).toBe(30000);
+    expect(controller.state.settings.bitrateKbps).toBe(30000);
+    controller.dispose();
+  });
+
+  it("keeps the PC on with the host's saved settings after the startup read failed", async () => {
+    const bridge = new FakeBridge();
+    bridge.failures.set("settings.get", new Error("engine not ready"));
+    const controller = new HostSessionController(bridge);
+    await new Promise((r) => setTimeout(r, 0));
+    bridge.failures.delete("settings.get");
+    bridge.responses.set("settings.get", { preset: "LowLatency", resolution: "P1080", fps: 120, bitrateKbps: 30000 });
+
+    await controller.enableKeepAlive(defaultSettings());
+
+    const payload = bridge.lastPayload<{ settings: { bitrateKbps: number } }>("session.enableKeepAlive");
+    expect(payload?.settings.bitrateKbps).toBe(30000);
+    controller.dispose();
+  });
+
+  it("puts a changed setting on top of the saved settings after the startup read failed", async () => {
+    const bridge = new FakeBridge();
+    bridge.failures.set("settings.get", new Error("engine not ready"));
+    const controller = new HostSessionController(bridge);
+    await new Promise((r) => setTimeout(r, 0));
+    bridge.failures.delete("settings.get");
+    bridge.responses.set("settings.get", {
+      preset: "LowLatency",
+      resolution: "P1080",
+      fps: 120,
+      bitrateKbps: 30000,
+    });
+
+    await expect(controller.setSettings({ fps: 144 })).resolves.toBe(true);
+
+    expect(bridge.invoked("settings.get")).toHaveLength(2);
+    expect(bridge.lastPayload("settings.set")).toEqual({ fps: 144 });
+    expect(controller.state.settings.preset).toBe("LowLatency");
+    expect(controller.state.settings.bitrateKbps).toBe(30000);
+    expect(controller.state.settings.fps).toBe(144);
+    controller.dispose();
+  });
+
+  it.each([144, defaultSettings().fps])("starts with saved settings and a pending %i fps", async (fps) => {
+    const bridge = new FakeBridge();
+    bridge.failures.set("settings.get", new Error("engine not ready"));
+    const controller = new HostSessionController(bridge);
+    await new Promise((r) => setTimeout(r, 0));
+    bridge.failures.delete("settings.get");
+    bridge.responses.set("settings.get", {
+      preset: "LowLatency", resolution: "P1080", fps: 120, bitrateKbps: 30000,
+    });
+
+    const change = controller.setSettings({ fps });
+    await controller.start({ settings: controller.state.settings, keepAlive: false });
+    await change;
+    expect(bridge.lastPayload("session.start")).toMatchObject({
+      settings: { preset: "LowLatency", fps, bitrateKbps: 30000 },
+    });
+    controller.dispose();
+  });
+
+  it("goes on with what it has when the second settings read fails too", async () => {
+    const bridge = new FakeBridge();
+    bridge.failures.set("settings.get", new Error("engine not ready"));
+    const controller = new HostSessionController(bridge);
+    await new Promise((r) => setTimeout(r, 0));
+
+    await controller.connect(defaultSettings());
+
+    expect(bridge.invoked("settings.get")).toHaveLength(2);
+    const payload = bridge.lastPayload<{ settings: { preset: string; clipboardSync: boolean } }>(
+      "session.connect",
+    );
+    expect(payload?.settings.preset).toBe("Balanced");
+    expect(payload?.settings.clipboardSync).toBe(false);
+    controller.dispose();
+  });
+
+  it("does not ask for settings again when startup read them", async () => {
+    const bridge = new FakeBridge();
+    bridge.responses.set("settings.get", {
+      preset: "LowLatency",
+      resolution: "P1080",
+      fps: 120,
+    });
+    const controller = new HostSessionController(bridge);
+    await new Promise((r) => setTimeout(r, 0));
+
+    await controller.start({ settings: controller.state.settings, keepAlive: false });
+    await expect(controller.setSettings({ fps: 144 })).resolves.toBe(true);
+
+    expect(bridge.invoked("settings.get")).toHaveLength(1);
+    expect(controller.state.settings.fps).toBe(144);
     controller.dispose();
   });
 

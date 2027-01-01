@@ -205,7 +205,7 @@ public static class StartSchedulePolicy
     }
 
     /// <summary>
-    /// The latest occurrence whose start was still ahead at <paramref name="from"/> and whose
+    /// The latest occurrence that was not yet missed at <paramref name="from"/> and whose
     /// grace is over now. Covers a Mac that slept or a clock that jumped across the time.
     /// </summary>
     public static ScheduleOccurrence? FindMissedBetween(
@@ -228,7 +228,7 @@ public static class StartSchedulePolicy
             }
 
             var once = BuildOccurrence(date.ToDateTime(time), normalized.LeadMinutes, zone);
-            return once.StartAt > from && once.GraceEndsAt < now &&
+            return once.GraceEndsAt >= from && once.GraceEndsAt < now &&
                    !Matches(once, handledReadyAt) && !Matches(once, skippedReadyAt)
                 ? once
                 : null;
@@ -256,7 +256,7 @@ public static class StartSchedulePolicy
             }
 
             var occurrence = BuildOccurrence(day.ToDateTime(time), normalized.LeadMinutes, zone);
-            if (occurrence.StartAt <= from || occurrence.GraceEndsAt >= now ||
+            if (occurrence.GraceEndsAt < from || occurrence.GraceEndsAt >= now ||
                 Matches(occurrence, handledReadyAt) || Matches(occurrence, skippedReadyAt))
             {
                 continue;

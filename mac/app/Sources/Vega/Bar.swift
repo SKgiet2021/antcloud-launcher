@@ -21,7 +21,7 @@ struct Bar: View {
             case .missing(let text): missing(text)
             case .quick(let answer): quick(answer)
             case .approve(let say, let why): approve(say, why)
-            case .question(let text): said(text, good: true)
+            case .question(let text): said(text, good: true, question: true)
             case .answer(let text, let good): said(text, good: good)
             case .idle: if !(model.talkOffer && model.hasLive), model.link != .none { helper }
             case .working: EmptyView()
@@ -308,39 +308,38 @@ struct Bar: View {
     private var voiceOnWave: Bool { speaking }
 
     /// True while Vega speaks: the newest end of the sentence stays in sight, in mint.
-    private var talkLineText: (text: String, vega: Bool, quiet: Bool) {
-        guard let talk = model.talkLine else { return ("", false, true) }
-        if model.speaking, !talk.said.isEmpty { return (talk.said, true, false) }
-        switch talk.state {
-        case .connecting, .reconnecting: return ("Connecting", false, true)
-        case .listening where model.muted: return ("Muted, I can't hear you", false, true)
-        case .listening:
-            let heard = talk.heard.trimmingCharacters(in: .whitespacesAndNewlines)
-            return heard.isEmpty ? ("I'm listening", false, true) : (heard, false, false)
-        case .ended(let why): return (why ?? "", false, true)
-        }
+    private var talkLineText: TalkWords.Line {
+        guard let talk = model.talkLine else { return TalkWords.Line(text: "", vega: false, quiet: true) }
+        return TalkWords.line(
+            speaking: model.speaking, said: talk.said, state: talk.state, heard: talk.heard,
+            muted: model.muted, asking: isQuestion || isApproval
+        )
     }
 
+    private var stepOnRow: Bool { if case .working = model.phase { true } else { false } }
+
     @ViewBuilder private var talkingRow: some View {
-        HStack(spacing: 10) {
-            Circle().fill(model.muted ? Color(white: 0.62) : BarPalette.mint).frame(width: 8, height: 8)
-                .accessibilityLabel(model.muted ? "Microphone muted" : "Microphone on")
-            WaveformView(level: voiceOnWave ? .voice : .microphone, voice: voiceOnWave, muted: !voiceOnWave && model.muted)
+        HStack(spacing: 6) {
+            WaveformView(level: voiceOnWave ? .voice : .microphone, voice: voiceOnWave, muted: !voiceOnWave && model.muted, short: stepOnRow || isQuestion)
             if isQuestion {
-                answerField("Your answer")
+                answerField("Your answer").layoutPriority(0)
                 Button("Stop") { model.stop() }.buttonStyle(QuietButton()).accessibilityLabel("Stop")
+                    .fixedSize().layoutPriority(1)
             } else if isApproval {
                 Spacer(minLength: 4)
                 Button("Stop here") { model.stopHere() }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction).accessibilityLabel("Stop here")
+                    .fixedSize().layoutPriority(1)
                 // Not the return key: nobody should approve by typing on.
                 Button("Go ahead") { model.goAhead() }.buttonStyle(MainButton()).accessibilityLabel("Go ahead")
+                    .fixedSize().layoutPriority(1)
             } else if case .working(let what) = model.phase {
                 StepIcon(kind: StepKind.of(what))
                 StepLabel(text: what)
                 Button("Stop") { model.stop() }.buttonStyle(QuietButton()).accessibilityLabel("Stop")
+                    .fixedSize().layoutPriority(1)
                 if model.runMode == .show {
                     Button("Next") { model.next() }.buttonStyle(QuietButton()).help("When you have done it and I didn't notice")
-                        .accessibilityLabel("Next")
+                        .accessibilityLabel("Next").fixedSize().layoutPriority(1)
                 }
             } else {
                 let line = talkLineText
@@ -348,14 +347,22 @@ struct Bar: View {
                     .foregroundStyle(line.vega ? AnyShapeStyle(BarPalette.mintText) : (line.quiet ? AnyShapeStyle(BarPalette.secondaryText) : AnyShapeStyle(BarPalette.primary)))
                     .lineLimit(1).truncationMode(.head)
                     .contentTransition(.opacity)
-                Spacer(minLength: 8)
+                    .layoutPriority(0)
+                Spacer(minLength: 0)
             }
-            NoiseButton()
-            Button(model.muted ? "Unmute" : "Mute", systemImage: model.muted ? "mic.slash" : "mic") { model.toggleMute() }
-                .labelStyle(.iconOnly).buttonStyle(IconButtonStyle(size: 13))
-                .help(model.muted ? "Unmute" : "Mute")
-                .accessibilityLabel(model.muted ? "Unmute" : "Mute")
-            Button("End") { model.endTalking() }.buttonStyle(MainButton()).accessibilityLabel("End")
+            HStack(spacing: 6) {
+                // The noise icon sits apart from the mute button, so the two are never mixed up.
+                NoiseButton().padding(.trailing, 8)
+                MuteButton(
+                    muted: model.muted,
+                    shortcut: model.muteShortcut,
+                    attention: model.muted && (isQuestion || isApproval),
+                    action: { model.toggleMute() }
+                )
+                Button("End") { model.endTalking() }.buttonStyle(MainButton()).accessibilityLabel("End")
+            }
+            .fixedSize()
+            .layoutPriority(2)
         }
     }
 
@@ -414,6 +421,9 @@ struct Bar: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(say).font(.system(size: 16, weight: .semibold))
             Text(why).font(.system(size: 13)).foregroundStyle(BarPalette.secondaryText)
+            if let mutedLine = TalkWords.status(muted: model.muted, asking: true) {
+                Text(mutedLine).font(.system(size: 13, weight: .semibold)).foregroundStyle(BarPalette.amber)
+            }
             if model.aloud, !model.muted {
                 Text("No need to click: say “yes” or “no”.").font(.system(size: 13, weight: .medium)).foregroundStyle(BarPalette.mint)
             }
@@ -422,10 +432,13 @@ struct Bar: View {
         .padding(.horizontal, 20).padding(.top, 16)
     }
 
-    private func said(_ text: String, good: Bool) -> some View {
+    private func said(_ text: String, good: Bool, question: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             ScrollView { Text(text).font(.system(size: 15)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                 .scrollBounceBehavior(.basedOnSize).frame(maxHeight: 180).fixedSize(horizontal: false, vertical: true)
+            if question, let mutedLine = TalkWords.status(muted: model.muted, asking: true) {
+                Text(mutedLine).font(.system(size: 13, weight: .semibold)).foregroundStyle(BarPalette.amber)
+            }
             if !model.steps.isEmpty || !model.todo.isEmpty {
                 let count = model.todo.isEmpty ? model.steps.count : model.todo.count
                 let label = model.showSteps ? "Hide the steps" : count == 1 ? "Show what I did, 1 step" : "Show what I did, \(count) steps"
@@ -529,6 +542,58 @@ struct Bar: View {
         }
         .padding(.horizontal, 20).padding(.top, 16)
     }
+}
+
+/// The live talk's words: what the row says while the microphone is muted, and when Vega waits for an answer.
+enum TalkWords {
+    static let mutedLine = "Muted, I can't hear you"
+    static let mutedAsking = "Muted. Unmute to answer her"
+
+    struct Line: Equatable {
+        var text: String
+        var vega: Bool
+        var quiet: Bool
+    }
+
+    /// The warning over a question or an approval, or the row's muted line.
+    static func status(muted: Bool, asking: Bool) -> String? {
+        guard muted else { return nil }
+        return asking ? mutedAsking : mutedLine
+    }
+
+    /// Vega's words while she speaks, the person's while they are heard, otherwise the talk's state.
+    static func line(speaking: Bool, said: String, state: Conversation.State, heard: String, muted: Bool, asking: Bool = false) -> Line {
+        if asking, muted { return Line(text: mutedAsking, vega: false, quiet: true) }
+        if speaking, !said.isEmpty { return Line(text: said, vega: true, quiet: false) }
+        if muted {
+            switch state {
+            case .connecting, .listening, .reconnecting: return Line(text: mutedLine, vega: false, quiet: true)
+            case .ended(let why): return Line(text: why ?? "", vega: false, quiet: true)
+            }
+        }
+        switch state {
+        case .connecting, .reconnecting: return Line(text: "Connecting", vega: false, quiet: true)
+        case .listening:
+            let heard = heard.trimmingCharacters(in: .whitespacesAndNewlines)
+            return heard.isEmpty
+                ? Line(text: "I'm listening", vega: false, quiet: true)
+                : Line(text: heard, vega: false, quiet: false)
+        case .ended(let why): return Line(text: why ?? "", vega: false, quiet: true)
+        }
+    }
+}
+
+/// The mute button's words, its VoiceOver name and the announcement for the shortcut.
+enum MuteWords {
+    static func title(muted: Bool) -> String { muted ? "Unmute" : "Mute" }
+    static func symbol(muted: Bool) -> String { muted ? "mic.slash.fill" : "mic.fill" }
+    static func label(muted: Bool) -> String { muted ? "Unmute microphone" : "Mute microphone" }
+    /// The key is named only when macOS really gave the shortcut to us.
+    static func help(muted: Bool, shortcut: Bool) -> String {
+        let word = title(muted: muted)
+        return shortcut ? "\(word) (Control-Option-M)" : word
+    }
+    static func announcement(muted: Bool) -> String { muted ? "Microphone muted" : "Microphone on" }
 }
 
 /// A to-do point's mark: the tick of a finished step, the dots of the one being worked on, an empty ring for one still to do.

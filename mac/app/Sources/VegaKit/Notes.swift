@@ -39,6 +39,7 @@ public final class Notes: Sendable {
         return lock.withLock { state in
             var best: (index: Int, score: Double)?
             for (i, note) in state.notes.enumerated() {
+                guard !Self.opposite(task, note.task), !Self.shownSteps(note.steps).isEmpty else { continue }
                 let score = Self.similarity(wanted, Self.tokens(note.task))
                 guard score >= Self.enough else { continue }
                 // A better match wins; on a tie the one used more recently.
@@ -80,9 +81,9 @@ public final class Notes: Sendable {
 
     /// Deletes the file and forgets every note.
     public func forget() throws {
-        let manager = FileManager.default
-        if manager.fileExists(atPath: file.path) { try manager.removeItem(at: file) }
-        lock.withLock { state in
+        try lock.withLock { state in
+            let manager = FileManager.default
+            if manager.fileExists(atPath: file.path) { try manager.removeItem(at: file) }
             state.notes = []
             state.tick = 0
         }
@@ -171,10 +172,117 @@ public final class Notes: Sendable {
         return lines
     }
 
+    /// Short words for a step of the live voice's own box, like `click "Insert"` or `press ctrl+s`.
+    /// Without coordinates and without typed text: only `type the text` and the field's name.
+    static func line(for action: AgentDo, marks: [Int: String] = [:]) -> String {
+        func quote(_ text: String) -> String {
+            let one = flat(text, most: 60).replacingOccurrences(of: "\"", with: "'")
+            return one.isEmpty ? "" : "\"\(one)\""
+        }
+        func name(_ mark: Int) -> String {
+            let words = quote(marks[mark] ?? "")
+            return words.isEmpty ? "" : " \(words)"
+        }
+        func field(_ mark: Int) -> String {
+            let words = quote(marks[mark] ?? "")
+            return words.isEmpty ? "" : " in \(words)"
+        }
+        switch action {
+        case .open(let name, _):
+            let words = quote(name)
+            return words.isEmpty ? "open" : "open \(words)"
+        case .site(let name, _):
+            let words = quote(name)
+            return words.isEmpty ? "site" : "site \(words)"
+        case .folder(let name):
+            let words = quote(name)
+            return words.isEmpty ? "folder" : "folder \(words)"
+        case .show(let name):
+            let words = quote(name)
+            return words.isEmpty ? "show" : "show \(words)"
+        case .close(let name):
+            let words = quote(name)
+            return words.isEmpty ? "close" : "close \(words)"
+        case .click(let mark, let double, let right):
+            let kind = double ? "double_click" : right ? "right_click" : "click"
+            return kind + name(mark)
+        case .type(_, let mark, let enter):
+            return "type the text" + (mark.map(field) ?? "") + (enter ? " and press enter" : "")
+        case .fill(_, let mark):
+            return "type the text" + field(mark)
+        case .pick(let value, let mark):
+            let chosen = quote(value)
+            return "pick" + (chosen.isEmpty ? "" : " \(chosen)") + field(mark)
+        case .tick(let mark, let on):
+            return (on ? "tick" : "untick") + name(mark)
+        case .press(let keys, let times):
+            return "press \(keys.text)" + (times > 1 ? " \(times) times" : "")
+        case .hover(let mark):
+            let words = name(mark)
+            return words.isEmpty ? "hover" : "hover" + words
+        case .point(let p):
+            let kind = p.action == .hover ? "hover" : p.action == .double ? "double_click" : p.action == .right ? "right_click" : "click"
+            let words = quote(p.target)
+            return kind + (words.isEmpty ? "" : " \(words)")
+        case .lookClose:
+            return "look closer"
+        case .slide(let mark, let percent):
+            return "slide" + name(mark) + " to \(Int(percent.rounded()))"
+        case .place(let name, let place):
+            let target = quote(name ?? "")
+            return target.isEmpty ? "place \(place)" : "place \(target) \(place)"
+        case .scroll(let down, let pages, _):
+            return "scroll \(down ? "down" : "up") \(pages)"
+        case .drag(let from, let to):
+            let a = quote(marks[from] ?? ""), b = quote(marks[to] ?? "")
+            return a.isEmpty || b.isEmpty ? "drag" : "drag \(a) to \(b)"
+        case .volume(let percent):
+            return "volume \(percent)"
+        case .mute(let on):
+            return on ? "mute" : "unmute"
+        case .wait(let seconds):
+            return "wait \(seconds == seconds.rounded() ? String(Int(seconds)) : String(seconds))"
+        case .deleteFile(let name, _):
+            let file = quote(name)
+            return file.isEmpty ? "delete_file" : "delete_file \(file)"
+        case .renameFile(let name, _, let to):
+            let file = quote(name), newer = quote(to)
+            return newer.isEmpty ? "rename_file \(file)" : "rename_file \(file) to \(newer)"
+        case .moveFile(let name, _, let to):
+            let file = quote(name), folder = quote(to)
+            return folder.isEmpty ? "move_file \(file)" : "move_file \(file) to \(folder)"
+        case .sendToMac(let name, _):
+            let file = quote(name)
+            return file.isEmpty ? "send_to_mac" : "send_to_mac \(file)"
+        case .emptyBin: return "empty_bin"
+        case .openBin: return "open_bin"
+        case .owner: return "ask the owner"
+        case .teach: return "show the owner where to click"
+        case .draw: return "draw"
+        }
+    }
+
+    /// Up to 8 lines for these actions; a step repeated directly after itself is written once.
+    /// Key presses are left out, except a plain enter, so a note never pushes her to the keyboard.
+    static func lines(for actions: [AgentDo], marks: [Int: String] = [:]) -> [String] {
+        var lines: [String] = []
+        for action in actions {
+            if case .press(let keys, let times) = action, keys.text.lowercased() != "enter" || times != 1 { continue }
+            let one = line(for: action, marks: marks)
+            guard !one.isEmpty, one != lines.last else { continue }
+            lines.append(one)
+            if lines.count == 8 { break }
+        }
+        return lines
+    }
+
     /// Text the model must never keep in a note: addresses, links, long numbers and secrets by name.
     static func privateWords(_ text: String) -> Bool {
-        if Lookup.privateWords(text) { return true }
-        return text.range(of: #"(?i)\b(password|pin|code|card|login)s?\b"#, options: .regularExpression) != nil
+        if Lookup.privateWords(text) || Routines.secret(text) { return true }
+        // "VS Code", "graphics card" and "pin the folder" are everyday words. "My PIN" and "the code" are not.
+        let everyday = #"(?im)\b(?:vs|visual studio|source|qr) code\b|\b(?:graphics?|video|sound|network|memory|sd) cards?\b|(?:^|[,.;:]|\b(?:and|then|please)\b)\s*pin (?:the|this|that|it|these|those)\b"#
+        let rest = text.replacingOccurrences(of: everyday, with: " ", options: .regularExpression)
+        return rest.range(of: #"(?i)\b(password|pin|code|card|login|otp|totp|2fa|mfa|one[\s._-]*time|cvv|cvc|passcode)s?\b"#, options: .regularExpression) != nil
     }
 
     // MARK: Meaning
@@ -190,12 +298,59 @@ public final class Notes: Sendable {
     }
 
     private static func same(_ a: String, _ b: String) -> Bool {
-        similarity(tokens(a), tokens(b)) >= enough
+        !opposite(a, b) && similarity(tokens(a), tokens(b)) >= enough
+    }
+
+    private static let opposites: [(String, String)] = [
+        ("on", "off"), ("up", "down"), ("in", "out"), ("open", "close"), ("show", "hide"),
+        ("enable", "disable"), ("start", "stop"), ("install", "uninstall"), ("mute", "unmute"),
+        ("lock", "unlock"), ("connect", "disconnect"), ("add", "remove"),
+        ("bigger", "smaller"), ("louder", "quieter"),
+    ]
+
+    private static let negatives: Set<String> = ["not", "no", "don't", "never", "without"]
+
+    /// Words as written, keeping the short and negative words that Book.tokens leaves out.
+    private static func words(_ text: String) -> Set<String> {
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil).lowercased()
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "‘", with: "'")
+            .replacingOccurrences(of: "`", with: "'")
+        var out = Set<String>(), current = ""
+        for character in folded {
+            if character.isLetter || character.isNumber || (character == "'" && !current.isEmpty) {
+                current.append(character)
+            } else if !current.isEmpty {
+                out.insert(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty { out.insert(current) }
+        return out
+    }
+
+    /// True when two tasks ask for opposite things, or only one of them says not, no, don't, never or without.
+    private static func opposite(_ a: String, _ b: String) -> Bool {
+        let first = words(a), second = words(b)
+        for (left, right) in opposites {
+            let one = (first.contains(left), first.contains(right)), other = (second.contains(left), second.contains(right))
+            // "Open the mail and close the browser" has both words and is still the same task as itself.
+            if one != other, (one.0 && other.1) || (one.1 && other.0) { return true }
+        }
+        return first.contains(where: negatives.contains) != second.contains(where: negatives.contains)
+    }
+
+    /// Steps of an older note that still help: key presses are left out, except a plain enter.
+    static func shownSteps(_ steps: [String]) -> [String] {
+        steps.filter { step in
+            let one = step.trimmingCharacters(in: .whitespaces).lowercased()
+            return !one.hasPrefix("press ") || one == "press enter"
+        }
     }
 
     private static func text(_ note: Note) -> String {
         var lines = [note.task]
-        for (i, step) in note.steps.enumerated() { lines.append("\(i + 1). \(step)") }
+        for (i, step) in shownSteps(note.steps).enumerated() { lines.append("\(i + 1). \(step)") }
         return String(lines.joined(separator: "\n").prefix(longest))
     }
 

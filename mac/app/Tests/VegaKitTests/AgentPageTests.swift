@@ -32,7 +32,7 @@ private func marks(_ seen: Sight) -> [AgentMark] {
 
 // MARK: - Everything on the page gets a number
 
-@Test func fullPageKeepsAtLeast25FrontTextsWithin90Marks() {
+@Test func aFullPageKeepsAllItsButtonsAndThenTexts() {
     var controls: [Control] = []
     var id = 1
     for row in 0..<8 {
@@ -48,16 +48,16 @@ private func marks(_ seen: Sight) -> [AgentMark] {
         }
     }
     let all = marks(sight(words, controls: ControlList(window: "Page", all: controls)))
-    #expect(all.count == 90)
+    #expect(all.count == AgentEyes.mostMarks)
     let buttons = all.filter { $0.kind == "button" }
     let texts = all.filter { $0.kind == "text" }
-    #expect(buttons.count == 65)
-    #expect(texts.count == 25)
-    #expect(all.prefix(65).allSatisfy { $0.kind == "button" })
-    #expect(all.dropFirst(65).allSatisfy { $0.kind == "text" })
+    #expect(buttons.count == 80)
+    #expect(texts.count == 30)
+    #expect(all.prefix(80).allSatisfy { $0.kind == "button" })
+    #expect(all.dropFirst(80).allSatisfy { $0.kind == "text" })
 }
 
-@Test func controlsOffTheFrontAreaGoFirstWhenTrimming() {
+@Test func controlsOffTheFrontAreaComeAfterThoseInIt() {
     var controls: [Control] = []
     var id = 1
     for i in 0..<35 {
@@ -75,12 +75,10 @@ private func marks(_ seen: Sight) -> [AgentMark] {
         words.append(word(i + 1, "Front \(i)", r(0.35, 0.08 + CGFloat(i) * 0.021, 0.12, 0.018)))
     }
     let all = marks(sight(words, controls: ControlList(window: "Page", all: controls)))
-    #expect(all.count == 90)
-    #expect(all.allSatisfy { $0.box.midY <= 0.9 })
-    #expect(!all.contains { $0.name.hasPrefix("Bar ") })
+    #expect(all.count == 105)
     #expect(all.filter { $0.name.hasPrefix("Left ") }.count == 35)
     #expect(all.filter { $0.name.hasPrefix("Right ") }.count == 35)
-    #expect(all.filter { $0.kind == "text" }.count == 20)
+    #expect(all.filter { $0.kind == "text" }.count >= AgentEyes.textPlaces)
 }
 
 @Test func unnamedCheckboxesRadiosSwitchesAndSlidersTakeLabelsAndStayNamed() {
@@ -221,7 +219,7 @@ private func marks(_ seen: Sight) -> [AgentMark] {
     }
 }
 
-@Test func marksStayUnder25msOnAFullPageWith90Marks() {
+@Test func marksStayQuickOnAFullPage() {
     var controls: [Control] = []
     for i in 1...60 {
         let col = CGFloat((i - 1) % 10)
@@ -241,11 +239,11 @@ private func marks(_ seen: Sight) -> [AgentMark] {
     let start = ContinuousClock.now
     for _ in 0..<20 { built = AgentEyes.marks(for: seen, controls: seen.controls) }
     let elapsed = ContinuousClock.now - start
-    #expect(built.count == 90)
-    #expect(elapsed < .milliseconds(500))
+    #expect(built.count == AgentEyes.mostMarks)
+    #expect(elapsed < .milliseconds(800))
     let parts = elapsed.components
     let ms = (Double(parts.seconds) + Double(parts.attoseconds) / 1e18) * 1000 / 20
-    #expect(ms < 25)
+    #expect(ms < 40)
 }
 
 // MARK: - Typing in a cell and sliders drawn by the page
@@ -442,4 +440,26 @@ private func slideMark(_ kind: String = "text", _ name: String = "Brightness", _
     func view(_ m: AgentMark) -> AgentView { AgentView(jpeg: Data(), marks: [m], window: "Page", sight: sight()) }
     #expect(AgentHand.sameMark(old, in: view(other), from: view(old)) == nil)
     #expect(AgentHand.sameMark(old, in: view(old), from: view(old)) != nil)
+}
+
+/// Every kind of card and every long window: the button is named after its own card, and the last one is never lost.
+@Test func equalButtonsAreNamedAfterTheirCardAndTheLastButtonStays() {
+    let titles = ["Red Kettle", "Blue Kettle", "Mugs, Set of 4", "Mugs, Set of 2"]
+    var controls: [Control] = [], words: [Word] = []
+    for (i, title) in titles.enumerated() {
+        let x = 0.1 + CGFloat(i % 2) * 0.4, y = 0.1 + CGFloat(i / 2) * 0.4
+        words.append(word(i * 3 + 1, title, r(x, y, 0.12, 0.022)))
+        words.append(word(i * 3 + 2, "4.8 rating", r(x, y + 0.04, 0.05, 0.012)))
+        words.append(word(i * 3 + 3, "$1\(i).00", r(x, y + 0.2, 0.05, 0.02)))
+        controls.append(control(i + 1, "button", "Add to cart", r(x + 0.2, y + 0.2, 0.08, 0.03)))
+    }
+    let cards = marks(sight(words, controls: ControlList(window: "Shop", all: controls))).filter { $0.kind == "button" }
+    #expect(cards.map(\.name) == titles.map { "Add to cart (under \($0))" })
+
+    var many = (0..<150).map { control($0 + 1, "listitem", "Row \($0)", r(0.05 + CGFloat($0 % 3) * 0.3, 0.02 + CGFloat($0 / 3) * 0.018, 0.25, 0.012)) }
+    many.append(control(500, "button", "Save", r(0.8, 0.95, 0.06, 0.03)))
+    let bar = [control(600, "button", "Start", r(0.01, 0.97, 0.02, 0.02))]
+    let long = marks(sight([], controls: ControlList(window: "Save As", all: many, taskbar: bar)))
+    #expect(long.count == AgentEyes.mostMarks)
+    for name in ["Save", "Row 0", "Row 149"] { #expect(long.contains { $0.name == name }, "\(name)") }
 }

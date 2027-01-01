@@ -124,6 +124,23 @@ public sealed class SessionDataMeterTests
     }
 
     [Fact]
+    public void A_counter_reset_before_the_next_sample_counts_the_new_value()
+    {
+        var fake = new FakeInterface("fake0");
+        var meter = new SessionDataMeter(_ => fake);
+
+        meter.Start("10.0.0.1");
+        fake.Advance(TimeSpan.FromSeconds(5), rxDelta: 1_000, txDelta: 100);
+        meter.Sample("10.0.0.1");
+
+        fake.ResetCounters();
+        fake.Advance(TimeSpan.FromSeconds(5), rxDelta: 500, txDelta: 50);
+        meter.Sample("10.0.0.1");
+
+        Assert.Equal((1_500L, 150L), meter.Stop());
+    }
+
+    [Fact]
     public void ResolveByRoute_uses_the_interface_windows_routes_to_the_vm_ip()
     {
         var loopback = NetworkInterface.GetAllNetworkInterfaces()

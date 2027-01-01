@@ -129,6 +129,112 @@ public class SessionControllerInterruptionTests
         Assert.False(t.Launcher.Process.Visible);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_last_timer_choice_during_detach_survives_a_cancelled_connect(bool clear)
+    {
+        var t = await new Setup().HoldAsync();
+        t.Clock.DelayHandler = (delay, ct) =>
+            delay >= TimeSpan.FromMinutes(1) ? Task.Delay(Timeout.Infinite, ct) : Task.CompletedTask;
+        t.Controller.SetHoldTimer(10);
+        var checks = t.Api.CheckConnectionCalls;
+        t.Api.CheckConnectionGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancelled = new CancellationTokenSource();
+        var connecting = t.Controller.ConnectAsync(Settings, cancelled.Token);
+        await Wait.UntilAsync(() => t.Api.CheckConnectionCalls > checks);
+
+        t.Controller.SetHoldTimer(30);
+        DateTimeOffset? due = t.Clock.UtcNow.AddMinutes(30);
+        Assert.Equal(due, t.Controller.HoldStopAt);
+        if (clear)
+        {
+            t.Controller.SetHoldTimer(0);
+            due = null;
+        }
+
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connecting);
+        Assert.Equal(SessionState.KeepAlive, t.State);
+        Assert.Equal(due, t.Controller.HoldStopAt);
+        t.Controller.Shutdown();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_timer_that_expires_during_detach_only_stops_a_PC_that_stays_held(bool resume)
+    {
+        var t = await new Setup().HoldAsync();
+        t.Clock.DelayHandler = (delay, ct) =>
+            delay >= TimeSpan.FromMinutes(1) ? Task.Delay(Timeout.Infinite, ct) : Task.CompletedTask;
+        t.Controller.SetHoldTimer(1);
+        var checks = t.Api.CheckConnectionCalls;
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        t.Api.CheckConnectionGate = answer;
+        using var cancelled = new CancellationTokenSource();
+        var connecting = t.Controller.ConnectAsync(Settings, cancelled.Token);
+        await Wait.UntilAsync(() => t.Api.CheckConnectionCalls > checks);
+        t.Clock.UtcNow = t.Clock.UtcNow.AddSeconds(70);
+        Assert.Null(t.Controller.LastStopReason);
+
+        if (resume)
+        {
+            answer.SetResult();
+            await connecting.WaitAsync(Soon);
+            Assert.Equal(SessionState.Streaming, t.State);
+            Assert.Null(t.Controller.LastStopReason);
+        }
+        else
+        {
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connecting);
+            await Wait.UntilAsync(() => t.State == SessionState.Cooldown);
+            Assert.Equal("stopped", t.Controller.LastStopReason);
+        }
+
+        Assert.Null(t.Controller.HoldStopAt);
+        t.Controller.Shutdown();
+    }
+
+    [Fact]
+    public async Task Leaving_during_pairing_restores_the_hold_timer()
+    {
+        var t = await new Setup().HoldAsync();
+        var armed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var count = 0;
+        t.Clock.DelayHandler = (delay, ct) =>
+        {
+            if (delay == TimeSpan.FromMinutes(10) && Interlocked.Increment(ref count) == 2)
+            {
+                armed.SetResult();
+            }
+
+            return delay >= TimeSpan.FromMinutes(1) ? Task.Delay(Timeout.Infinite, ct) : Task.CompletedTask;
+        };
+        t.Controller.SetHoldTimer(10);
+        await Wait.UntilAsync(() => Volatile.Read(ref count) == 1);
+        var off = t.Controller.HoldStopAt;
+        t.Controller.Diagnostic += (_, message) =>
+        {
+            if (message == "waiting for vm connection status")
+            {
+                t.Api.CheckConnectionGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        };
+
+        var connecting = t.Controller.ConnectAsync(Settings);
+        await Wait.UntilAsync(() => t.State == SessionState.Connecting && t.Launcher.Process.IsHeard);
+        t.Launcher.Process.EmitLine("Detected quit key combo");
+        t.Launcher.Process.Exit();
+        await connecting.WaitAsync(Soon);
+
+        await armed.Task.WaitAsync(Soon);
+        Assert.Equal(SessionState.KeepAlive, t.State);
+        Assert.Equal(off, t.Controller.HoldStopAt);
+        t.Controller.Shutdown();
+    }
+
     /// <summary>Keychain locked and the question answered with Cancel.</summary>
     private sealed class RefusingTokenStore : ITokenStore
     {
@@ -161,6 +267,45 @@ public class SessionControllerInterruptionTests
 
         Assert.Equal(SessionState.Cooldown, t.State);
         Assert.True(t.Launcher.Process.Killed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_adopted_client_survives_a_socket_drop_but_only_retries_with_video(bool hidden)
+    {
+        var t = new Setup();
+        var client = new FakeClientProcess(startedHidden: hidden);
+        t.Launcher.AttachResult = client;
+        await t.Controller.LoginWithRefreshAsync();
+        Assert.True(await t.Controller.AdoptRunningClientAsync());
+        var connects = t.Socket.ConnectCalls;
+        t.Socket.Emits.Clear();
+        var secondDelay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delays = 0;
+        t.Clock.DelayHandler = (_, ct) =>
+        {
+            if (Interlocked.Increment(ref delays) == 1)
+            {
+                return Task.CompletedTask;
+            }
+
+            secondDelay.TrySetResult();
+            return resume.Task.WaitAsync(ct);
+        };
+        t.Socket.ConnectedCallback = () => t.Socket.Raise(new NewConnectionEvent(2, true));
+
+        t.Socket.RaiseDisconnected("transport close");
+        await secondDelay.Task.WaitAsync(Soon);
+        Assert.False(client.HasExited);
+        Assert.Equal(connects, t.Socket.ConnectCalls);
+
+        client.EmitLine(VideoLine);
+        resume.SetResult();
+        await Wait.UntilAsync(() => t.Socket.Emits.Any(e => Equals(e.Payload, "video")));
+        Assert.Equal(hidden ? SessionState.KeepAlive : SessionState.Streaming, t.State);
+        t.Controller.Shutdown();
     }
 
     [Fact]
@@ -363,6 +508,69 @@ public class SessionControllerInterruptionTests
     }
 
     [Fact]
+    public async Task A_stop_during_the_lease_wait_keeps_the_cooldown_it_had()
+    {
+        var t = await WaitingForLeaseAsync();
+        var cooldown = new DateTimeOffset(2026, 10, 27, 17, 59, 0, TimeSpan.Zero);
+        var field = typeof(SessionController).GetField(
+            "_lastShutdown", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        field.SetValue(t.Setup.Controller, cooldown);
+        var connects = t.Setup.Socket.ConnectCalls;
+
+        var result = await t.Setup.Controller.StopWithResultAsync().WaitAsync(Soon);
+        t.Lease.TrySetResult();
+        await t.Start.WaitAsync(Soon);
+
+        Assert.False(result.Sent);
+        Assert.True(result.Cancelled);
+        Assert.Equal(SessionState.Cooldown, t.Setup.State);
+        Assert.False(t.Setup.Controller.Snapshot.StartWaits);
+        Assert.Null(t.Setup.Controller.Snapshot.Error);
+        Assert.Equal(cooldown, field.GetValue(t.Setup.Controller));
+        Assert.Equal(connects, t.Setup.Socket.ConnectCalls);
+    }
+
+    [Fact]
+    public async Task A_stop_during_the_wait_in_line_keeps_the_PC_an_earlier_session_left()
+    {
+        var store = new InMemoryHeldSessionStore();
+        var left = new HeldSessionRecord(
+            "203.0.113.143", new DateTimeOffset(2026, 10, 27, 17, 0, 0, TimeSpan.Zero));
+        store.Save(left);
+        var api = new FakeAntcloudApi();
+        var socket = new FakeSocketSession();
+        var clock = new FakeClock();
+        var controller = new SessionController(
+            api,
+            socket,
+            new FakeClientLauncher(),
+            new FakeTokenStore { Token = "old-refresh" },
+            clock,
+            new SessionControllerOptions { PinFactory = () => 1234 },
+            new FakeVmAddressResolver { Handler = _ => null },
+            store);
+        var diagnostics = new List<string>();
+        controller.Diagnostic += (_, message) => { lock (diagnostics) diagnostics.Add(message); };
+        await controller.LoginWithRefreshAsync();
+        clock.DelayHandler = (_, ct) => Task.Delay(Timeout.Infinite, ct);
+        await controller.StartAsync(new StartSessionOptions { Settings = Settings });
+        Assert.True(socket.IsConnected);
+
+        socket.Raise(new InactiveEvent("serversfull"));
+        await Wait.UntilAsync(() => controller.Snapshot.QueuePosition == -1 &&
+                                    !socket.IsConnected && clock.Delays.Count > 0);
+
+        var result = await controller.StopWithResultAsync().WaitAsync(Soon);
+
+        Assert.False(result.Sent);
+        Assert.True(result.Cancelled);
+        Assert.Equal(SessionState.Idle, controller.Snapshot.State);
+        Assert.Null(controller.Snapshot.Error);
+        Assert.Equal(left, store.Load());
+        Assert.DoesNotContain(diagnostics, message => message.Contains("stop did not reach"));
+    }
+
+    [Fact]
     public async Task The_end_of_a_cooldown_does_not_hide_a_start_that_still_waits()
     {
         var t = await WaitingForLeaseAsync();
@@ -405,7 +613,8 @@ public class SessionControllerInterruptionTests
         t.Api.RefreshGate.SetResult();
         await start.WaitAsync(Soon);
 
-        Assert.Equal(SessionState.Cooldown, t.State);
+        // No PC was asked for, so there is none to wait for either.
+        Assert.Equal(SessionState.Idle, t.State);
         Assert.Equal(0, t.Socket.ConnectCalls);
     }
 

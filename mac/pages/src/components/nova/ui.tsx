@@ -129,7 +129,7 @@ export function MainNav() {
   }, [current]);
   const pages = [
     { to: "/", label: "Home" },
-    ...(session ? [{ to: session, label: STATE_LABEL[state], live: true }] : []),
+    ...(session ? [{ to: session, label: n.snapshot.error === "stopNotSent" ? "May still be on" : STATE_LABEL[state], live: true }] : []),
     { to: "/history", label: "History" },
     { to: "/speedtest", label: "Speed test" },
     { to: "/settings", label: "Settings" },
@@ -192,7 +192,7 @@ export function StateChip() {
   return (
     <span className="chip chip-state">
       <Dot tone={tone === "warn" ? "amber" : tone === "quiet" ? "quiet" : tone} breathe={tone === "mint" || tone === "amber"} />
-      {STATE_LABEL[s]}
+      {n.snapshot.error === "stopNotSent" ? "May still be on" : STATE_LABEL[s]}
     </span>
   );
 }

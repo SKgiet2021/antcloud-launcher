@@ -3,7 +3,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unsafe"
 )
@@ -21,6 +23,16 @@ var errPCSlow = errors.New("the program did not answer in time")
 // errPCMoved: the controls belong to a window that is no longer in front.
 var errPCMoved = errors.New("another window came to the front")
 
+// errPCFieldGone: the control vanished while it was being used.
+var errPCFieldGone = errors.New("the control is gone")
+
+const (
+	uiaElementNotAvailable = 0x80040201
+	uiaNotSupported        = 0x80040204
+	uiaENoInterface        = 0x80004002
+	uiaENotImpl            = 0x80004001
+)
+
 // uiaError says which step failed and Windows' own number for it, and nothing
 // about the window.
 type uiaError struct {
@@ -31,7 +43,13 @@ type uiaError struct {
 func (e *uiaError) Error() string { return fmt.Sprintf("%s: error 0x%08X", e.stage, e.code) }
 
 func (e *uiaError) Is(target error) bool {
-	return target == errPCSlow && (e.code == uiaTimeout || e.code == rpcTimeout)
+	if target == errPCSlow {
+		return e.code == uiaTimeout || e.code == rpcTimeout
+	}
+	if target == errPCFieldGone {
+		return e.code == uiaElementNotAvailable
+	}
+	return false
 }
 
 // uiaArg is a number or the address of something of ours.
@@ -57,6 +75,22 @@ var uiaReadProps = []uintptr{
 	uiaPropIsEnabled, uiaPropIsOffscreen, uiaPropIsPassword,
 	uiaPropToggleState, uiaPropSelectionSelected, uiaPropIsToggleAvailable, uiaPropIsSelectAvailable,
 	uiaPropIsValueAvailable, uiaPropValueValue, uiaPropValueIsReadOnly,
+	uiaPropHelpText, uiaPropFullDescription,
+	uiaPropLegacyName, uiaPropLegacyDescription, uiaPropLegacyHelp,
+	uiaPropAutomationId,
+}
+
+// uiaOptionalProp says that an older Windows may not know this cached
+// property; only the newer fallback properties are skipped when refused.
+// UIA_LegacyIAccessibleValuePropertyId (30093) is never asked for.
+func uiaOptionalProp(prop uintptr) bool {
+	switch prop {
+	case uiaPropHelpText, uiaPropFullDescription,
+		uiaPropLegacyName, uiaPropLegacyDescription, uiaPropLegacyHelp,
+		uiaPropAutomationId:
+		return true
+	}
+	return false
 }
 
 type uiaReader struct {
@@ -65,6 +99,7 @@ type uiaReader struct {
 	step               func(stage, detail string) // the check prints it; may be nil
 	limit              int                        // most controls looked at
 	wanted             []int32                    // control kinds to ask for; nil is uiaKinds
+	connMs, transMs    int                        // time limits in ms; zero is the default
 	cache, kinds, view unsafe.Pointer
 }
 
@@ -97,8 +132,15 @@ func (r *uiaReader) get(stage string, object unsafe.Pointer, slot int, args ...u
 // true when not everything was looked at. version2 says that uia knows time limits.
 func (r *uiaReader) read(uia unsafe.Pointer, version2 bool, windows []uintptr) (all []RawControl, cut bool, err error) {
 	if version2 {
-		a := r.sys.call(uia, uia2PutConnectionTimeout, num(uiaConnectionMs))
-		b := r.sys.call(uia, uia2PutTransactionTimeout, num(uiaTransactionMs))
+		conn, trans := uiaConnectionMs, uiaTransactionMs
+		if r.connMs > 0 {
+			conn = r.connMs
+		}
+		if r.transMs > 0 {
+			trans = r.transMs
+		}
+		a := r.sys.call(uia, uia2PutConnectionTimeout, num(uintptr(conn)))
+		b := r.sys.call(uia, uia2PutTransactionTimeout, num(uintptr(trans)))
 		r.say("time limits", "0x%08X, 0x%08X", a, b)
 	}
 	if r.view, err = r.get("control view", uia, uiaGetControlViewCondition); err != nil {
@@ -111,6 +153,9 @@ func (r *uiaReader) read(uia unsafe.Pointer, version2 bool, windows []uintptr) (
 	defer r.release(r.cache)
 	for _, prop := range uiaReadProps {
 		if hr := r.sys.call(r.cache, cacheAddProperty, num(prop)); failed(hr) {
+			if uiaOptionalProp(prop) {
+				continue
+			}
 			return nil, false, &uiaError{fmt.Sprintf("cache property %d", prop), hr}
 		}
 	}
@@ -132,16 +177,20 @@ func (r *uiaReader) read(uia unsafe.Pointer, version2 bool, windows []uintptr) (
 	if len(windows) > uiaMostWindows {
 		windows, cut = windows[:uiaMostWindows], true
 	}
+	var first error // a menu still counts when the window behind it does not answer
 	for i, hwnd := range windows {
 		if i > 0 && time.Now().After(r.until) {
 			pcPairFieldNames(all)
 			return all, true, nil
 		}
 		items, more, err := r.window(uia, hwnd, uiaMostControls-len(all))
-		if err != nil && i == 0 {
-			return nil, false, err
+		if err != nil && first == nil {
+			first = err
 		}
 		all, cut = append(all, items...), cut || more || err != nil
+	}
+	if len(all) == 0 && first != nil {
+		return nil, false, first
 	}
 	pcPairFieldNames(all)
 	return all, cut, nil
@@ -258,13 +307,7 @@ func (r *uiaReader) control(el unsafe.Pointer) (raw RawControl, err error) {
 	// Some programs give what was typed as the name: never even fetch it here.
 	if !raw.Password {
 		if raw.Type == uiaEdit || raw.Type == uiaComboBox {
-			// A separate label wins. The field's own Name is only taken when the
-			// value could be read and is clearly not in the Name.
-			if name, ok := r.label(el); ok {
-				raw.Name, raw.FromLabel = name, true
-			} else if name, ok := r.ownFieldName(el); ok {
-				raw.Name, raw.OwnName = name, true
-			}
+			raw.Name, raw.FromLabel, raw.OwnName = r.fieldName(el)
 		} else {
 			var name *uint16
 			if hr := r.sys.call(el, elemGetCachedName, ptr(unsafe.Pointer(&name))); failed(hr) {
@@ -273,6 +316,11 @@ func (r *uiaReader) control(el unsafe.Pointer) (raw RawControl, err error) {
 			if name != nil {
 				raw.Name = shortText(name)
 				r.sys.freeText(name)
+			}
+			if !uiaNameUsable(raw.Name) {
+				if fallback := r.otherName(el); fallback != "" {
+					raw.Name = fallback
+				}
 			}
 		}
 	}
@@ -320,17 +368,105 @@ func (r *uiaReader) label(el unsafe.Pointer) (string, bool) {
 	return s, true
 }
 
-// ownFieldName is the field's own Name, only when the program has a value
-// pattern, its value could be read, and the Name is not the value or part of
-// it. The value stays here and is never kept anywhere.
-func (r *uiaReader) ownFieldName(el unsafe.Pointer) (string, bool) {
+// fieldName picks the name of an edit or combo box. A label first, then the
+// field's own Name; either is only kept when the value could be read and the
+// value is not in it as a whole word or number. When both fail, the same
+// fallback properties as other controls are tried under the same value rule.
+// The value stays here.
+func (r *uiaReader) fieldName(el unsafe.Pointer) (name string, fromLabel, own bool) {
+	value, valueKnown := r.fieldValue(el)
+	label, hasLabel := r.label(el)
+	if hasLabel && (!valueKnown || pcFieldNameAllowed(label, value)) {
+		name, fromLabel = label, true
+	} else if valueKnown {
+		if n, ok := r.ownFieldName(el, value); ok {
+			name, own = n, true
+		}
+	}
+	if uiaNameUsable(name) {
+		return name, fromLabel, own
+	}
+	if fb, ok := r.fieldFallback(el, value, valueKnown); ok {
+		return fb, false, true
+	}
+	return name, fromLabel, own
+}
+
+// fieldFallback finds a fallback name for an edit or combo box. Help texts
+// and descriptions are labels; a legacy name is only used when the typed
+// value was read and is not in it. The value stays here.
+func (r *uiaReader) fieldFallback(el unsafe.Pointer, value string, valueKnown bool) (string, bool) {
+	if !valueKnown && r.property(el, uiaPropIsValueAvailable) != 0 {
+		return "", false // the field has a value but we could not check it
+	}
+	safe := func(s string) bool {
+		return uiaNameUsable(s) && (!valueKnown || pcFieldNameAllowed(s, value))
+	}
+	for _, id := range []uintptr{uiaPropHelpText, uiaPropFullDescription, uiaPropLegacyName,
+		uiaPropLegacyDescription, uiaPropLegacyHelp, uiaPropAutomationId} {
+		if id == uiaPropLegacyName && !valueKnown {
+			continue
+		}
+		// Removing a line break can join the value to the word before it.
+		raw, ok := r.cachedTextMax(el, id, uiaMostName)
+		if !ok || !safe(raw) {
+			continue
+		}
+		s := uiaCleanName(raw)
+		if id == uiaPropAutomationId {
+			s = uiaAutomationHint(s)
+		}
+		if safe(s) {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+// otherName takes the first usable fallback for a control with no real Name:
+// HelpText, FullDescription, the legacy accessibility strings, an already
+// cached LabeledBy name, and AutomationId. A child's name is not tried: no
+// text or image child is read today, and nothing extra may be asked for.
+func (r *uiaReader) otherName(el unsafe.Pointer) string {
+	for _, id := range []uintptr{uiaPropHelpText, uiaPropFullDescription,
+		uiaPropLegacyName, uiaPropLegacyDescription, uiaPropLegacyHelp} {
+		if s := r.cachedName(el, id); uiaNameUsable(s) {
+			return s
+		}
+	}
+	if label, ok := r.label(el); ok {
+		if label = uiaCleanName(label); uiaNameUsable(label) {
+			return label
+		}
+	}
+	return uiaAutomationHint(r.cachedName(el, uiaPropAutomationId))
+}
+
+// uiaMaybe marks a name made from a program's inner id: a hint for the Mac,
+// never proof that a thing is something else than what is pointed at.
+const uiaMaybe = "maybe: "
+
+func uiaAutomationHint(id string) string {
+	if id == "" {
+		return ""
+	}
+	if name, ok := uiaAutomationName(id); ok {
+		return uiaMaybe + name
+	}
+	return ""
+}
+
+// fieldValue reads the field's value when the program has one and it can be
+// read. The value stays here and is never kept anywhere.
+func (r *uiaReader) fieldValue(el unsafe.Pointer) (string, bool) {
 	if r.property(el, uiaPropIsValueAvailable) == 0 {
 		return "", false
 	}
-	value, ok := r.cachedText(el, uiaPropValueValue)
-	if !ok {
-		return "", false
-	}
+	return r.cachedText(el, uiaPropValueValue)
+}
+
+// ownFieldName is the field's own Name, checked against the value.
+func (r *uiaReader) ownFieldName(el unsafe.Pointer, value string) (string, bool) {
 	var name *uint16
 	if hr := r.sys.call(el, elemGetCachedName, ptr(unsafe.Pointer(&name))); failed(hr) || name == nil {
 		return "", false
@@ -345,6 +481,10 @@ func (r *uiaReader) ownFieldName(el unsafe.Pointer) (string, bool) {
 
 // cachedText reads a remembered string property. only VT_BSTR counts as read.
 func (r *uiaReader) cachedText(el unsafe.Pointer, id uintptr) (string, bool) {
+	return r.cachedTextMax(el, id, uiaMostValue)
+}
+
+func (r *uiaReader) cachedTextMax(el unsafe.Pointer, id uintptr, max int) (string, bool) {
 	var v pcVariant
 	if hr := r.sys.call(el, elemGetCachedProperty, num(id), ptr(unsafe.Pointer(&v))); failed(hr) {
 		return "", false
@@ -357,7 +497,17 @@ func (r *uiaReader) cachedText(el unsafe.Pointer, id uintptr) (string, bool) {
 	if p == nil {
 		return "", true
 	}
-	return bstrText(p, uiaMostValue), true
+	return bstrText(p, max), true
+}
+
+// cachedName reads a remembered string as a fallback name, with the same
+// length limit and cleaning as a name that is shown.
+func (r *uiaReader) cachedName(el unsafe.Pointer, id uintptr) string {
+	s, ok := r.cachedTextMax(el, id, uiaMostName)
+	if !ok {
+		return ""
+	}
+	return uiaCleanName(s)
 }
 
 // property is a remembered yes/no or whole number; 0 when there is none.
@@ -391,4 +541,145 @@ func bstrText(p *uint16, max int) string {
 		units = append(units, c)
 	}
 	return string(utf16.Decode(units))
+}
+
+// uiaNameUsable says a string has a letter or a digit, so it is not only
+// spaces or symbols.
+func uiaNameUsable(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// uiaCleanName cleans a fallback name the same way other names are cleaned
+// when shown: control characters and line breaks go, and no more than
+// uiaMostName letters stay.
+func uiaCleanName(s string) string {
+	return pcCutNameN(s, uiaMostName)
+}
+
+var uiaAutomationPrefixes = map[string]bool{
+	"btn": true, "button": true, "img": true, "image": true, "icon": true,
+	"icn": true, "id": true, "pic": true, "picture": true, "ctl": true, "ctrl": true,
+}
+
+// uiaAutomationName turns an AutomationId into readable words, or refuses an
+// id that holds a GUID, a long number, a hash, or fewer than 3 letters.
+func uiaAutomationName(id string) (string, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" || uiaLooksLikeHash(id) || uiaHasLongNumber(id) {
+		return "", false
+	}
+	words := uiaSplitWords(id)
+	for len(words) > 1 && uiaAutomationPrefixes[strings.ToLower(words[0])] {
+		words = words[1:]
+	}
+	if len(words) == 0 || (len(words) == 1 && uiaAutomationPrefixes[strings.ToLower(words[0])]) {
+		return "", false
+	}
+	letters := 0
+	for _, w := range words {
+		for _, r := range w {
+			if unicode.IsLetter(r) {
+				letters++
+			}
+		}
+	}
+	if letters < 3 {
+		return "", false
+	}
+	return uiaCleanName(strings.ToLower(strings.Join(words, " "))), true
+}
+
+// uiaSplitWords breaks an id at separators, camelCase changes and between
+// letters and digits.
+func uiaSplitWords(s string) []string {
+	runes := []rune(s)
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, string(cur))
+			cur = cur[:0]
+		}
+	}
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if len(cur) > 0 {
+			prev := cur[len(cur)-1]
+			split := (unicode.IsLower(prev) || unicode.IsDigit(prev)) && unicode.IsUpper(r)
+			if unicode.IsUpper(prev) && unicode.IsUpper(r) && i+1 < len(runes) && unicode.IsLower(runes[i+1]) {
+				split = true
+			}
+			if unicode.IsDigit(prev) != unicode.IsDigit(r) {
+				split = true
+			}
+			if split {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return words
+}
+
+// uiaLooksLikeHash refuses GUIDs, hashes and other long hex runs.
+func uiaLooksLikeHash(s string) bool {
+	for i := 0; i+36 <= len(s); i++ {
+		if uiaIsGUID(s[i : i+36]) {
+			return true
+		}
+	}
+	run := 0
+	for i := 0; i < len(s); i++ {
+		if uiaIsHex(s[i]) {
+			run++
+			if run >= 8 {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
+}
+
+func uiaIsGUID(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if s[i] != '-' {
+				return false
+			}
+		} else if !uiaIsHex(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func uiaIsHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+// uiaHasLongNumber refuses four or more digits in a row.
+func uiaHasLongNumber(s string) bool {
+	run := 0
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			run++
+			if run >= 4 {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
 }

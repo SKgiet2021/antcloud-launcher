@@ -2,12 +2,18 @@ using AntcloudClone.Core.Models;
 
 namespace AntcloudClone.Core.Contracts;
 
+public readonly record struct StopResult(bool Sent, bool Cancelled = false);
+
 public interface ISessionController
 {
     SessionSnapshot Snapshot { get; }
     PlanSnapshot? Plan { get; }
+    IClock? Clock => null;
     string? LastStopReason { get; }
+    bool HasRecordedVm => false;
     event EventHandler<SessionSnapshot>? SnapshotChanged;
+    /// <summary>The plan was read or changed, for example renewed.</summary>
+    event EventHandler<PlanSnapshot>? PlanChanged { add { } remove { } }
     event EventHandler<StreamStatus>? StreamStatusChanged;
     event EventHandler<int>? TimeLeftWarning;
     /// <summary>The client asked to be hidden into keep-alive (Ctrl+F9).</summary>
@@ -18,6 +24,8 @@ public interface ISessionController
     event EventHandler? LauncherRequested { add { } remove { } }
     /// <summary>The lower-quality key was pressed in the stream window.</summary>
     event EventHandler? LowerQualityRequested { add { } remove { } }
+    /// <summary>The stream window was replaced while the state stayed Streaming.</summary>
+    event EventHandler? StreamReopened { add { } remove { } }
     /// <summary>Whether an offer is open, the stream is lowered, and recording blocks it.</summary>
     event EventHandler<StreamQualityState>? QualityChanged { add { } remove { } }
     /// <summary>Redacted, human-readable trace of socket events for host logs.</summary>
@@ -29,6 +37,8 @@ public interface ISessionController
     Task ForgotPasswordAsync(string email, CancellationToken ct = default);
     Task<PlanSnapshot> LoginWithOtpAsync(string phone, string otp, CancellationToken ct = default);
     Task LogoutAsync(CancellationToken ct = default);
+    /// <summary>Reads the plan again from the account service. False when it could not be refreshed.</summary>
+    Task<bool> RefreshPlanAsync(CancellationToken ct = default) => Task.FromResult(false);
     Task StartAsync(StartSessionOptions options, CancellationToken ct = default);
     Task<bool> AdoptRunningClientAsync(CancellationToken ct = default);
     Task<bool> TryOfferReconnectAsync(CancellationToken ct = default) => Task.FromResult(false);
@@ -45,6 +55,11 @@ public interface ISessionController
     void EndCooldown();
     Task DisconnectAsync(CancellationToken ct = default);
     Task StopAsync(CancellationToken ct = default);
+    async Task<StopResult> StopWithResultAsync(CancellationToken ct = default)
+    {
+        await StopAsync(ct);
+        return default;
+    }
     ClipboardCommand CreateClipboardPasteCommand(string? text = null);
     /// <summary>Show a short text on top of the stream for a moment.</summary>
     Task ShowStreamNoteAsync(string text) => Task.CompletedTask;

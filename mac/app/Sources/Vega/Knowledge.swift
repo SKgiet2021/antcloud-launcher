@@ -19,11 +19,13 @@ enum Knowledge {
     - The Home page shows the hours left and when the plan resets.
     - The History page shows where the plan time went. Screenshots and recordings go to the folder Movies/Antcloud.
     - Vega is a part of Antcloud and is set up in Settings, Vega, where "Use Vega" turns it on; there "Ask before every step" makes Vega ask before each thing it does on your PC, and "Remember how tasks were done" keeps notes on this Mac to make the next time faster.
-    - The Vega bar opens with Control-Option-Space and has three modes: "Do it" does the task on your PC, "Show me" points at each step while you do it yourself, and "Ask" answers questions about Antcloud and your stream.
+    - The Vega bar opens with Control-Option-Space and has three modes: "Do it" does the task on your PC, "Show me" points at each step while you do it yourself, and "Ask" answers questions about Antcloud and your stream. In a live talk, Control-Option-M mutes and unmutes the microphone.
+    - In a live talk, Vega watches the PC's screen and sees by itself when it changes; she gets a fresh picture when it does, also when nobody is talking.
     - Control-Option-Shift-P makes the stream window small so you can watch it, and brings it back.
     - Instant replay, in Settings, Recording, keeps the last 30 seconds, 1 minute or 2 minutes of the stream in memory (up to 1 GB), and Control-Option-Shift-R in the stream saves one. It is off at first.
     - On the Streaming page, "Turn off when downloads finish" watches Steam and Epic downloads: after 5 minutes with no downloads and 10 minutes since anyone used your PC, it warns you and then turns your PC off. It needs the PC helper and Mac notifications on, and your PC stays on if it cannot tell.
     - Drop files onto the Antcloud window to send them to your PC; they arrive in Downloads\\From Mac. Folders can't be sent, so zip them first, and the PC helper must be connected.
+    - To send a file from your PC to your Mac, ask Vega; it copies the file into Downloads\\To Mac on the PC and keeps the original, and this Mac fetches it into Downloads, From PC when the switch in Settings, Files is on.
     - The PC helper, in Settings, PC helper, is optional: it lets Antcloud show and start the games on your PC, carry copied text between the two computers, take files you drop, and watch downloads. It needs one free Tailscale sign-in on this Mac and on your PC, is installed once from the stream, and connects about half a minute after the stream starts.
     - Notifications, in Settings, Alerts and motion, are off until you turn them on: PC ready (or failed to start), plan low (10 minutes or less), stream lost, and recording saved.
     """

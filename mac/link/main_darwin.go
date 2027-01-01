@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -21,11 +22,19 @@ func main() {
 	// Never ask the router to open a port.
 	envknob.Setenv("TS_DISABLE_PORTMAPPER", "1")
 
+	if len(os.Args) > 1 && os.Args[1] == "measure" {
+		if err := measureMac(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	for _, a := range os.Args[1:] {
 		switch strings.ToLower(strings.TrimLeft(a, "-")) {
 		case modeClient, "app":
 		default:
-			fmt.Fprintln(os.Stderr, "usage: antcloud-link client app")
+			fmt.Fprintln(os.Stderr, "usage: antcloud-link client app | measure [seconds]")
 			os.Exit(2)
 		}
 	}
@@ -35,12 +44,13 @@ func main() {
 	if err != nil {
 		os.Exit(1)
 	}
-	// Only copied text and the list of games: no second display, no UDP.
+	// Copied text, the list of games and the second display.
 	link := &Link{
 		Mode:      modeClient,
 		Dir:       filepath.Join(base, "AntcloudLink", modeClient),
 		LocalAddr: "127.0.0.1",
-		TCP:       []int{47811, gamesPort},
+		TCP:       append(slices.Clone(defaultTCP), gamesPort),
+		UDP:       slices.Clone(defaultUDP),
 	}
 	if err := os.MkdirAll(link.Dir, 0o700); err != nil {
 		os.Exit(1)
@@ -87,4 +97,38 @@ func main() {
 	case <-done:
 	case <-time.After(5 * time.Second):
 	}
+}
+
+func measureMac(args []string) error {
+	seconds := 10
+	if len(args) > 1 {
+		return fmt.Errorf("usage: antcloud-link measure [seconds]")
+	}
+	if len(args) == 1 {
+		n, err := measureSeconds(args[0])
+		if err != nil {
+			return err
+		}
+		seconds = n
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(base, "AntcloudLink", modeClient)
+	// Only send the key while the app's client holds its lock.
+	lock, err := os.Open(filepath.Join(dir, "lock"))
+	if err != nil {
+		return fmt.Errorf("start the link in Antcloud first")
+	}
+	defer lock.Close()
+	if syscall.Flock(int(lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) != syscall.EWOULDBLOCK {
+		return fmt.Errorf("start the link in Antcloud first")
+	}
+	b, err := os.ReadFile(filepath.Join(base, "Antcloud", "vega-helper-key"))
+	key := strings.TrimSpace(string(b))
+	if err != nil || len(key) != 43 || !pcValidKey(key) {
+		return fmt.Errorf("pair this Mac with the PC helper first")
+	}
+	return measureLink(dir, key, seconds, os.Stdout)
 }

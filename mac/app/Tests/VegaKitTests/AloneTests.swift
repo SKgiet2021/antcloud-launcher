@@ -94,6 +94,30 @@ struct AloneTests {
         await task.value
     }
 
+    @Test func aPreviousRoundCannotAuthorizeACallAfterExpiryOrReconnect() async throws {
+        for reconnect in [false, true] {
+            let line = FakeLine(), stub = Stub()
+            let (conv, task) = try await connected(line, stub, patience: .milliseconds(30), alone: true)
+            let args = quickArgs("[{\"do\":\"open\",\"name\":\"Notes\"}]")
+            line.push(.heard("Open Notes"))
+            call(line, "first", "quick_on_pc", args)
+            try await until { stub.quicks.count == 1 }
+            conv.finished("Opened.", good: true)
+            if reconnect {
+                line.push(.reconnecting)
+                line.push(.ready)
+                line.push(.turnDone)
+            } else {
+                conv.aloneWindow = .zero
+            }
+            call(line, "again", "quick_on_pc", args)
+            try await until { line.answers.count == 2 || stub.quicks.count == 2 }
+            #expect(stub.quicks.count == 1)
+            conv.end()
+            await task.value
+        }
+    }
+
     @Test func afterAStopNoRoundFollowsWithoutNewWords() async throws {
         let line = FakeLine(), stub = Stub()
         let (conv, task) = try await aloneConnected(line, stub)

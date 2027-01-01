@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using AntcloudClone.Infrastructure.Games;
 using AntcloudClone.Infrastructure.Downloads;
 using AntcloudClone.Infrastructure.Files;
+using AntcloudClone.Infrastructure.Gpu;
 using AntcloudClone.Infrastructure.Mic;
 using AntcloudClone.Infrastructure.Tailscale;
 using AntcloudClone.Core.Contracts;
@@ -24,9 +25,16 @@ public sealed class NovaBridgeService : IDisposable
     private readonly IClock _clock;
     private readonly INovaEventSink _sink;
     private readonly IRecordingService? _recording;
-    private readonly SecondDisplayController? _secondDisplay;
+    private readonly ISecondDisplay? _secondDisplay;
 
     private readonly object _gate = new();
+    private readonly object _startGate = new();
+    private readonly object _planRefreshGate = new();
+    private DateTimeOffset? _lastPlanReadAt;
+    private DateTimeOffset? _lastPlanRefreshTryAt;
+    private static readonly TimeSpan PlanRefreshEvery = TimeSpan.FromHours(6);
+    private static readonly TimeSpan PlanRefreshRetry = TimeSpan.FromMinutes(10);
+    private string? _cancelledStart;
     private SessionState _previousState;
     private DateTimeOffset? _recordStart;
     private double _pingTotalMs;
@@ -35,6 +43,7 @@ public sealed class NovaBridgeService : IDisposable
     private string _segmentKind = "stream";
     private double _streamMinutes;
     private double _heldMinutes;
+    private readonly List<UiHeldSpan> _heldSpans = [];
     private string? _lastVmIp;
     private UiEnvironment? _lastEnvironment;
     private readonly object _environmentGate = new();
@@ -63,6 +72,8 @@ public sealed class NovaBridgeService : IDisposable
     private readonly GameService? _games;
     private readonly HostStartScheduler? _scheduler;
     private readonly FileSendService? _files;
+    private readonly FileFetchService? _fetches;
+    private readonly GpuShareService? _gpu;
     private readonly DownloadGuardService? _downloads;
     private string _lastMicNote = "Mic off";
     private string _lastRecordingState = "Idle";
@@ -79,7 +90,7 @@ public sealed class NovaBridgeService : IDisposable
         IClock clock,
         INovaEventSink sink,
         IRecordingService? recording = null,
-        SecondDisplayController? secondDisplay = null,
+        ISecondDisplay? secondDisplay = null,
         SpeedTestService? speedTest = null,
         SessionDataMeter? dataMeter = null,
         AntcloudLinkHost? link = null,
@@ -88,7 +99,9 @@ public sealed class NovaBridgeService : IDisposable
         Func<string>? clipboardAccess = null,
         HostStartScheduler? scheduler = null,
         FileSendService? files = null,
-        DownloadGuardService? downloads = null)
+        DownloadGuardService? downloads = null,
+        FileFetchService? fetches = null,
+        GpuShareService? gpu = null)
     {
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
@@ -108,6 +121,8 @@ public sealed class NovaBridgeService : IDisposable
         _games = games;
         _scheduler = scheduler;
         _files = files;
+        _fetches = fetches;
+        _gpu = gpu;
         _downloads = downloads;
         _speedTest = speedTest ?? new SpeedTestService();
         _dataMeter = dataMeter ?? new SessionDataMeter();
@@ -134,13 +149,27 @@ public sealed class NovaBridgeService : IDisposable
             _files.OnState(_controller.Snapshot.State);
         }
 
+        if (_fetches is not null)
+        {
+            _fetches.Note = NoteOverStream;
+            _fetches.Changed += (_, status) => _sink.Emit("fromPc.changed", status);
+            _fetches.SetEnabled(_settings.Current.FilesFromPc);
+            _fetches.OnState(_controller.Snapshot.State);
+        }
+
+        if (_gpu is not null)
+        {
+            _gpu.Note = NoteOverStream;
+            _gpu.OpenUrl = url => _shell.OpenLinkSignIn(url);
+            _gpu.Changed += (_, status) => _sink.Emit("gpu.changed", status);
+            _gpu.SetEnabled(_settings.Current.GpuShare);
+            _gpu.OnState(_controller.Snapshot.State);
+        }
+
         if (_downloads is not null)
         {
-            if (_files is not null)
-            {
-                _downloads.UploadBusy = () => _files.Busy;
-            }
-
+            _downloads.UploadBusy = () => _files?.Busy == true || _fetches?.Busy == true;
+            _downloads.GpuBusy = () => _gpu?.Busy == true;
             _downloads.Changed += (_, status) => _sink.Emit("downloads.changed", status);
             _downloads.OnState(_controller.Snapshot.State);
         }
@@ -154,12 +183,20 @@ public sealed class NovaBridgeService : IDisposable
 
         _statusTimer = new System.Threading.Timer(_ => SendStreamStatus(), null, Timeout.Infinite, Timeout.Infinite);
         _controller.SnapshotChanged += OnSnapshotChanged;
+        _controller.PlanChanged += OnPlanChanged;
+        if (_controller.Plan is not null)
+        {
+            _lastPlanReadAt = PlanClockNow();
+        }
+
         _controller.StreamStatusChanged += OnStreamStatusChanged;
         _controller.LowerQualityRequested += (_, _) => _ = _controller.LowerQualityAsync()
             .ContinueWith(static task => _ = task.Exception, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
         _controller.QualityChanged += (_, state) => _sink.Emit("session.qualityChanged", ToUi(state));
+        // The new window replaced the old one without a state change, so it needs replay again.
+        _controller.StreamReopened += (_, _) => PushReplaySettings();
         _controller.TimeLeftWarning += OnTimeLeftWarning;
         _controller.Diagnostic += (_, message) => Log("info", message);
         if (_recording is not null)
@@ -176,9 +213,9 @@ public sealed class NovaBridgeService : IDisposable
         {
             _secondDisplay.Changed += (_, status) =>
             {
-                Log("info", status.Running
-                    ? "second display running at " + status.Address
-                    : "second display stopped" + (status.Error is null ? string.Empty : ": " + status.Error));
+                // Never log the status itself here: it carries the pairing PIN.
+                Log("info", "second display: " + status.State +
+                            (status.Reason is null ? string.Empty : " (" + status.Reason + ")"));
                 _sink.Emit("secondDisplay.changed", status);
             };
         }
@@ -248,6 +285,7 @@ public sealed class NovaBridgeService : IDisposable
             switch (method)
             {
                 case "session.current":
+                    MaybeRefreshPlan();
                     return new
                     {
                         snapshot = ToUi(_controller.Snapshot),
@@ -257,7 +295,6 @@ public sealed class NovaBridgeService : IDisposable
                 case "session.importSaved":
                 {
                     var plan = await _controller.LoginWithRefreshAsync(ct);
-                    PublishPlan(plan);
                     RefreshEnvironment();
                     if (!await TryAdoptRunningClientAsync(ct))
                     {
@@ -271,7 +308,6 @@ public sealed class NovaBridgeService : IDisposable
                     var email = RequireString(payload, "email");
                     var password = RequireString(payload, "password");
                     var plan = await _controller.LoginAsync(email, password, ct);
-                    PublishPlan(plan);
                     RefreshEnvironment();
                     if (!await TryAdoptRunningClientAsync(ct))
                     {
@@ -297,7 +333,6 @@ public sealed class NovaBridgeService : IDisposable
                     var phone = RequireString(payload, "phone");
                     var otp = RequireString(payload, "otp");
                     var plan = await _controller.LoginWithOtpAsync(phone, otp, ct);
-                    PublishPlan(plan);
                     RefreshEnvironment();
                     if (!await TryAdoptRunningClientAsync(ct))
                     {
@@ -324,13 +359,35 @@ public sealed class NovaBridgeService : IDisposable
                     var settings = ReadSettings(payload);
                     SaveSettingsSafely(settings);
                     var keepAlive = ReadBool(payload, "keepAlive");
-                    _scheduler?.OwnerStarted();
                     Log("info", $"session.start begin (keepAlive={keepAlive})");
-                    await _controller.StartAsync(new StartSessionOptions
+                    var options = new StartSessionOptions
                     {
                         Settings = EffectiveSettings(HostStreamSettingsMapper.ToCore(settings)),
                         KeepAlive = keepAlive
-                    }, ct);
+                    };
+                    // The host can run Cancel first. Once Start enters the controller,
+                    // Stop can cancel it there without waiting for sign-in.
+                    long ownerStart = 0;
+                    try
+                    {
+                        Task start;
+                        lock (_startGate)
+                        {
+                            if (OptionalString(payload, "startId") is { } id && id == _cancelledStart)
+                            {
+                                return null;
+                            }
+
+                            ownerStart = _scheduler?.OwnerStarted() ?? 0;
+                            start = _controller.StartAsync(options, ct);
+                        }
+
+                        await start;
+                    }
+                    finally
+                    {
+                        if (ownerStart != 0) _scheduler?.OwnerStartFinished(ownerStart);
+                    }
                     Log("info", "session.start requested");
                     return null;
                 }
@@ -366,11 +423,19 @@ public sealed class NovaBridgeService : IDisposable
                     Log("info", method);
                     return null;
                 case "session.stop":
+                    if (OptionalString(payload, "startId") is { } cancelled)
+                    {
+                        lock (_startGate)
+                        {
+                            _cancelledStart = cancelled;
+                        }
+                    }
+
                     _scheduler?.OwnerDecided();
                     _games?.Cancel(); // the person said stop, so no game may open later
-                    await _controller.StopAsync(ct);
+                    var stop = await _controller.StopWithResultAsync(ct);
                     Log("info", method);
-                    return null;
+                    return stop;
                 case "session.dismissError":
                     _controller.DismissError();
                     Log("info", "session.dismissError");
@@ -424,7 +489,7 @@ public sealed class NovaBridgeService : IDisposable
                             throw new NovaBridgeException("notStreaming", "There is no stream to hide.");
                         }
 
-                        await _controller.SwitchToKeepAliveAsync(_settings.ToCore(), ct);
+                        await _controller.SwitchToKeepAliveAsync(EffectiveSettings(_settings.ToCore()), ct);
                         Log("info", "session.hideStream");
                     }
 
@@ -514,8 +579,19 @@ public sealed class NovaBridgeService : IDisposable
                     }
 
                     var status = await _secondDisplay.StartAsync(_settings.ToCore(), ct);
-                    Log("info", "secondDisplay.start -> " +
-                                (status.Running ? "running" : status.Error ?? "idle"));
+                    Log("info", "secondDisplay.start -> " + status.State);
+                    return status;
+                }
+                case "secondDisplay.pair":
+                {
+                    if (_secondDisplay is null)
+                    {
+                        throw new NovaBridgeException("secondDisplayUnavailable",
+                            "The second display is not available in this build.");
+                    }
+
+                    var status = await _secondDisplay.PairAsync(_settings.ToCore(), ct);
+                    Log("info", "secondDisplay.pair -> " + status.State);
                     return status;
                 }
                 case "secondDisplay.stop":
@@ -615,6 +691,20 @@ public sealed class NovaBridgeService : IDisposable
                     return RequireFiles().Send(ReadPaths(payload));
                 case "files.cancel":
                     return RequireFiles().Cancel(RequireString(payload, "id"));
+                case "fromPc.list":
+                    return RequireFetches().Current;
+                case "fromPc.cancel":
+                    return RequireFetches().Cancel(RequireString(payload, "id"));
+                case "fromPc.retry":
+                    return RequireFetches().Retry(RequireString(payload, "id"));
+                case "fromPc.show":
+                    RequireFetches().Show(ReadOptionalString(payload, "id"));
+                    return null;
+                case "gpu.status":
+                    return await RequireGpu().StatusAsync(ct);
+                case "gpu.open":
+                    await RequireGpu().OpenAsync(RequireString(payload, "id"), ct);
+                    return null;
                 case "downloads.get":
                     return _downloads?.Current ??
                            new UiDownloadsStatus(false, "off", "unknown", "unknown", "unknown", null, null, null);
@@ -756,8 +846,11 @@ public sealed class NovaBridgeService : IDisposable
 
     public void Shutdown()
     {
+        _secondDisplay?.OnAppQuit();
         _scheduler?.Dispose();
         _files?.Dispose();
+        _fetches?.Dispose();
+        _gpu?.Dispose();
         _downloads?.Dispose();
         StopTelemetry();
         lock (_statusGate)
@@ -769,6 +862,7 @@ public sealed class NovaBridgeService : IDisposable
 
         var snapshot = _controller.Snapshot;
         CompleteRecord(snapshot.State, snapshot.Error, quitting: true);
+        _history.Flush();
     }
 
     private void SaveSettingsSafely(UiStreamSettings settings)
@@ -787,6 +881,8 @@ public sealed class NovaBridgeService : IDisposable
     {
         ApplyLeaveAction(settings);
         _mic?.SetOn(settings.MicOn);
+        _fetches?.SetEnabled(settings.FilesFromPc);
+        _gpu?.SetEnabled(settings.GpuShare);
         if (_controller.Snapshot.State == SessionState.Streaming)
         {
             PushReplaySettings();
@@ -833,7 +929,15 @@ public sealed class NovaBridgeService : IDisposable
         => _games ?? throw new NovaBridgeException("gamesUnavailable", "The game list is not available in this build.");
 
     private StreamSettings EffectiveSettings(StreamSettings normal)
-        => _games?.PendingId is { } id ? GameOverrides.Apply(normal, _games.OverridesFor(id)) : normal;
+    {
+        var id = _games?.PendingId ?? _games?.ActiveId;
+        if (id is null || _games is null)
+        {
+            return normal;
+        }
+
+        return GameOverrides.Apply(normal, _games.OverridesFor(id));
+    }
 
     private static (string Id, GameOverrides Settings) ReadGameOverrides(JsonElement? payload)
     {
@@ -900,6 +1004,29 @@ public sealed class NovaBridgeService : IDisposable
 
     private FileSendService RequireFiles()
         => _files ?? throw new NovaBridgeException("filesUnavailable", "Sending files is not available in this build.");
+
+    private FileFetchService RequireFetches()
+        => _fetches ?? throw new NovaBridgeException("fromPcUnavailable", "Files from your PC are not available in this build.");
+
+    private GpuShareService RequireGpu()
+        => _gpu ?? throw new NovaBridgeException("gpuUnavailable", "The PC's graphics card is not available in this build.");
+
+    private static string? ReadOptionalString(JsonElement? payload, string name)
+    {
+        if (!payload.HasValue || payload.Value.ValueKind != JsonValueKind.Object ||
+            !payload.Value.TryGetProperty(name, out var value) ||
+            value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return null;
+        }
+
+        if (value.ValueKind != JsonValueKind.String)
+        {
+            throw new NovaBridgeException("unknown", name + " must be a string.");
+        }
+
+        return value.GetString();
+    }
 
     private DownloadGuardService RequireDownloads()
         => _downloads ?? throw new NovaBridgeException("downloadsUnavailable", "Turning off after downloads is not available in this build.");
@@ -1082,7 +1209,7 @@ public sealed class NovaBridgeService : IDisposable
                 Log("info", "keepAlive.toggle -> stop");
                 return;
             case SessionState.Streaming:
-                await _controller.SwitchToKeepAliveAsync(_settings.ToCore(), ct);
+                await _controller.SwitchToKeepAliveAsync(EffectiveSettings(_settings.ToCore()), ct);
                 Log("info", "keepAlive.toggle -> switch to keepalive");
                 return;
             case SessionState.Ready:
@@ -1133,7 +1260,13 @@ public sealed class NovaBridgeService : IDisposable
         _mic?.SetTarget(snapshot.State == SessionState.Streaming ? snapshot.VmIp : null);
         _games?.OnState(snapshot.State);
         _files?.OnState(snapshot.State);
+        _fetches?.OnState(snapshot.State);
+        _gpu?.OnState(snapshot.State);
         _downloads?.OnState(snapshot.State);
+        if (snapshot.State != SessionState.Streaming)
+        {
+            _secondDisplay?.OnSessionState(snapshot.State);
+        }
 
         if (!string.Equals(_lastVmIp, snapshot.VmIp, StringComparison.Ordinal))
         {
@@ -1186,6 +1319,7 @@ public sealed class NovaBridgeService : IDisposable
                     if (_segmentKind == "keep")
                     {
                         _heldMinutes += minutes;
+                        _heldSpans.Add(new UiHeldSpan(_segmentStart.Value, now));
                     }
                     else
                     {
@@ -1336,9 +1470,11 @@ public sealed class NovaBridgeService : IDisposable
 
             var now = _clock.UtcNow;
             var held = _heldMinutes;
+            var spans = new List<UiHeldSpan>(_heldSpans);
             if (_segmentKind == "keep" && _segmentStart is { } segment)
             {
                 held += Math.Max(0, (now - segment).TotalMinutes);
+                spans.Add(new UiHeldSpan(segment, now));
             }
 
             var (down, up) = _dataMeter.Totals;
@@ -1349,6 +1485,7 @@ public sealed class NovaBridgeService : IDisposable
                 Start = start.ToString("O"),
                 Minutes = Math.Max(1, (int)Math.Round((now - start).TotalMinutes)),
                 Held = heldMinutes,
+                HeldSpans = spans.ToArray(),
                 Ended = "lost",
                 Kind = heldMinutes > 0 ? "keep" : "stream",
                 BytesDown = down,
@@ -1365,6 +1502,7 @@ public sealed class NovaBridgeService : IDisposable
     {
         DateTimeOffset? start = null;
         int held = 0;
+        UiHeldSpan[]? spans = null;
         int? avgPing = null;
         lock (_gate)
         {
@@ -1377,6 +1515,7 @@ public sealed class NovaBridgeService : IDisposable
                     if (_segmentKind == "keep")
                     {
                         _heldMinutes += tail;
+                        _heldSpans.Add(new UiHeldSpan(_segmentStart.Value, now));
                     }
                     else
                     {
@@ -1391,6 +1530,8 @@ public sealed class NovaBridgeService : IDisposable
                 _segmentStart = null;
                 _segmentKind = "stream";
                 _streamMinutes = 0;
+                spans = _heldSpans.ToArray();
+                _heldSpans.Clear();
                 _heldMinutes = 0;
             }
         }
@@ -1426,6 +1567,7 @@ public sealed class NovaBridgeService : IDisposable
             Start = start.Value.ToString("O"),
             Minutes = minutes,
             Held = held,
+            HeldSpans = spans,
             Ended = ended,
             Kind = kind,
             BytesDown = bytesDown,
@@ -1551,6 +1693,61 @@ public sealed class NovaBridgeService : IDisposable
     private void ReportSpeedTestProgress(UiSpeedTestProgress progress)
         => _sink.Emit("speedTest.progress", progress);
 
+    private DateTimeOffset PlanClockNow() => (_controller.Clock ?? _clock).UtcNow;
+
+    private void OnPlanChanged(object? sender, PlanSnapshot plan)
+    {
+        lock (_planRefreshGate)
+        {
+            _lastPlanReadAt = PlanClockNow();
+        }
+
+        PublishPlan(plan);
+    }
+
+    /// <summary>Reads the plan again in the background when the last read is old.</summary>
+    private void MaybeRefreshPlan()
+    {
+        if (_controller.Plan is null || _controller.Snapshot.State != SessionState.Idle)
+        {
+            return;
+        }
+
+        var now = PlanClockNow();
+        lock (_planRefreshGate)
+        {
+            if (_lastPlanReadAt is { } read && now - read <= PlanRefreshEvery)
+            {
+                return;
+            }
+
+            if (_lastPlanRefreshTryAt is { } tried && now - tried < PlanRefreshRetry)
+            {
+                return;
+            }
+
+            _lastPlanRefreshTryAt = now;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (await _controller.RefreshPlanAsync(CancellationToken.None).ConfigureAwait(false))
+                {
+                    lock (_planRefreshGate)
+                    {
+                        _lastPlanReadAt = PlanClockNow();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("info", "plan refresh failed: " + ex.Message);
+            }
+        });
+    }
+
     private void PublishPlan(PlanSnapshot plan)
     {
         _sink.Emit("session.planChanged", ToUi(plan));
@@ -1598,7 +1795,9 @@ public sealed class NovaBridgeService : IDisposable
                 Environment.NewLine,
                 _logs.Snapshot().Select(l => $"{l.T} [{l.Level}] {l.Msg}"))));
             Add("settings.json", JsonSerializer.Serialize(_settings.Current, HostJson.Options));
-            Add("history.json", Redactor.Redact(JsonSerializer.Serialize(_history.Snapshot(), HostJson.Options)));
+            var history = _history.Snapshot();
+            foreach (var record in history) record.HeldSpans = null;
+            Add("history.json", Redactor.Redact(JsonSerializer.Serialize(history, HostJson.Options)));
             if (_lastEnvironment is not null)
             {
                 Add("environment.json", Redactor.Redact(JsonSerializer.Serialize(_lastEnvironment, HostJson.Options)));
@@ -1679,7 +1878,8 @@ public sealed class NovaBridgeService : IDisposable
         QueueLastResult = snapshot.QueueLastResult,
         TimeLeftMinutes = snapshot.TimeLeftMinutes,
         OnSince = snapshot.OnSince?.ToString("O"),
-        Error = snapshot.State == SessionState.Error ? HostErrorMapper.Map(snapshot.Error) : null,
+        Error = snapshot.State == SessionState.Error ? HostErrorMapper.Map(snapshot.Error)
+            : snapshot.State == SessionState.Cooldown && snapshot.Error == "stopNotSent" ? snapshot.Error : null,
         KeepAliveEnabled = snapshot.KeepAliveEnabled,
         ReconnectOffered = snapshot.ReconnectOffered,
         LeavePrompt = snapshot.LeavePrompt,

@@ -73,6 +73,7 @@ export const BridgeMethods = {
   secondDisplayStart: "secondDisplay.start",
   secondDisplayStop: "secondDisplay.stop",
   secondDisplayStatus: "secondDisplay.status",
+  secondDisplayPair: "secondDisplay.pair",
   linkStatus: "link.status",
   linkSignIn: "link.signIn",
   linkSignOut: "link.signOut",
@@ -85,6 +86,12 @@ export const BridgeMethods = {
   filesList: "files.list",
   filesSend: "files.send",
   filesCancel: "files.cancel",
+  fromPcList: "fromPc.list",
+  fromPcCancel: "fromPc.cancel",
+  fromPcRetry: "fromPc.retry",
+  fromPcShow: "fromPc.show",
+  gpuStatus: "gpu.status",
+  gpuOpen: "gpu.open",
   downloadsGet: "downloads.get",
   downloadsSet: "downloads.set",
   downloadsCancel: "downloads.cancel",
@@ -154,6 +161,8 @@ export const BridgeEvents = {
   micChanged: "mic.changed",
   gamesChanged: "games.changed",
   filesChanged: "files.changed",
+  fromPcChanged: "fromPc.changed",
+  gpuChanged: "gpu.changed",
   downloadsChanged: "downloads.changed",
 } as const;
 
@@ -261,6 +270,7 @@ export type FileSendError =
   | "connection"
   | "unconfirmed"
   | "changed"
+  | "changedSaved"
   | "badName"
   | "failed"
   | "cancelled"
@@ -282,6 +292,71 @@ export interface FilesStatus {
   /** "old" means the helper on the cloud PC is too old to take files. */
   helper: "unknown" | "ready" | "old";
   items: FileSendItem[];
+}
+
+export type FileReceiveState = "queued" | "receiving" | "done" | "cancelled" | "failed";
+export type FileReceiveError =
+  | "connection"
+  | "noRoom"
+  | "changed"
+  | "gone"
+  | "unwritable"
+  | null;
+
+/** One file coming from Downloads\To Mac on the PC to Downloads > From PC. */
+export interface FileReceiveItem {
+  id: string;
+  name: string;
+  totalBytes: number;
+  receivedBytes: number;
+  state: FileReceiveState;
+  /** The name it got in Downloads > From PC, when different. */
+  savedName: string | null;
+  error: FileReceiveError;
+}
+
+export interface FromPcStatus {
+  /** "old" means the helper on the cloud PC is too old to send files. */
+  helper: "unknown" | "ok" | "old";
+  folder: string;
+  /** Files and folders in the folder that cannot be sent. */
+  skipped: number;
+  items: FileReceiveItem[];
+}
+
+export type GpuState = "off" | "pcOff" | "linkOff" | "oldHelper" | "ready";
+
+/** One graphics card of the cloud PC. */
+export interface GpuInfo {
+  name: string;
+  memoryMB: number;
+  /** Null when the PC does not say. */
+  usedMB?: number | null;
+  busyPercent?: number | null;
+}
+
+/** One AI program on the cloud PC that the private link can carry. */
+export interface GpuProgram {
+  id: string;
+  name: string;
+  running: boolean;
+  /** Has a page of its own to open in the browser. */
+  web: boolean;
+  /** Model names for Ollama and LM Studio, otherwise empty. */
+  models: string[];
+  /** The address on this Mac, or null when the link could not carry it. */
+  address: string | null;
+  error: "portTaken" | null;
+}
+
+/** What the host reports about sharing the PC's graphics card with this Mac. */
+export interface GpuStatus {
+  on: boolean;
+  state: GpuState;
+  /** Something is moving through the shared connections now. */
+  busy: boolean;
+  gpus: GpuInfo[];
+  programs: GpuProgram[];
 }
 
 export type DownloadsPhase = "off" | "watching" | "waiting" | "ask" | "turningOff" | "blocked";
@@ -482,6 +557,8 @@ export interface VegaSettings {
   search: boolean;
   everyStep: boolean;
   remembers: boolean;
+  /** Sees changes on the PC by herself during a talk. An older app sends none: that counts as on. */
+  watchesLive?: boolean;
   /** "live": Google's live voice does it all. "both": long, hard jobs go to the assistant. */
   agent: VegaAgent;
   /** "click": a click on Go ahead in the bar. "voice": during live talk the owner's spoken yes is enough. */

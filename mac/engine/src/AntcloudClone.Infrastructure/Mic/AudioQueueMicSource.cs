@@ -161,6 +161,11 @@ public sealed class AudioQueueMicSource : IMicSource
     public MicFault Record(Action<string> onOpened, Action<byte[]> onBlock, CancellationToken ct)
     {
         var permission = EnsurePermission(ct);
+        if (ct.IsCancellationRequested)
+        {
+            return MicFault.None;
+        }
+
         if (permission != MicFault.None)
         {
             return permission;
@@ -405,10 +410,6 @@ public sealed class AudioQueueMicSource : IMicSource
                 Marshal.Copy(info.AudioData, chunk, 0, chunk.Length);
                 state.AcceptAudio(chunk);
             }
-            else
-            {
-                state.Touch();
-            }
         }
         catch
         {
@@ -424,13 +425,9 @@ public sealed class AudioQueueMicSource : IMicSource
 
         try
         {
-            if (state is not null && !state.IsStopping)
+            if (state is not null && state.TryEnqueue(queue, buffer, out var status) && status != 0)
             {
-                var status = Native.AudioQueueEnqueueBuffer(queue, buffer, 0, IntPtr.Zero);
-                if (status != 0)
-                {
-                    state.Fail(AudioQueueFaults.FromStatus(status));
-                }
+                state.Fail(AudioQueueFaults.FromStatus(status));
             }
         }
         catch
@@ -458,6 +455,8 @@ public sealed class AudioQueueMicSource : IMicSource
     private sealed class RecordingState : IDisposable
     {
         private readonly object _gate = new();
+        // Its own lock: teardown must not stop the queue while an enqueue is in flight.
+        private readonly object _enqueueGate = new();
         private readonly Queue<byte[]> _blocks = new();
         private readonly BlockAssembler _assembler = new(MicGate.BlockBytes);
         private readonly AutoResetEvent _ready = new(false);
@@ -469,13 +468,32 @@ public sealed class AudioQueueMicSource : IMicSource
 
         public WaitHandle Ready => _ready;
 
-        public bool IsStopping => _stopping;
-
         public long LastDataTick => Volatile.Read(ref _lastDataTick);
 
         public int Failure => Volatile.Read(ref _failure);
 
-        public void MarkStopping() => _stopping = true;
+        public void MarkStopping()
+        {
+            lock (_enqueueGate)
+            {
+                _stopping = true;
+            }
+        }
+
+        public bool TryEnqueue(IntPtr queue, IntPtr buffer, out int status)
+        {
+            lock (_enqueueGate)
+            {
+                if (_stopping)
+                {
+                    status = AudioQueueFaults.NoError;
+                    return false;
+                }
+
+                status = Native.AudioQueueEnqueueBuffer(queue, buffer, 0, IntPtr.Zero);
+                return true;
+            }
+        }
 
         public void AcceptAudio(ReadOnlySpan<byte> data)
         {
@@ -489,8 +507,6 @@ public sealed class AudioQueueMicSource : IMicSource
 
             Volatile.Write(ref _lastDataTick, Environment.TickCount64);
         }
-
-        public void Touch() => Volatile.Write(ref _lastDataTick, Environment.TickCount64);
 
         public bool TryDequeue(out byte[] block)
         {

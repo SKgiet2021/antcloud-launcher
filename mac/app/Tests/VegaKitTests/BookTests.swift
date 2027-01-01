@@ -97,6 +97,34 @@ on: 10
     #expect(!Lookup.privateWords("windows 11 24h2 sound"))
 }
 
+@Test func wordFormsMeetWithoutJoiningDifferentWords() {
+    #expect(Book.tokens("saving") == Book.tokens("save"))
+    #expect(Book.tokens("moving") == Book.tokens("move"))
+    #expect(Book.tokens("typing") == Book.tokens("type"))
+    #expect(Book.tokens("saved") == Book.tokens("save"))
+    #expect(Book.tokens("making") == Book.tokens("make"))
+    #expect(Book.tokens("ending") == Book.tokens("end"))
+    #expect(Book.tokens("settings") == Book.tokens("setting"))
+    #expect(Book.tokens("mod") != Book.tokens("mode"))
+    #expect(Book.tokens("site") != Book.tokens("sits"))
+    #expect(Book.tokens("pan") != Book.tokens("pane"))
+    #expect(Book.tokens("note") != Book.tokens("not"))
+}
+
+@Test func openSteamSettingsFindsItsPage() {
+    let titles = Book.fitting("Open Steam settings", windows: 11).map(\.title)
+    #expect(titles.contains("Steam: open settings"))
+}
+
+@Test func aPhraseWithOneWordLeftCountsOnlyWholeAndInOrder() {
+    let page = Page(title: "Greyed button", words: ["greyed out"], systems: [10, 11], text: "Wait.")
+    #expect(Book.fitting("The button is greyed out", windows: 11, among: [page]).map(\.title) == ["Greyed button"])
+    #expect(Book.fitting("A greyed button", windows: 11, among: [page]).isEmpty)
+    #expect(Book.fitting("Out greyed button", windows: 11, among: [page]).isEmpty)
+    #expect(Book.fitting("How do I zoom in", windows: 11).map(\.title).contains("Zoom a web page"))
+    #expect(Book.fitting("How do I zoom", windows: 11).isEmpty)
+}
+
 // MARK: Pilot with a web look-up
 
 private let foundResult = Found(
@@ -418,6 +446,21 @@ func theBookOpensAtTheRightPage(task: String, title: String) {
         #expect(!Book.withoutHelper(page.text).contains("open_setting"), "\(page.title)")
         for name in page.text.matches(of: #/open_setting "([^"]+)"/#) {
             #expect((SettingsPage.listed + SettingsPage.only10 + SettingsPage.only11).contains(String(name.1)), "\(page.title): \(name.1)")
+        }
+    }
+}
+
+@Test func noPageStartsWithAKeyShortcut() {
+    let keyStarts = ["press ", "hold ", "ctrl", "alt+", "shift+", "escape", "esc ", "enter", "tab ", "space ",
+                     "backspace", "page up", "page down", "home and end", "arrow keys"]
+    for page in Book.all {
+        let first = page.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        #expect(!keyStarts.contains { first.hasPrefix($0) }, "\(page.title): \(first.prefix(40))")
+        for key in ["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"] {
+            #expect(!first.hasPrefix(key + " ") && !first.hasPrefix(key + "+"), "\(page.title)")
+        }
+        if let range = page.text.range(of: "If nothing on the screen does it:") {
+            #expect(range.lowerBound > page.text.startIndex, "\(page.title)")
         }
     }
 }

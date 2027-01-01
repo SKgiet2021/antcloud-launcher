@@ -1,4 +1,4 @@
-import { failureText } from "@/lib/nova/failureText";
+import { STOP_NOT_CONNECTED, STOP_NOT_SENT, failureText } from "@/lib/nova/failureText";
 import {
   CLIPBOARD_HOTKEY,
   READY_WINDOW_S,
@@ -79,6 +79,7 @@ import {
 
 export interface NovaController extends SessionController {
   readonly state: NovaState;
+  readonly sessionId?: string;
   readonly snapshot: SessionSnapshot;
   readonly plan: PlanSnapshot | null;
   /** "mock" | "host" — drives honest copy and demo-only UI gating. */
@@ -192,9 +193,13 @@ export class HostSessionController implements NovaController {
    *  the plan is only read at sign-in. Null while the plan is the newer of the two. */
   private timeLeft: number | null = null;
   private env: EnvironmentSnapshot = {};
+  private serverTimeAt?: number;
   private records: SessionRecord[] = [];
   private settingsValue: StreamSettings = defaultSettings();
   private settingsConfirmed: StreamSettings = defaultSettings();
+  /** False while the startup read could not reach the engine. */
+  private settingsRead = false;
+  private settingsReading: Promise<void> | null = null;
   private scheduleValue: ScheduleState = defaultSchedule();
   private settingsPending = new Map<
     keyof StreamSettings,
@@ -244,6 +249,8 @@ export class HostSessionController implements NovaController {
   /** A start the host has not answered yet. Asked twice, the host would run the second
    *  one after the first and call a PC that is still starting "ready". */
   private starting: Promise<void> | null = null;
+  private startId?: string;
+  sessionId?: string;
   /** The cooldown belongs to that start: it goes on by itself once the lost session is closed. */
   private startWaits = false;
   private keepAliveOptimistic: boolean | null = null;
@@ -317,12 +324,16 @@ export class HostSessionController implements NovaController {
       this.applyEnvironment(env);
       this.emit();
     });
+    const startupSettings = this.bridge.invoke<StreamSettings>(BridgeMethods.settingsGet).then(
+      (s) => ({ ok: true as const, s }),
+      () => ({ ok: false as const, s: null }),
+    );
     const [history, tail, diag, recording, savedSettings, savedSchedule, current] = await Promise.all([
       safe(this.bridge.invoke<SessionRecordWire[]>(BridgeMethods.historyList)),
       safe(this.bridge.invoke<LogLineWire[]>(BridgeMethods.logsTail)),
       safe(this.bridge.invoke<DiagnosticsReport>(BridgeMethods.diagnosticsGet)),
       safe(this.bridge.invoke<RecordingStatus>(BridgeMethods.recordingStatus)),
-      safe(this.bridge.invoke<StreamSettings>(BridgeMethods.settingsGet)),
+      startupSettings,
       safe(this.bridge.invoke<Partial<ScheduleState>>(BridgeMethods.scheduleGet)),
       safe(this.bridge.invoke<SessionCurrentWire>(BridgeMethods.sessionCurrent)),
     ]);
@@ -340,8 +351,9 @@ export class HostSessionController implements NovaController {
     // The host persists settings in NOVA\settings.json. Without this read the
     // UI starts from defaultSettings() every launch and only the fields the
     // user touches during that session are ever written back.
-    if (savedSettings && isStreamSettingsWire(savedSettings)) {
-      this.applyHostSettings(savedSettings, true);
+    if (savedSettings.ok) this.settingsRead = true;
+    if (savedSettings.s && isStreamSettingsWire(savedSettings.s)) {
+      this.applyHostSettings(savedSettings.s, true);
     }
     if (savedSchedule && !this.pushed.has(BridgeEvents.scheduleChanged)) {
       this.scheduleValue = toScheduleState(savedSchedule);
@@ -520,6 +532,7 @@ export class HostSessionController implements NovaController {
 
   private applyEnvironment(env: EnvironmentSnapshot): void {
     this.env = env;
+    this.serverTimeAt = Date.now();
     const m = env.machine ?? null;
     this.machineValue = {
       name: m?.name ?? "Unknown",
@@ -568,7 +581,6 @@ export class HostSessionController implements NovaController {
     if (next === "Ready") {
       this.readySecLeft = READY_WINDOW_S;
     }
-    this.startWaits = next === "Cooldown" && this.starting != null;
     if (next === "Cooldown") {
       const updated = parsedTimestamp(this.snap.updatedAt);
       this.cooldownUntil = (updated ?? Date.now()) + COOLDOWN_WINDOW_S * 1000;
@@ -659,49 +671,66 @@ export class HostSessionController implements NovaController {
   }
 
   start(options: { settings: StreamSettings; keepAlive: boolean }): Promise<void> {
-    this.starting ??= this.startOnce(options).finally(() => {
+    if (this.starting) return this.starting;
+    const run = this.startOnce(options).finally(() => {
+      // stop() lets go of this start; a newer start owns these fields then.
+      if (this.starting !== run) return;
       this.starting = null;
+      this.startId = undefined;
       this.startWaits = false;
+      if (this.snap.state === "Cooldown" && !this.snap.startWaits) this.sessionId = undefined;
       this.emit();
     });
-    return this.starting;
+    this.starting = run;
+    return run;
   }
 
   private async startOnce(options: { settings: StreamSettings; keepAlive: boolean }): Promise<void> {
-    this.settingsValue = options.settings;
+    const startId = `${Date.now()}-${Math.random()}`;
+    this.startId = startId;
+    const pending = this.settingsToSend(options.settings);
+    const settings = pending instanceof Promise ? await pending : pending;
+    if (this.startId !== startId) return;
+    this.settingsValue = settings;
     this.keepAliveOptimistic = options.keepAlive;
     this.latencyHistory = [];
     this.bitrateHistory = [];
     this.emit();
     try {
+      if (this.startId !== startId) return;
       await this.bridge.invoke<unknown>(BridgeMethods.sessionStart, {
-        settings: options.settings,
+        startId,
+        settings,
         keepAlive: options.keepAlive,
       });
     } catch (e) {
       this.keepAliveOptimistic = null;
-      await this.failFrom(e);
+      if (this.startId === startId) await this.failFrom(e);
     }
   }
 
   async connect(settings: StreamSettings): Promise<void> {
-    this.settingsValue = settings;
+    const pending = this.settingsToSend(settings);
+    const send = pending instanceof Promise ? await pending : pending;
+    this.settingsValue = send;
     this.latencyHistory = [];
     this.bitrateHistory = [];
     this.emit();
     try {
-      await this.bridge.invoke<unknown>(BridgeMethods.sessionConnect, { settings });
+      await this.bridge.invoke<unknown>(BridgeMethods.sessionConnect, { settings: send });
     } catch (e) {
       await this.failFrom(e, "The stream didn't open", "Your PC is still on.");
     }
   }
 
   async enableKeepAlive(settings: StreamSettings): Promise<void> {
-    this.settingsValue = settings;
+    const pending = this.settingsToSend(settings);
+    const send = pending instanceof Promise ? await pending : pending;
+    this.settingsValue = send;
     this.keepAliveOptimistic = true;
     this.emit();
     try {
-      await this.bridge.invoke<unknown>(BridgeMethods.sessionEnableKeepAlive, { settings });
+      await this.bridge.invoke<unknown>(BridgeMethods.sessionEnableKeepAlive, { settings: send });
     } catch (e) {
       this.keepAliveOptimistic = null;
       await this.failFrom(
@@ -717,7 +746,23 @@ export class HostSessionController implements NovaController {
   }
 
   async stop(): Promise<void> {
-    await this.bridge.invoke<unknown>(BridgeMethods.sessionStop);
+    const startId = this.startId;
+    if (this.starting) {
+      // Let go of the start that runs so the next start sends its own.
+      this.starting = null;
+      this.startWaits = false;
+      if (this.snap.state === "Cooldown" && !this.snap.startWaits) this.sessionId = undefined;
+      this.emit();
+    }
+    this.startId = undefined;
+    const result = await this.bridge.invoke<{ sent: boolean; cancelled: boolean } | null>(
+      BridgeMethods.sessionStop,
+      startId ? { startId } : undefined,
+    );
+    if (result?.sent === false && !result.cancelled) {
+      // A reconnect offer was never a live connection to this Mac.
+      throw new Error(this.snap.reconnectOffered === true ? STOP_NOT_CONNECTED : STOP_NOT_SENT);
+    }
   }
 
   async resolveLeave(keep: boolean): Promise<boolean> {
@@ -1021,6 +1066,10 @@ export class HostSessionController implements NovaController {
       const { change, settle } = step;
       let ok = false;
       try {
+        if (typeof change !== "string") {
+          const read = this.readHostSettings();
+          if (read) await read;
+        }
         ok =
           typeof change === "string"
             ? await this.sendPreset(change)
@@ -1153,6 +1202,36 @@ export class HostSessionController implements NovaController {
 
   /* ————————————————————————————— internals ————————————————————————————— */
 
+  /** Read the saved settings again when the startup read could not reach the engine. */
+  private readHostSettings(): Promise<void> | null {
+    if (this.settingsRead || this.bootstrapping) return null;
+    if (!this.settingsReading) {
+      this.settingsReading = this.bridge
+        .invoke<StreamSettings>(BridgeMethods.settingsGet)
+        .then(
+          (saved) => {
+            if (isStreamSettingsWire(saved)) {
+              this.applyHostSettings(saved, true);
+              this.settingsRead = true;
+              this.emit();
+            }
+          },
+          () => {},
+        )
+        .finally(() => {
+          this.settingsReading = null;
+        });
+    }
+    return this.settingsReading;
+  }
+
+  /** The retry merges saved values with the owner's pending changes. */
+  private settingsToSend(settings: StreamSettings): StreamSettings | Promise<StreamSettings> {
+    const read = this.readHostSettings();
+    if (!read) return settings;
+    return read.then(() => this.settingsRead ? { ...this.settingsValue } : settings);
+  }
+
   private applyHostSettings(patch: Partial<StreamSettings>, preservePending = false): void {
     const confirmed = { ...this.settingsConfirmed };
     const display = { ...this.settingsValue };
@@ -1248,6 +1327,16 @@ export class HostSessionController implements NovaController {
     }
     const left = next.timeLeftMinutes ?? null;
     if (left != null && left !== this.snap.timeLeftMinutes) this.timeLeft = left;
+    // A start or a reconnect offer may not have an onSince yet.
+    this.startWaits = next.state === "Cooldown" && this.startId != null;
+    if (this.startWaits || (next.state === "Cooldown" && next.startWaits)) {
+      this.sessionId = this.startId ?? (this.snap.startWaits ? this.sessionId : undefined)
+        ?? next.updatedAt ?? String(Date.now());
+    } else if (next.state === "Idle" || next.state === "LoggedOut" || next.state === "Cooldown") {
+      this.sessionId = undefined;
+    } else if (!this.sessionId || (next.onSince && this.snap.onSince && next.onSince !== this.snap.onSince)) {
+      this.sessionId = next.onSince ?? next.updatedAt ?? String(Date.now());
+    }
     this.snap = next;
     this.snapshotRevision++;
     const hostKeepAlive = next.keepAliveEnabled === true;
@@ -1420,12 +1509,13 @@ export class HostSessionController implements NovaController {
       holdIsSmall: this.snap.holdIsSmall === true,
       holdHasNoStream: this.snap.holdHasNoStream === true,
       miniStream: this.snap.miniStream === true,
-      error: this.snap.error ? mapHostError(this.snap.error) : null,
+      error: this.snap.error === "stopNotSent" ? "stopNotSent" : this.snap.error ? mapHostError(this.snap.error) : null,
       mayStillBeOn: this.wasOnBeforeError && !errorMeansPcIsOff(mapHostError(this.snap.error)),
       shutDown: this.shutDown,
       keepAlive,
       vmIp: this.snap.vmIp ?? null,
       onSince: this.snap.onSince,
+      startWaits: phase === "Starting" && this.snap.state === "Cooldown",
       queuePosition: this.snap.queuePosition ?? null,
       queueAttempt: this.snap.queueAttempt ?? null,
       queueNextAttemptAt: this.snap.queueNextAttemptAt ?? null,
@@ -1443,6 +1533,7 @@ export class HostSessionController implements NovaController {
       maintenanceShowOnApp: this.env.maintenanceShowOnApp ?? null,
       windowsTest: this.env.windowsTest ?? null,
       serverTime: this.env.serverTime ?? null,
+      serverTimeAt: this.serverTimeAt,
       bootStep,
       phaseSince: this.phaseEnteredAt,
       sessionSec,
@@ -1501,6 +1592,7 @@ export class HostSessionController implements NovaController {
     if (
       (!document.hidden && showsSeconds(next)) ||
       next.snapshot.state !== this.told.snapshot.state ||
+      next.night.isOpen !== this.told.night.isOpen ||
       minutesLeft(next) !== minutesLeft(this.told) ||
       ended(next) !== ended(this.told) ||
       minute(next) !== minute(this.told)
@@ -1607,7 +1699,6 @@ function isStreamSettingsWire(x: unknown): x is Partial<StreamSettings> {
     s.fps > 0
   );
 }
-
 
 function isSpeedTestResult(x: unknown): x is import("@/bridge/types").SpeedTestResult {
   if (!x || typeof x !== "object" || Array.isArray(x)) return false;
@@ -1722,6 +1813,7 @@ function toRecord(w: SessionRecordWire): SessionRecord {
     start: new Date(w?.start ?? Date.now()),
     minutes: w?.minutes ?? 0,
     held: w?.held ?? 0,
+    heldSpans: w?.heldSpans,
     ended: w?.ended ?? "you",
     kind: w?.kind ?? "stream",
     bytesDown: w?.bytesDown ?? 0,

@@ -4,27 +4,27 @@ extension Book {
     # Snap halves and quarters
     words: snap, split screen, side by side, left half, right half, half screen, half of the screen, quarter of the screen, corner of the screen, left side of the screen, right side of the screen, adha screen, side me karo
     on: 10, 11
-    If place_window is offered, use that. By mouse: drag the window by its title bar to the very left or right edge, at half the screen height, stay there until a pale preview of that half appears, then let go. To get a quarter, drag to a corner instead and drop on the preview. If Windows then offers other windows for the free space, press "escape". It worked when the window fills exactly that half or quarter, touching the screen edge.
+    Use place to put the window left, right, full, normal or minimize. By mouse: drag the window by its title bar to the left or right edge at half the screen height, stay until a pale preview of that half appears, then let go. For a quarter, drag to a corner and drop on the preview. If Windows offers other windows for the free space, click elsewhere. If nothing on the screen does it: press escape. It worked when the window fills that half or quarter, touching the screen edge.
 
     # Maximise a window and see that it is full
     words: maximize, maximise, full screen, fill the screen, whole screen, window bigger, bada karo, poori screen
     on: 10, 11
-    Double-click the title bar or click the square Maximize button at the top right, the middle button between dash and X. A maximized window fills the screen down to the taskbar and its top-right button becomes two overlapping squares, the Restore button. If it is already full, a click there makes it small again, so look first. F11 in a browser hides tabs and taskbar as true full screen, which is different.
+    Use place with full to maximise the window. Or double-click the title bar or click the square Maximize button at the top right, the middle button between dash and X. A maximized window fills the screen down to the taskbar and its top-right button becomes two overlapping squares, Restore. If it is already full, a click there makes it small again, so look first. If nothing on the screen does it: F11 in a browser hides tabs and taskbar as true full screen, which is different.
 
     # Minimise or close a window
     words: minimize, minimise, close window, close app, shut window, chhota karo
     on: 10, 11
-    Click the dash button at the top right to minimise; the window disappears but its icon stays on the taskbar. Hover that icon to see a small preview, and click it to bring the window back. To close, click the X button. Alt+F4 closes the window you clicked last; with no window active it opens the box "Shut Down Windows": press Esc there, never OK. If the app asks to save changes, choose Save or Don't Save before it closes.
+    Use close to close a window, or place with minimize to minimise. By mouse: click the dash at top right to minimise; it disappears but its icon stays on the taskbar. Hover that icon for a preview and click it to bring the window back. To close, click X. If the app asks to save, choose Save or Don't Save before it closes. If nothing on the screen does it: Alt+F4 closes the window you clicked last; with no window active it opens "Shut Down Windows": press Esc there, never OK.
 
     # Bring back a window that is off the screen
     words: off screen, lost window, move window, missing window, window gayab, screen se bahar
     on: 10, 11
-    Point at the window's taskbar icon, right-click the small preview that appears and click Move (Alt+Space also opens this menu, but may open Copilot instead). Then use the arrow keys to push the window back into view, and press Enter when it is visible; click the title bar if needed. If the window is maximized, choose Restore first. It worked when the whole title bar is on the screen and you can drag it.
+    Use place with full or normal to bring it back into view. If the window is maximized, choose Restore first. By mouse: point at the window's taskbar icon, right-click the small preview and click Move, then drag it back; click the title bar if needed. It worked when the whole title bar is on screen and you can drag it. If nothing on the screen does it: press Alt+Space (may open Copilot instead), use the arrow keys to push the window back, and press Enter when it is visible.
 
     # Switch between open windows
     words: switch window, switch to other window, alt tab, other window, window badlo
     on: 10, 11
-    Click the window's icon on the taskbar; if the app has several windows, small previews appear, click the right one. Pressing "alt+tab" once jumps to the window used just before. To see everything at once, click the Task View button on the taskbar and pick a window. It worked when that window is in front.
+    Use open with the window's name, or click the window's icon on the taskbar; if the app has several windows, small previews appear, click the right one. To see everything at once, click the Task View button on the taskbar and pick a window. It worked when that window is in front. If nothing on the screen does it: pressing "alt+tab" once jumps to the window used just before.
 
     # Virtual desktops
     words: virtual desktop, second desktop, multiple desktops, task view, new desktop
@@ -49,32 +49,32 @@ extension Book {
     # Start menu in Windows 10
     words: start menu, pin to start
     on: 10
-    Click the Start button at the left of the taskbar; it opens the Start menu. Every app stands in the list from A to Z, tiles are to the right of it; click one to open it. The quickest way is to type the app's name as soon as the menu is open and press Enter. Right-click an app and choose Pin to Start or Unpin from Start; right-click a tile to Resize or Unpin from Start. Use the search box beside Start to find apps and files by typing.
+    Use open to start an app by name, or click Start at the left of the taskbar; the Start menu opens. Every app stands in the list from A to Z, tiles are to the right of it; click one to open it. Right-click an app and choose Pin to Start or Unpin from Start; right-click a tile to Resize or Unpin from Start. Use the search box beside Start to find apps and files by typing. If nothing on the screen does it: type the app's name as soon as the menu is open and press Enter.
 
     # Start menu in Windows 11
     words: start menu, pin to start
     on: 11
-    Click the Start button on the taskbar, or press the Windows key alone. Type an app name in the Search box at the top. Scroll down to All for every app, shown as Category, Grid or List (older builds: the button All apps); click an app to open it. Right-click an app and choose Pin to Start, Unpin from Start, or Pin to taskbar. To remove a pinned app, right-click it and choose Unpin from Start.
+    Use open to start an app by name. Or click the Start button on the taskbar. Type an app name in the Search box at the top. Scroll to All for every app, shown as Category, Grid or List (older builds: All apps); click an app to open it. Right-click an app and choose Pin to Start, Unpin from Start, or Pin to taskbar. To remove a pinned app, right-click it and choose Unpin from Start. If nothing on the screen does it: press the Windows key alone.
 
     # Make a new folder or rename a file
     words: new folder, create folder, make folder, rename, rename file, naam badlo, naya folder
     on: 10, 11
-    Open File Explorer, open the place for the folder, and press Ctrl+Shift+N (or click Home > New folder; Windows 11: New > Folder at the top left). Type the name and press Enter. To rename an item, select it, press F2, type the new name and press Enter, or right-click it and choose Rename. Confirm the new name appears in the list; when renaming a file keep its ending such as .txt unless you mean to change it.
+    Open File Explorer, open the place for the folder, and click Home > New folder (Windows 11: New > Folder). Type the name and click elsewhere. To rename an item, use rename_file, or right-click it and choose Rename, type the new name and click elsewhere. Check the new name appears in the list; when renaming a file keep its ending such as .txt unless you change it. If nothing on the screen does it: press Ctrl+Shift+N for a new folder, or F2, type the new name and press Enter.
 
     # Copy or move files and folders
     words: copy file, move file, copy folder, move folder, cut paste, file into folder, files to folder, file shift karo
     on: 10, 11
-    Select the file or folder. Press Ctrl+C to copy or Ctrl+X to cut (move), or right-click and choose Copy or Cut. Open the destination folder and press Ctrl+V, or right-click empty space and choose Paste. For a move check the item is no longer in the old folder; for a copy check it is in both places.
+    Use move_file to move a file or folder to a folder. By mouse: right-click the item and choose Copy or Cut. Open the destination folder, right-click empty space and choose Paste. For a move check the item is no longer in the old folder; for a copy check it is in both places. If nothing on the screen does it: select the file or folder, press Ctrl+C to copy or Ctrl+X to cut, open the destination folder and press Ctrl+V.
 
     # Delete a file to the Recycle Bin and bring it back
     words: delete file, delete folder, recycle bin, restore file, undo delete, wapas lao
     on: 10, 11
-    Select the file or folder and press Delete, or right-click it and choose Delete; click Yes if asked. It moves to the Recycle Bin, not gone for good. To bring it back, double-click the Recycle Bin on the desktop, select the item and right-click > Restore (or use Restore all items). It returns to its old folder; check that folder. Items deleted from a USB drive or network folder may not be in the Recycle Bin.
+    Use delete_file to move a file or folder to the Recycle Bin; click Yes if asked. Or right-click it and choose Delete. It moves to the Recycle Bin, not gone for good. To bring it back, use open_bin for the Recycle Bin, select the item and right-click > Restore (or use Restore all items). It returns to its old folder; check it. Items deleted from a USB drive or network folder may not be in the Recycle Bin. If nothing on the screen does it: press Delete on the file or folder.
 
     # Search for files in File Explorer
     words: search file, find file, where is file, look for file, explorer search, file dhoondo
     on: 10, 11
-    Open File Explorer and go to the folder or drive to search, such as This PC for the whole computer. Click the search box at the top right (Windows 10) or top (Windows 11), type part of the name, and press Enter. On Windows 10 results appear only after Enter. Double-click one to open it, or right-click for Open file location. In Windows 11 you can click Search options to limit to documents or folders, or Clear search to start again.
+    Open File Explorer and go to the folder or drive to search, such as This PC for the whole computer. Click the search box at the top right (Windows 10) or top (Windows 11) and type part of the name. Double-click one to open it, or right-click for Open file location. In Windows 11 you can click Search options to limit to documents or folders, or Clear search to start again. If nothing on the screen does it: press Enter; on Windows 10 results appear only after Enter.
 
     # Zip and unzip files
     words: zip, unzip, compress file, extract file, extract zip, zip karo, extract karo
@@ -99,12 +99,12 @@ extension Book {
     # See file sizes and properties
     words: details view, file size, folder size, file properties, how big folder, how big file, file ki size
     on: 10, 11
-    Select View > Details to list items in columns with Size and Date modified. To see a folder's total size or more about an item, right-click it > Properties (or press Alt+Enter); the Properties box shows Type, Location, Size and dates. Click OK or Cancel to close. It worked when the Size column is readable and Properties opens for the item you chose.
+    Select View > Details to list items in columns with Size and Date modified. To see a folder's total size or more about an item, right-click it > Properties; the Properties box shows Type, Location, Size and dates. Click OK or Cancel to close. It worked when the Size column is readable and Properties opens for the item you chose. If nothing on the screen does it: press Alt+Enter for Properties.
 
     # Select several files at once
     words: select all file, select several, select multiple, ctrl click, shift click, sab select karo
     on: 10, 11
-    Click the first item, hold Ctrl and click each other item you want. To select a run, click the first item then hold Shift and click the last. To select everything in the folder press Ctrl+A. A drag box around items also selects them. Selected items are highlighted or get tick marks; click empty space to clear the selection.
+    Click the first item, or drag a box around the items to select them. Selected items are highlighted or get tick marks; click empty space to clear the selection. If nothing on the screen does it: hold Ctrl and click each other item you want, hold Shift and click the last for a run, or press Ctrl+A to select everything in the folder.
 
     # Check free disk space
     words: free space, disk space, storage left, space left, kitni jagah bachi
@@ -114,27 +114,27 @@ extension Book {
     # Select text with the mouse or keyboard
     words: select text, highlight text, select all text, select sentence, select paragraph
     on: 10, 11
-    Click where the selection should start, hold the left button and drag to the end. Double-click a word to select it, or triple-click to select a whole paragraph. Click the start, then hold Shift and click the end to select everything between. Press Ctrl+A to select all text in the field or document. The selected text gets a coloured highlight; click once to cancel it.
+    Click where the selection should start, hold the left button and drag to the end. Double-click a word to select it, or triple-click to select a whole paragraph. The selected text gets a coloured highlight; click once to cancel it. If nothing on the screen does it: click the start, hold Shift and click the end to select between, or press Ctrl+A to select all text in the field or document.
 
     # Copy, cut and paste text
     words: copy text, paste text, cut text, copy paste, copy sentence, copy paragraph
     on: 10, 11
-    Select the text, then press Ctrl+C to copy or Ctrl+X to cut, or right-click and choose Copy or Cut. Click where it should go and press Ctrl+V, or right-click and choose Paste. Use Ctrl+Shift+V to paste without formatting in many apps. It worked when the text appears at the cursor; the original stays for copy, or disappears for cut.
+    Select the text, then right-click and choose Copy or Cut. Click where it should go and right-click and choose Paste. It worked when the text appears at the cursor; the original stays for copy, or disappears for cut. If nothing on the screen does it: press Ctrl+C to copy, Ctrl+X to cut and Ctrl+V to paste, or Ctrl+Shift+V to paste without formatting in many apps.
 
     # Undo or redo an edit
     words: undo, redo, galti wapas
     on: 10, 11
-    Press Ctrl+Z to undo the last change; repeat to step further back. Press Ctrl+Y to redo an undone change, or Ctrl+Shift+Z in some apps. Many apps also have Undo and Redo arrows at the top left or under Edit. Check that the text or picture returns to the earlier look; undo again if you go too far.
+    Many apps have Undo and Redo arrows at the top left or under Edit; click them to undo or redo the last change. Check that the text or picture returns to the earlier look; undo again if you go too far. If nothing on the screen does it: press Ctrl+Z to undo the last change, repeat to step further back; press Ctrl+Y to redo, or Ctrl+Shift+Z in some apps.
 
     # Find text and replace it
     words: find and replace, replace word, replace text, replace all
     on: 10, 11
-    Press Ctrl+F, type the words to find and press Enter to jump to the next match; Esc closes the box. In Word or Notepad press Ctrl+H for Replace, type the Find what and Replace with text, then click Replace or Replace All. In Word, Home > Editing > Replace opens the same dialog. Check the match count or the changed text; Replace All can be undone with Ctrl+Z. Browsers only find, they do not replace page text.
+    In Word or Notepad click Home > Editing > Replace, or the Edit menu's Find and Replace, type the Find what and Replace with text, then click Replace or Replace All. Check the match count or the changed text. Browsers only find, they do not replace page text. If nothing on the screen does it: press Ctrl+F, type the words to find and press Enter to jump to the next match; Esc closes the box; Ctrl+H opens Replace and Ctrl+Z undoes Replace All.
 
     # Clipboard history
     words: clipboard history, copy history, copied before
     on: 10, 11
-    Use open_setting "clipboard", or Settings > System > Clipboard. Turn Clipboard history On; copied text, pictures and links are kept, up to 25 recent items. The panel listing them opens with a keyboard shortcut this remote cannot send, so use Ctrl+V for the newest item. To clear saved items, click Clear under Clear clipboard data. It worked when the toggle stays On and Ctrl+V pastes what you copied last.
+    Use open_setting "clipboard", or Settings > System > Clipboard. Turn Clipboard history On; copied text, pictures and links are kept, up to 25 recent items. To clear saved items, click Clear under Clear clipboard data. To paste copied items, right-click where they should go and choose Paste. It worked when the toggle stays On. If nothing on the screen does it: press Ctrl+V for the newest item; the panel listing all items opens with a keyboard shortcut this remote cannot send.
 
     # Insert an emoji or symbol
     words: emoji, smiley, special symbol, touch keyboard
@@ -144,42 +144,42 @@ extension Book {
     # Type a web address
     words: web address, address bar, open website, go to website, open site, website kholo
     on: 10, 11
-    Press Ctrl+L (or Alt+D) to put the cursor in the address bar at the top, or click the address bar directly. Type the web address such as example.com, or type words to search, then press Enter. The page loads and the address bar shows its address; a padlock or site icon on the left tells about the connection. If nothing changes, check the address for typos.
+    Use site to open a website by address or name. Or click the address bar at the top and type the web address such as example.com, or words to search. The page loads and the address bar shows its address; a padlock or site icon on the left tells about the connection. If nothing changes, check the address for typos. If nothing on the screen does it: press Ctrl+L (or Alt+D) to put the cursor in the address bar, then press Enter.
 
     # Tabs: open, switch, close and reopen
     words: new tab, close tab, reopen tab, closed tab, switch tab, browser tab, tab kholo, tab band karo
     on: 10, 11
-    Press Ctrl+T or click the plus button beside the last tab to open a new tab. Click a tab to switch to it; Ctrl+Tab and Ctrl+Shift+Tab cycle through them. Press Ctrl+W or click the tab's X to close it. Press Ctrl+Shift+T to reopen the last closed tab in Chrome, Edge or Brave while the browser is open. The new or restored tab appears in the tab strip and becomes active.
+    Click the plus button beside the last tab to open a new tab. Click a tab to switch to it, or click the tab's X to close it. The new or restored tab appears in the tab strip and becomes active. If nothing on the screen does it: press Ctrl+T for a new tab, Ctrl+Tab and Ctrl+Shift+Tab to cycle through tabs, Ctrl+W to close the tab, and Ctrl+Shift+T to reopen the last closed tab in Chrome, Edge or Brave while the browser is open.
 
     # Zoom a web page
     words: zoom page, page zoom, zoom website, page too small, zoom browser, zoom in, zoom out
     on: 10, 11
-    Press Ctrl and + to zoom in, Ctrl and - to zoom out, and Ctrl+0 to reset to 100 percent. Or click the menu at the top right (three dots; in Brave three lines) > Zoom and use plus or minus; the value shows the current zoom. Zoom remembers the level for that website. Confirm text and pictures get larger or smaller and the zoom percentage changes.
+    Click the menu at the top right (three dots; in Brave three lines) > Zoom and click plus or minus; the value shows the current zoom. Zoom remembers the level for that website. Confirm text and pictures get larger or smaller and the zoom percentage changes. If nothing on the screen does it: press Ctrl and + to zoom in, Ctrl and - to zoom out, and Ctrl+0 to reset to 100 percent.
 
     # Browser history and downloads
     words: browser history, download history, clear history, my downloads, past sites, downloads dikhao
     on: 10, 11
-    Press Ctrl+H to open History, or open the browser menu > History. Press Ctrl+J to open Downloads, or choose Downloads from the menu; Chrome, Edge and Brave use these keys. History lists visited pages by time; click one to reopen it. In Downloads click Show in folder to locate a saved file, or click the file name to open it. Confirm the expected page or file is listed.
+    Open the browser menu > History, or choose Downloads from the menu. History lists visited pages by time; click one to reopen it. In Downloads click Show in folder to locate a saved file, or click the file name to open it. Confirm the expected page or file is listed. If nothing on the screen does it: press Ctrl+H to open History and Ctrl+J to open Downloads in Chrome, Edge and Brave.
 
     # Bookmark or favourite a page
     words: bookmark, add to favorites, save page, bookmark karo
     on: 10, 11
-    Open the page and press Ctrl+D, or click the star icon in the address bar; in Edge the star is called Favorites. Choose the folder and name, then click Done (or Save). Press Ctrl+Shift+O to open the bookmark manager and check it is listed; in Edge Ctrl+Shift+O opens Favorites. Click a bookmark or favourite on the bar to open that page again. Confirm the star fills and the page is saved.
+    Open the page and click the star icon in the address bar; in Edge the star is called Favorites. Choose the folder and name, then click Done (or Save). Click a bookmark or favourite on the bar to open that page again. Confirm the star fills and the page is saved. If nothing on the screen does it: press Ctrl+D to bookmark the page, or Ctrl+Shift+O to open the bookmark manager and check it is listed (in Edge Favorites).
 
     # Find words on a web page
     words: find on page, search page, page me dhoondo
     on: 10, 11
-    Press Ctrl+F; a find box opens at the top right of the browser. Type the word or phrase; the page highlights matches and shows a count such as 1 of 5. Press Enter for the next match and Shift+Enter for the previous one. Press Esc to close the box. It worked when the page jumps to a highlighted match and the count matches what you expected.
+    Open the browser's menu and click its Find entry; a find box opens at the top right of the browser. Type the word or phrase; the page highlights matches and shows a count such as 1 of 5. Close the box with its X. It worked when the page jumps to a highlighted match and the count matches what you expected. If nothing on the screen does it: press Ctrl+F, Enter for the next match, Shift+Enter for the previous one, and Esc to close the box.
 
     # Open a private browsing window
     words: incognito, inprivate, private window, private browsing
     on: 10, 11
-    Press Ctrl+Shift+N in Chrome, Edge or Brave to open a private window for that browser. Or open the menu at the top right (three dots; in Brave three lines): choose New Incognito window in Chrome, New InPrivate window in Edge, or New Private window in Brave. The window is dark or marked Incognito, InPrivate or Private; close all its windows to end the session. Downloads and bookmarks you add there are still saved on the PC.
+    Open the menu at the top right (three dots; in Brave three lines): choose New Incognito window in Chrome, New InPrivate window in Edge, or New Private window in Brave. The window is dark or marked Incognito, InPrivate or Private; use close for each window to end the session. Downloads and bookmarks you add there are still saved on the PC. If nothing on the screen does it: press Ctrl+Shift+N in Chrome, Edge or Brave to open a private window for that browser.
 
     # Make a browser full screen
     words: browser full screen, video full screen, f11, hide toolbar, fullscreen
     on: 10, 11
-    Press F11 in Chrome, Edge or Brave to enter full screen; the tab strip and address bar disappear and only the page shows. Press F11 again to leave. A video in full screen is left with Esc. Confirm the page fills the monitor with no browser toolbar.
+    Click the menu at the top right and choose Full screen; the tab strip and address bar disappear and only the page shows. A video in full screen has its own leave full screen button. Confirm the page fills the monitor with no browser toolbar. If nothing on the screen does it: press F11 in Chrome, Edge or Brave to enter full screen and F11 again to leave; a video in full screen is left with Esc.
 
     # Chrome site settings for one page
     words: chrome site settings, camera permission website, microphone permission, block notifications, site settings
@@ -199,12 +199,12 @@ extension Book {
     # Change the volume in Windows 10
     words: volume, sound level, mute, awaaz kam karo, awaaz badhao
     on: 10
-    Click the speaker icon in the notification area at the bottom right; if it is hidden, click the small Up arrow first. Drag the slider left or right; the number beside it is the volume. Click the speaker sign left of the slider to mute, and again to unmute. For the volume of single apps right-click the speaker icon and choose Open Volume mixer. It worked when the number shows the level you wanted.
+    Use volume or mute to set the PC's sound. Or click the speaker icon in the notification area at the bottom right; if it is hidden, click the small Up arrow first. Drag the slider left or right; the number beside it is the volume. Click the speaker sign left of the slider to mute, and again to unmute. For the volume of single apps right-click the speaker icon and choose Open Volume mixer. It worked when the number shows the level you wanted.
 
     # Change the volume in Windows 11
     words: volume, sound level, mute, awaaz kam karo, awaaz badhao
     on: 11
-    Click the speaker, network or battery icon at the bottom right to open Quick Settings. Drag the volume slider left or right; the value changes as you drag. Click the speaker icon beside the slider to mute and click it again to unmute. Click the arrow beside the volume slider to choose another sound output. Confirm the slider shows the level you set and sound plays.
+    Use volume or mute to set the PC's sound. Or click the speaker, network or battery icon at the bottom right to open Quick Settings. Drag the volume slider left or right; the value changes as you drag. Click the speaker icon beside the slider to mute and click it again to unmute. Click the arrow beside the volume slider to choose another sound output. Confirm the slider shows the level you set and sound plays.
 
     # Choose where sound comes out
     words: output device, sound device, sound output, switch to headphones, switch to speakers, speaker select karo
@@ -344,12 +344,12 @@ extension Book {
     # Stop apps starting with Windows
     words: startup app, autostart, start with windows, starts by itself, boot speed, startup band karo
     on: 10, 11
-    Open Settings > Apps > Startup (open_setting "startupapps") and turn Off the switch for apps you do not need at sign-in. Or press Ctrl+Shift+Esc, open Task Manager's Startup apps (or Startup) tab (no tabs: click More details first), select the app and click Disable; right-click > Disable also works. High impact marks a heavy starter. Confirm the toggle or status becomes Off or Disabled; the change applies next sign-in.
+    Open Settings > Apps > Startup (open_setting "startupapps") and turn Off the switch for apps you do not need at sign-in. High impact marks a heavy starter. Confirm the toggle or status becomes Off or Disabled; the change applies next sign-in. If nothing on the screen does it: press Ctrl+Shift+Esc, open Task Manager's Startup apps (or Startup) tab (no tabs: click More details first), select the app and click Disable; right-click > Disable also works.
 
     # Open Task Manager and end a stuck app
     words: task manager, end task, frozen app, app band karo
     on: 10, 11
-    Press Ctrl+Shift+Esc to open Task Manager, or right-click Start > Task Manager. If it opens as a small list without tabs (Windows 10), click More details at the bottom first. On the Processes tab find the app; it may say Not responding. Select it and click End task at the top (Windows 11) or right-click > End task. Confirm Task Manager closes it and reopen the app; unsaved work in it is lost. Avoid ending Windows processes or System.
+    Right-click Start > Task Manager to open it. If it opens as a small list without tabs (Windows 10), click More details at the bottom first. On the Processes tab find the app; it may say Not responding. Select it and click End task at the top (Windows 11) or right-click > End task. Confirm Task Manager closes it and reopen the app; unsaved work in it is lost. Avoid ending Windows processes or System. If nothing on the screen does it: press Ctrl+Shift+Esc.
 
     # Change the date, time or time zone
     words: time zone, set time, set date, change time, change date, wrong time, set clock
@@ -364,7 +364,7 @@ extension Book {
     # Switch the keyboard layout
     words: keyboard layout, switch language, change keyboard, hindi typing, type in hindi, language badlo
     on: 10, 11
-    Click the input indicator at the right of the taskbar, such as ENG, and choose the language or keyboard layout you want. If the indicator is hidden, click the Up arrow, or turn it on. Windows 10: Taskbar settings > Turn system icons on or off > Input Indicator. Windows 11: Settings > Time & language > Typing > Advanced keyboard settings, untick Use the desktop language bar. Alt+Shift also cycles installed layouts. Confirm the indicator shows the chosen layout.
+    Click the input indicator at the right of the taskbar, such as ENG, and choose the language or layout you want. If it is hidden, click the Up arrow, or turn it on. Windows 10: Taskbar settings > Turn system icons on or off > Input Indicator. Windows 11: Settings > Time & language > Typing > Advanced keyboard settings, untick Use the desktop language bar. Confirm the indicator shows the chosen layout. If nothing on the screen does it: Alt+Shift cycles installed layouts.
 
     # Allow or block camera access
     words: camera permission, camera not working, privacy camera, camera band karo, camera chalu karo
@@ -379,7 +379,7 @@ extension Book {
     # Turn on Magnifier
     words: magnifier, magnify
     on: 10, 11
-    Use open_setting "easeofaccess-magnifier", or Settings > Accessibility > Magnifier (Windows 10: Ease of Access > Magnifier). Turn Magnifier On; the screen zooms and a small toolbar appears. Use plus and minus on the toolbar to zoom, and its Views menu or Ctrl+Alt+M to switch Full screen, Lens and Docked. Turn the Magnifier toggle Off to stop. Confirm the zoom and toolbar are gone.
+    Use open_setting "easeofaccess-magnifier", or Settings > Accessibility > Magnifier (Windows 10: Ease of Access > Magnifier). Turn Magnifier On; the screen zooms and a small toolbar appears. Use plus and minus on the toolbar to zoom, and its Views menu to switch Full screen, Lens and Docked. Turn the Magnifier toggle Off to stop. Confirm the zoom and toolbar are gone. If nothing on the screen does it: press Ctrl+Alt+M to switch Full screen, Lens and Docked.
 
     # Turn on high contrast colours
     words: high contrast, contrast themes, dark high contrast, aankhon ke liye, contrast on karo
@@ -454,7 +454,7 @@ extension Book {
     # Print a document or web page
     words: print, print karo, save as pdf, print to pdf
     on: 10, 11
-    Open what you want to print and press Ctrl+P, or choose Print from the app's File menu or the browser's menu at the top right (three dots; in Brave three lines). In the Print window pick the correct printer, set Copies and other options, and check the preview. Click Print. Confirm the printer shows a job and paper comes out; in the browser check print preview before printing.
+    Open what you want to print and choose Print from the app's File menu or the browser's menu at the top right (three dots; in Brave three lines). In the Print window pick the correct printer, set Copies and other options, and check the preview. Click Print. Confirm the printer shows a job and paper comes out; in the browser check print preview before printing. If nothing on the screen does it: press Ctrl+P.
 
     # Set the default printer
     words: default printer, choose printer, change printer
@@ -464,37 +464,37 @@ extension Book {
     # Word: start, open and save a document
     words: microsoft word, ms word, word document, word file, open docx, word kholo
     on: 10, 11
-    Open Microsoft Word from Start. On the start screen choose Blank document to create one, or click a recent file; File > Open opens another. Type in the page area, then click Save or press Ctrl+S; the first save asks for a location and File name, then click Save. For a new copy choose File > Save As and pick a new name or place. The word Saved stands beside the name at the top. With AutoSave On Word saves by itself, and a new file may go to OneDrive instead of the PC.
+    Open Word from Start. Choose Blank document to create one, or click a recent file; File > Open opens another. Type in the page area, then click Save; the first save asks for a location and File name, then click Save. For a new copy choose File > Save As and pick a new name or place. The word Saved stands beside the name at the top. With AutoSave On Word saves by itself, and a new file may go to OneDrive instead of the PC. If nothing on the screen does it: press Ctrl+S.
 
     # Word: change font, size and alignment
     words: word font, font size, make bold, make italic, underline, align text, center text, bullet, word format
     on: 10, 11
-    Select the text. On the Home tab use the Font dropdown and Font Size box to change type and size, and click Bold, Italic or Underline (Ctrl+B, Ctrl+I, Ctrl+U). In the Paragraph group click Bullets, Numbering, or an alignment button such as Align Left or Center. To change colour click the Font Color arrow. Confirm the selected text takes the new look.
+    Select the text. On the Home tab use the Font dropdown and Font Size box to change type and size, and click Bold, Italic or Underline. In the Paragraph group click Bullets, Numbering, or an alignment button such as Align Left or Center. To change colour click the Font Color arrow. Confirm the selected text takes the new look. If nothing on the screen does it: press Ctrl+B for bold, Ctrl+I for italic or Ctrl+U for underline.
 
     # Word: insert a table or picture
     words: word table, insert table, insert picture, add image, table banao
     on: 10, 11
-    Click where it should go. On the Insert tab choose Table and move over the grid to pick rows and columns, then click. For an image choose Insert > Pictures > This Device, pick the file and click Insert. Drag a picture's corner handles to resize it. Confirm the table's grid or the picture appears where the cursor was, and save with Ctrl+S.
+    Click where it should go. On the Insert tab choose Table and move over the grid to pick rows and columns, then click. For an image choose Insert > Pictures > This Device, pick the file and click Insert. Drag a picture's corner handles to resize it. Confirm the table's grid or the picture appears where the cursor was, then click Save. If nothing on the screen does it: press Ctrl+S to save.
 
     # Word: margins, orientation and print
     words: word margins, landscape, portrait, page layout, print word, margin badlo
     on: 10, 11
-    On the Layout tab click Margins and choose Normal or another preset. Click Orientation and pick Portrait or Landscape. To print or make a PDF press Ctrl+P or click File > Print, choose the printer or Microsoft Print to PDF, then click Print. File > Export > Create PDF/XPS also makes a PDF. Confirm the page preview changes and the print or PDF file appears.
+    On the Layout tab click Margins and choose Normal or another preset. Click Orientation and pick Portrait or Landscape. To print or make a PDF click File > Print, choose the printer or Microsoft Print to PDF, then click Print. File > Export > Create PDF/XPS also makes a PDF. Confirm the page preview changes and the print or PDF file appears. If nothing on the screen does it: press Ctrl+P to print.
 
     # Word: find, replace, spell check and comments
     words: spell check, word count, add comment, spelling mistake, spell check karo
     on: 10, 11
-    Press Ctrl+F to find, or Home > Editing > Replace (Ctrl+H) to replace text with Replace or Replace All. In Review click Spelling & Grammar (or Editor) or press F7 to check words; click Ignore or Change. Review > Word Count shows counts. To comment select text and click Review > New Comment, type, then click Post comment or press Ctrl+Enter: unposted it stays a draft. Confirm corrected words, counts and comment bubbles appear.
+    Click Home > Find, or Home > Editing > Replace, then Replace or Replace All. In Review click Spelling & Grammar (or Editor) to check words; click Ignore or Change. Review > Word Count shows counts. To comment select text and click Review > New Comment, type, then click Post comment: it stays a draft until posted. Check corrected words, counts and comments. If nothing on the screen does it: press Ctrl+F to find, Ctrl+H to replace, F7 to check words and Ctrl+Enter to post.
 
     # Excel: enter data and format cells
     words: excel, spreadsheet, fill color, bold cells, excel kholo
     on: 10, 11
-    Open Excel and choose Blank workbook. Click a cell, type a value and press Enter or Tab to move on. Select cells by dragging; on Home use Bold, Fill Color, Font Color, Borders, and alignment buttons. To insert rows or columns right-click a row or column heading and choose Insert. Confirm values land in the intended cells and colours or borders show.
+    Open Excel and choose Blank workbook. Click a cell, type a value and click the next cell to move on. Select cells by dragging; on Home use Bold, Fill Color, Font Color, Borders, and alignment buttons. To insert rows or columns right-click a row or column heading and choose Insert. Confirm values land in the intended cells and colours or borders show. If nothing on the screen does it: press Enter or Tab to move on.
 
     # Excel: add numbers with formulas and AutoSum
     words: excel formula, excel sum, excel add, excel total, autosum, sum column, average, formula lagao
     on: 10, 11
-    Click the cell where the total should go. On Home > Editing click AutoSum (or press Alt+=) and press Enter; Excel writes a SUM formula for nearby numbers. For your own formula type = such as =A1+B1 or =AVERAGE(B2:B9) and press Enter. Formulas start with = and show in the formula bar. Confirm the result updates when you change a number.
+    Click the cell where the total should go. On Home > Editing click AutoSum; Excel writes a SUM formula for nearby numbers. For your own formula type = such as =A1+B1 or =AVERAGE(B2:B9) in the cell. Formulas start with = and show in the formula bar. Confirm the result updates when you change a number. If nothing on the screen does it: press Alt+= for AutoSum and Enter after typing a formula.
 
     # Excel: currency, percent and column width
     words: currency format, percent format, number format, column width, wrap text, excel format
@@ -519,12 +519,12 @@ extension Book {
     # PowerPoint: start a slideshow file and add slides
     words: powerpoint, new slide, add slide, ppt banao, slide banao
     on: 10, 11
-    Open PowerPoint and choose File > New > Blank Presentation, or pick a theme and click Create. On the Home tab click the lower part of New Slide and choose a layout; press Ctrl+M to add a slide with the same layout. Click a title or text box and type. Click a slide thumbnail to move between slides, and click Design to choose a theme. Confirm new slides show in the left pane with your text.
+    Open PowerPoint and choose File > New > Blank Presentation, or pick a theme and click Create. On the Home tab click the lower part of New Slide and choose a layout. Click a title or text box and type. Click a slide thumbnail to move between slides, and click Design to choose a theme. Confirm new slides show in the left pane with your text. If nothing on the screen does it: press Ctrl+M to add a slide with the same layout.
 
     # PowerPoint: insert a picture or shape
     words: powerpoint picture, slide picture, picture slide, image slide, insert shape
     on: 10, 11
-    Open the slide where it should go. On the Insert tab click Pictures > This Device, choose the image and click Insert. For a shape click Insert > Shapes, pick one and drag on the slide to draw it. Drag corner handles to resize, and use the Format or Shape Format tab to change style or colour. Confirm the picture or shape sits on the chosen slide; save with Ctrl+S.
+    Open the slide where it should go. On the Insert tab click Pictures > This Device, choose the image and click Insert. For a shape click Insert > Shapes, pick one and drag on the slide to draw it. Drag corner handles to resize, and use the Format or Shape Format tab to change style or colour. Confirm the picture or shape sits on the chosen slide; save from File > Save. If nothing on the screen does it: press Ctrl+S to save.
 
     # PowerPoint: theme, transition and animation
     words: slide design, slide theme, transition, powerpoint animation, slide animation
@@ -534,27 +534,27 @@ extension Book {
     # PowerPoint: play the slideshow
     words: slideshow, present slides, start presentation, presentation play karo
     on: 10, 11
-    On the Slide Show tab click From Beginning, or press F5. To start at the slide you are on press Shift+F5 or click From Current Slide. Press N, Space or the Right arrow for the next slide, and P or the Left arrow to go back. Press Esc to end the show and return to editing. Confirm slides fill the screen and Esc brings the editor back.
+    On the Slide Show tab click From Beginning, or click From Current Slide to start at the slide you are on. Click the mouse to go to the next slide; right-click the slide and choose Next, Previous or End Show. Confirm slides fill the screen and the editor comes back. If nothing on the screen does it: press F5 to start, Shift+F5 from the current slide, N, Space or the Right arrow for the next slide, P or the Left arrow to go back, and Esc to end the show.
 
     # Notepad: write, find and save a note
     words: notepad, text file, write note, save txt, note banao
     on: 10, 11
-    Open Notepad from Start and type. Press Ctrl+F to find words; Esc closes Find. In Windows 11 click View > Word wrap; in Windows 10 click Format > Word Wrap. Press Ctrl+S, choose a folder and File name, then click Save (or File > Save As for a new copy). Confirm the title shows the file name and the text reopens unchanged.
+    Open Notepad from Start and type. To find words click Edit > Find, and close Find when done. In Windows 11 click View > Word wrap; in Windows 10 click Format > Word Wrap. Choose File > Save, choose a folder and File name, then click Save (or File > Save As for a new copy). Confirm the title shows the file name and the text reopens unchanged. If nothing on the screen does it: press Ctrl+F to find, Esc closes Find, and Ctrl+S saves.
 
     # Paint: draw, resize and save an image
     words: paint app, open paint, in paint, ms paint, resize image, resize picture, paint kholo
     on: 10, 11
-    Open Paint from Start. On the Home tab (Windows 11: right on the toolbar) pick Pencil, Brush, Fill with color, Shapes or Text, choose a colour, then draw on the canvas. Use Select to outline an area and click Crop, or click Resize, Rotate or Flip to change the image. Click the disk Save icon or press Ctrl+S; for a new file use File > Save as and choose PNG or JPEG. Confirm the saved picture opens with your changes.
+    Open Paint from Start. On the Home tab (Windows 11: right on the toolbar) pick Pencil, Brush, Fill with color, Shapes or Text, choose a colour, then draw on the canvas. Use Select to outline an area and click Crop, or click Resize, Rotate or Flip to change the image. Click the disk Save icon; for a new file use File > Save as and choose PNG or JPEG. Confirm the saved picture opens with your changes. If nothing on the screen does it: press Ctrl+S to save.
 
     # Calculator: do sums and change mode
     words: calculator, calculator kholo
     on: 10, 11
-    Open Calculator from Start. Type with the number keys or click the on-screen keys, then press Enter or = for the result; use C to clear and Backspace to delete a digit. Click the Open navigation button (three lines) to switch modes such as Standard, Scientific, Programmer or Converter. Click History to see earlier sums, or use MC, MR, M+ and M- for memory. Confirm the chosen mode name and result show on screen.
+    Open Calculator from Start. Click the on-screen keys, then click = for the result; click C to clear and backspace to delete a digit. Click the Open navigation button (three lines) to switch modes such as Standard, Scientific, Programmer or Converter. Click History to see earlier sums, or click MC, MR, M+ and M- for memory. Confirm the chosen mode name and result show on screen. If nothing on the screen does it: type with the number keys and press Enter for the result.
 
     # Photos: view, crop, rotate and save a picture
     words: photos app, crop photo, crop picture, rotate photo, rotate picture, photos kholo
     on: 10, 11
-    Double-click an image file to open it in Photos, or search Photos in Start and pick the file. Use the zoom slider or Ctrl+plus and Ctrl+minus to zoom, and click Slideshow to play them. Click Edit, choose Crop & rotate or Crop, drag the frame or use rotate and flip controls, then click Save or Save a copy. Confirm the saved image shows the change; a copy keeps the original.
+    Double-click an image file to open it in Photos, or search Photos in Start and pick the file. Use the zoom slider to zoom, and click Slideshow to play them. Click Edit, choose Crop & rotate or Crop, drag the frame or use rotate and flip controls, then click Save or Save a copy. Confirm the saved image shows the change; a copy keeps the original. If nothing on the screen does it: press Ctrl+plus and Ctrl+minus to zoom.
 
     # Steam: open, find a game, install and play
     words: steam, install steam game, install game, game install karo
@@ -619,12 +619,12 @@ extension Book {
     # An app hangs or freezes
     words: not responding, app hangs, app frozen, app stuck, app atak gaya
     on: 10, 11
-    Wait a moment: a busy app may recover by itself, so do not click repeatedly. If it stays frozen or says Not responding, press Ctrl+Shift+Esc, select the app on Processes and click End task (or right-click > End task). Unsaved work in that app is lost. Reopen the app and save often. Confirm the window closes and a fresh window opens normally.
+    Wait a moment: a busy app may recover by itself, so do not click repeatedly. If it stays frozen or says Not responding, right-click Start > Task Manager, select the app on Processes and click End task (or right-click > End task). Unsaved work in that app is lost. Reopen the app and save often. Confirm the window closes and a fresh window opens normally. If nothing on the screen does it: press Ctrl+Shift+Esc to open Task Manager.
 
     # The PC is running slow
     words: slow pc, pc slow, computer slow, running slow, so slow, pc slow hai
     on: 10, 11
-    Press Ctrl+Shift+Esc (a small list without tabs: click More details) and look at Processes; click the heading CPU, Memory or Disk to sort by it. Tell the owner which apps use the most and end one only if they want that. Never end a process you do not know. On the Startup tab apps can be stopped from starting with Windows. It worked when the numbers at the top of the columns fall.
+    Right-click Start > Task Manager (a small list without tabs: click More details) and look at Processes; click the heading CPU, Memory or Disk to sort by it. Tell the owner which apps use the most and end one only if they want that. Never end a process you do not know. On the Startup tab apps can be stopped from starting with Windows. It worked when the numbers at the top of the columns fall. If nothing on the screen does it: press Ctrl+Shift+Esc to open Task Manager.
 
     # The disk is full or low on space
     words: disk full, low disk, storage full, disk space, uses space, disk bhar gaya
@@ -649,102 +649,102 @@ extension Book {
     # Run a command or open a system folder by name
     words: run dialog, run box, appdata, startup folder, temp folder, control panel
     on: 10, 11
-    Right-click Start > Run, or click the empty part of File Explorer's address bar. Type a name and press Enter: control for the old Control Panel, %appdata% or %localappdata% for app data, %temp% for temporary files, shell:startup for the folder of programs that start with Windows, dxdiag for graphics facts, msinfo32 for system facts.
+    Right-click Start > Run, type a name and click OK: control for the old Control Panel, %appdata% or %localappdata% for app data, %temp% for temporary files, shell:startup for the folder of programs that start with Windows, dxdiag for graphics facts, msinfo32 for system facts. Or click the empty part of File Explorer's address bar, type the name and click the Go arrow. If nothing on the screen does it: press Enter.
 
     # See what hardware the PC has
     words: which graphics card, which gpu, how much ram, which processor, which cpu, pc specs, system info
     on: 10, 11
-    open_setting "about" shows processor, memory and the Windows version. For the graphics card press Ctrl+Shift+Esc (a small list without tabs: click More details), open the Performance tab and click GPU: the name stands at the top right, its memory below. The same tab shows how much of the processor, memory and disk is in use right now.
+    open_setting "about" shows processor, memory and the Windows version. For the graphics card right-click Start > Task Manager (a small list without tabs: click More details), open the Performance tab and click GPU: the name stands at the top right, its memory below. The same tab shows how much of the processor, memory and disk is in use right now. If nothing on the screen does it: press Ctrl+Shift+Esc to open Task Manager.
 
     # Work with a file dialog
     words: save dialog, open dialog, file dialog, save in folder, upload file, choose file
     on: 10, 11
-    In a Save or Open window the quickest way is the File name box: type the full path, such as C:\Users\Public\Documents\note.txt, and press Enter. A folder path alone opens that folder. The list on the left has Desktop, Documents and Downloads. If a file is missing in the list, look at the file type box beside or below File name: choose All files.
+    In a Save or Open window click the File name box and type the full path, such as C:\Users\Public\Documents\note.txt, then click Save or Open. A folder path alone opens that folder. The list on the left has Desktop, Documents and Downloads. If a file is missing in the list, look at the file type box beside or below File name: choose All files. If nothing on the screen does it: press Enter after the path.
 
     # Move through File Explorer quickly
     words: folder up, go back folder, large icons, preview pane, explorer view
     on: 10, 11
-    Alt+Up goes one folder up, Alt+Left back. F5 loads the list again. Typing the first letters of a name jumps to it. Ctrl+Shift+2 shows large icons, Ctrl+Shift+6 the list with details. Alt+P shows or hides a preview of the chosen file. Ctrl+N opens a second window of the same folder, useful for dragging files.
+    Click Up or Back at the address bar to go a folder up or back, and Refresh to load the list again. View tab: Large icons or Details, and Preview pane. Right-click a folder's taskbar icon and click Open new window. If nothing on the screen does it: Alt+Up one folder up, Alt+Left back, F5 reload, Alt+P preview, Ctrl+N a second window, Ctrl+Shift+2 large icons, Ctrl+Shift+6 details; typing a name's first letters jumps to it.
 
     # Rename many files in a row
     words: rename all, rename several, rename many, rename multiple
     on: 10, 11
-    To give each file its own name: click the first, press F2, type the name and press Tab instead of Enter; the next file is ready to be renamed. To give all the same name with numbers: select them all, press F2, type the name and press Enter; Windows makes name (1), name (2) and so on. Ctrl+Z takes it back.
+    Use rename_file for each file. To give all the same name with numbers, select them all, right-click one, choose Rename and type the name; click empty space. If nothing on the screen does it: press F2, type the name and press Tab instead of Enter, so the next file is ready; press Enter instead makes name (1), name (2) and so on; Ctrl+Z takes it back.
 
     # Copy the path of a file or folder
     words: file path, copy path, folder path, full path
     on: 10, 11
-    Hold Shift and right-click the file, then choose Copy as path; on Windows 11 it stands in the normal right-click menu too. The path is then ready for Ctrl+V, in quotation marks. For a folder that is open, click the empty part of the address bar at the top: the whole path appears selected and Ctrl+C copies it.
+    On Windows 11 right-click the file and choose Copy as path; the path is then ready to paste, in quotation marks. For a folder that is open, click the empty part of the address bar at the top: the whole path appears selected, then right-click and choose Copy. If nothing on the screen does it: on Windows 10 hold Shift and right-click the file and choose Copy as path; Ctrl+C copies the selected address and Ctrl+V pastes the path.
 
-    # Fill in a form with the keyboard
+    # Fill in a form with fill, pick and tick
     words: fill form, fill in, registration form, text field, dropdown, drop-down
     on: 10, 11
-    Click the first field and type, then press Tab for the next field; Shift+Tab goes back. Space ticks a box or presses the marked button. In a drop-down list type the first letters of the entry, or use the arrow keys, then Enter. Look at the filled form before sending it: a list or a date field may have changed what was typed.
+    Click the first field and use fill to replace its whole content with exactly the words; use pick to choose an entry in a drop-down or list; use tick for a check box, switch or radio button, on or off. Look at the filled form before sending it: a list or a date field may have changed what was typed. If nothing on the screen does it: press Tab for the next field, Shift+Tab goes back, Space ticks a box, arrow keys pick from a list and Enter confirms.
 
     # Set a slider exactly
     words: slider, exact value, exactly percent
     on: 10, 11
-    Drag the slider near the value first. Then use the arrow keys while it is still selected: each press moves it one small step, Page Up and Page Down move it by more, Home and End go to the ends. The number beside it shows the value; some sliders show it only while they are being moved.
+    Use slide with the slider and a percent to set it. Or drag the slider near the value first. The number beside it shows the value; some sliders show it only while they are being moved. If nothing on the screen does it: use the arrow keys while it is still selected; each press moves it one small step, Page Up and Page Down move it by more, Home and End go to the ends.
 
     # Browser addresses for hidden pages
     words: chrome settings, edge settings, brave settings, browser extension, browser setting, clear cache, clear cookies
     on: 10, 11
-    Type these in the address bar: chrome://settings, chrome://extensions, chrome://downloads, chrome://history. Edge uses edge:// and Brave brave:// instead of chrome://. Ctrl+Shift+Delete opens the window for clearing history, cookies and cache: ask the owner first, since it signs them out of websites. Ctrl+Shift+R loads a page fresh without clearing anything.
+    Open Settings, Extensions, Downloads or History from the browser's menu or its side menu. Edge and Brave have the same entries. Ask the owner before clearing history, cookies and cache, since it signs them out of websites. If nothing on the screen does it: type chrome://settings, chrome://extensions, chrome://downloads or chrome://history in the address bar (Edge uses edge://, Brave brave://); Ctrl+Shift+Delete opens the clear window, and Ctrl+Shift+R loads a page fresh.
 
     # Browser tricks with links and tabs
     words: open link new tab, link in new tab, move tab, duplicate tab, many tabs, mute tab, pin tab
     on: 10, 11
-    A middle click, or Ctrl and a click, opens a link in a new tab behind this one. Ctrl+1 to Ctrl+8 jump to that tab, Ctrl+9 to the last one. A right click on a tab offers Duplicate, Pin and Mute site. Dragging a tab out of the strip makes it a window of its own. Shift+Esc in Chrome shows which tab uses much memory.
+    A middle click on a link opens it in a new tab behind this one. A right click on a tab offers Duplicate, Pin and Mute site. Dragging a tab out of the strip makes it a window of its own. If nothing on the screen does it: Ctrl and a click opens a link in a new tab, Ctrl+1 to Ctrl+8 jump to that tab and Ctrl+9 to the last one; Shift+Esc in Chrome shows which tab uses much memory.
 
     # Get rid of pop-ups on a website
     words: cookie banner, cookie popup, popup, pop-up, close ad, overlay
     on: 10, 11
-    Press "escape" first. Otherwise look for a small X in a corner of the box, or words such as Not now, No thanks, Skip or Close. For cookies choose Reject all or Only necessary; it may hide behind Manage or Settings. Do not click the big coloured button without reading it: it often accepts or signs up.
+    Look for a small X in a corner of the box to click, or words such as Not now, No thanks, Skip or Close. For cookies choose Reject all or Only necessary; it may hide behind Manage or Settings. Do not click the big coloured button without reading it: it often accepts or signs up. If nothing on the screen does it: press "escape" first.
 
     # YouTube with the keyboard
     words: youtube, youtube video
     on: 10, 11
-    Click the video once, then: K plays or stops, J and L go 10 seconds back and on, F fills the screen, M mutes, C shows captions, 0 to 9 jump to that tenth of the video, Shift+N plays the next one, and > or < with Shift change the speed. The slash key goes to the search box. Quality is behind the gear at the bottom right. Skip appears on an ad after a few seconds.
+    Click the video once; use the player's play and pause, next, captions, speaker and full screen buttons. Quality is behind the gear at the bottom right. Skip appears on an ad after a few seconds. If nothing on the screen does it: K plays or stops, J and L go 10 seconds back and on, F fills the screen, M mutes, C shows captions, 0 to 9 jump to that tenth of the video, Shift+N plays the next one, > or < with Shift change the speed, and the slash key goes to the search box.
 
     # Video players
     words: vlc, media player, movie, subtitle
     on: 10, 11
-    In most players Space plays and stops, F or F11 fills the screen, Esc leaves it, the arrow keys jump. In VLC Shift+Left or Shift+Right jumps a few seconds, Alt with them 10 seconds, Ctrl a minute; F fills the screen, V changes the subtitles, B the sound track, Ctrl+Up and Ctrl+Down the volume, and + and - the speed. The controls hide after some seconds: move the mouse over the picture to bring them back.
+    Move the mouse over the picture to show the controls: click play or pause, the full screen button, the timeline, the volume slider and the subtitle or sound track menu. If nothing on the screen does it: Space plays and stops, F or F11 fills the screen, Esc leaves it, arrow keys jump; in VLC Shift+Left or Shift+Right jumps a few seconds, Alt with them 10 seconds, Ctrl a minute; V changes subtitles, B sound track, Ctrl+Up and Ctrl+Down volume, + and - speed.
 
     # Move and select in long texts and tables
     words: end of document, start of document, last row, long document, long list
     on: 10, 11
-    Ctrl+Home goes to the start, Ctrl+End to the end. With Shift the text in between is selected. Ctrl with the left or right arrow jumps word by word. In Excel Ctrl with an arrow jumps to the end of the filled cells, and Ctrl+Shift with an arrow selects up to there. The Name box left of the formula bar takes a cell such as B250 and jumps to it.
+    Drag the scroll bar to the start or end, and drag over text or cells to select them. If nothing on the screen does it: Ctrl+Home goes to the start, Ctrl+End to the end, Ctrl with the left or right arrow jumps word by word, Shift selects the text between; in Excel Ctrl with an arrow jumps to the end of the filled cells and Ctrl+Shift with an arrow selects up to there; the Name box left of the formula bar takes a cell such as B250 and jumps to it.
 
     # Excel tricks
     words: excel fill down, fill series, copy formula, excel date, delete duplicates, remove duplicates, excel cell
     on: 10, 11
-    Double-click the small square at the bottom right of a cell to fill its formula or series down beside the data. F2 edits a cell, F4 adds the $ signs in a formula, Ctrl+; writes today's date, Alt+Enter makes a new line in a cell. Ctrl+Shift+L switches the filter on. Data > Remove Duplicates removes double rows; Ctrl+Z takes it back.
+    Double-click the small square at the bottom right of a cell to fill its formula or series down beside the data. Data > Remove Duplicates removes double rows. Click a cell and edit in the formula bar. If nothing on the screen does it: F2 edits a cell, F4 adds the $ signs in a formula, Ctrl+; writes today's date, Alt+Enter makes a new line in a cell, Ctrl+Shift+L switches the filter on, and Ctrl+Z takes Remove Duplicates back.
 
     # Word and text tricks
     words: page break, change case, clear formatting, paste without formatting, capital letters
     on: 10, 11
-    In Word Ctrl+Enter starts a new page, Shift+F3 changes between small and capital letters, Ctrl+Space removes the formatting of the chosen text, Ctrl+1 and Ctrl+2 set the line spacing. Right-click where text goes and choose Keep text only to paste it without its old look. Ctrl+Shift+V does the same in browsers and newer Word.
+    Right-click where text goes and choose Keep text only to paste it without its old look. In Word, Layout > Breaks > Page starts a new page; on Home use Change Case, Clear All Formatting and the line spacing button. If nothing on the screen does it: in Word Ctrl+Enter starts a new page, Shift+F3 changes case, Ctrl+Space removes formatting, Ctrl+1 and Ctrl+2 set line spacing; Ctrl+Shift+V pastes without formatting in browsers and newer Word.
 
     # Steam tricks
     words: launch option, verify game files, game files, steam overlay, fps counter, game folder, screenshot folder steam
     on: 10, 11
-    In the Library right-click a game: Properties > General has the launch options, Installed Files has Verify integrity of game files (repairs a broken game) and Browse (opens its folder). Steam > Settings > In Game has the overlay and the Performance Monitor (frames per second). Shift+Tab opens the overlay inside a game.
+    In the Library right-click a game: Properties > General has the launch options, Installed Files has Verify integrity of game files (repairs a broken game) and Browse (opens its folder). Steam > Settings > In Game has the overlay and the Performance Monitor (frames per second). If nothing on the screen does it: Shift+Tab opens the overlay inside a game.
 
     # Leave a game or a full screen program
     words: quit game, exit game, close game, leave game
     on: 10, 11
-    Save first if the game does not do it by itself. Press Esc for the menu and choose Quit or Exit to desktop. If there is no menu, Alt+Tab leaves the game running behind another window, and Alt+F4 asks many games to close: click inside the game first. If the box "Shut Down Windows" appears instead, press Esc, never OK. A game that no longer reacts can be ended in Task Manager (Ctrl+Shift+Esc); progress since the last save is then lost.
+    Use close to close the game, or click it and choose Quit or Exit to desktop. Save first if the game doesn't. A game that stops reacting can be ended in Task Manager (right-click Start > Task Manager), losing progress since last save. If nothing on the screen does it: press Esc and choose Quit or Exit to desktop; with no menu Alt+Tab leaves it running, Alt+F4 asks many games to close, and Ctrl+Shift+Esc opens Task Manager. If "Shut Down Windows" appears, press Esc, never OK.
 
     # Discord basics
     words: discord
     on: 10, 11
-    Servers are the round pictures on the far left, channels the list beside them, friends and messages behind the Discord sign at the top. Ctrl+K jumps to any person, server or channel by name. The microphone and headphones signs at the bottom left mute; the gear beside them opens the settings, where Voice & Video chooses the devices. Enter sends a message at once, Shift+Enter makes a new line.
+    Servers are the round pictures on the far left, channels the list beside them, friends and messages behind the Discord sign at the top. The microphone and headphones signs at the bottom left mute; the gear beside them opens the settings, where Voice & Video chooses the devices. Click the send button to send. If nothing on the screen does it: Ctrl+K jumps to any person, server or channel by name, Enter sends a message at once and Shift+Enter makes a new line.
 
     # Spotify basics
     words: spotify, play song, play music, playlist
     on: 10, 11
-    Ctrl+K or a click on the search box finds songs. Double-click a song in a list to play it, or click the round green play button of an album or playlist. Space plays and stops; the next and previous buttons are in the bar at the bottom. A right click on a song offers Add to playlist and Add to queue. That bar also shows what is playing.
+    Click the search box and type to find songs. Double-click a song in a list to play it, or click the round green play and pause, next and previous buttons; they are in the bar at the bottom, which also shows what is playing. A right click on a song offers Add to playlist and Add to queue. If nothing on the screen does it: Ctrl+K jumps to the search box, and Space plays and stops.
 
     # Something can't be clicked or typed
     words: can't click, can't type, button gray, greyed out, nothing happens
@@ -754,7 +754,7 @@ extension Book {
     # Make desktop icons bigger, smaller or hide them
     words: desktop icons, icon size, hide icons, big icons, icons gayab, icon bada karo
     on: 10, 11
-    Right-click an empty part of the desktop and point at View. Choose Large icons, Medium icons or Small icons. For sizes in between, click an empty part of the desktop, hold Ctrl and turn the mouse wheel. If all icons are gone, click View > Show desktop icons so that it has a tick; the same click hides them again. Nothing is deleted when they are hidden. It worked when the icons have the new size or are back.
+    Right-click an empty part of the desktop, point at View and choose Large icons, Medium icons or Small icons. If all icons are gone, click View > Show desktop icons so that it has a tick; the same click hides them again. Nothing is deleted when they are hidden. It worked when the icons have the new size or are back. If nothing on the screen does it: hold Ctrl and turn the mouse wheel on the desktop for sizes in between.
 
     # Put This PC and other system icons on the desktop
     words: this pc icon, my computer icon, recycle bin missing, recycle bin icon, my computer desktop par
@@ -789,7 +789,7 @@ extension Book {
     # Tricks with taskbar icons
     words: second window, open another window, new window of same app, switch windows same app, dusri window
     on: 10, 11
-    Hold Shift and click a taskbar icon to open a second window of the same app. If one icon stands for several windows, hold Ctrl and click it again and again to go through them one by one. Hold Shift and right-click the icon to get the window menu with Restore, Move, Size, Minimize, Maximize and Close; this also helps with a window that is off the screen. A plain right-click shows recent files of many apps.
+    Click a taskbar icon to open or switch to its window. A plain right-click shows recent files. If one icon stands for several windows, point at it and click the preview you want. If nothing on the screen does it: hold Shift and click a taskbar icon for a second window, hold Ctrl and click it again and again for its next windows, hold Shift and right-click it for the window menu (Restore, Move, Size, Minimize, Maximize, Close), which also helps a window that is off the screen.
 
     # Let the desktop background change by itself
     words: slideshow background, changing wallpaper, rotate wallpaper, next background, wallpaper apne aap badle
@@ -819,7 +819,7 @@ extension Book {
     # Find the mouse pointer with the Ctrl key
     words: find pointer, lost pointer, lost cursor, where is the mouse, mouse gayab, circle around mouse
     on: 10, 11
-    Use open_setting "mousetouchpad". Click Additional mouse options (Windows 11: Additional mouse settings). In the window Mouse Properties open the tab Pointer Options and tick Show location of pointer when I press the CTRL key, then click OK. From then on, pressing and letting go of Ctrl draws a circle around the pointer. The same tab can hide the pointer while typing or draw a trail behind it. Test it once with Ctrl.
+    Use open_setting "mousetouchpad". Click Additional mouse options (Windows 11: Additional mouse settings). In the window Mouse Properties open the tab Pointer Options and tick Show location of pointer when I press the CTRL key, then click OK. The same tab can hide the pointer while typing or draw a trail behind it. If nothing on the screen does it: from then on, pressing and letting go of Ctrl draws a circle around the pointer; test it once with Ctrl.
 
     # Open the on-screen keyboard
     words: on-screen keyboard, screen keyboard, virtual keyboard, keyboard broken, key not working, screen wala keyboard
@@ -834,12 +834,12 @@ extension Book {
     # Keep Calculator on top and convert units
     words: calculator on top, convert currency, convert units, kg to pounds, cm to inch, date calculation, dollar to rupee
     on: 10, 11
-    Open Calculator in the mode Standard and click the small icon Keep on top beside the word Standard, or press Alt+Up. The little window then stays in front of all others; Alt+Down brings it back. For converting click the button with three lines and choose Currency, Length, Volume, Temperature or another unit, pick the two units and type the number. Date calculation in the same menu counts the days between two dates.
+    Open Calculator in Standard and click the small Keep on top icon beside the word Standard. It then stays in front of all others; click the icon again to bring it back. For converting click the button with three lines and choose Currency, Length, Volume, Temperature or another unit, pick the two units and type the number. Date calculation in the same menu counts the days between two dates. If nothing on the screen does it: Alt+Up keeps it on top and Alt+Down brings it back.
 
     # Sticky Notes on the desktop
     words: sticky note, note on desktop, yellow note, quick note, desktop note, note chipkao
     on: 10, 11
-    Click Start, type Sticky Notes and open it. Signing in is not needed; the owner can skip it. Click the + icon or press Ctrl+N for a new note and type; it saves by itself. The three dots on a note change its colour or delete it. The notes list has a search box, and Ctrl+F searches too. Closing a note with X only hides it: double-click it in the list to bring it back. It worked when the note stands in the list.
+    Click Start, type Sticky Notes and open it. Signing in is not needed; the owner can skip it. Click the + icon for a new note and type; it saves by itself. The three dots on a note change its colour or delete it. The notes list has a search box. Closing a note with X only hides it: double-click it in the list to bring it back. It worked when the note stands in the list. If nothing on the screen does it: press Ctrl+N for a new note and Ctrl+F to search.
 
     # See what is waiting at the printer
     words: print queue, printer stuck, print job, printer not printing, print nahi ho raha
@@ -854,7 +854,7 @@ extension Book {
     # Make an app start with Windows
     words: add to startup, start automatically, open at startup, apne aap khule
     on: 10, 11
-    First look in Settings > Apps > Startup (open_setting "startupapps"): if the app is listed, turn it On. If not, right-click Start, choose Run, type shell:appsfolder and press Enter; a window shows all apps. Right-click Start > Run again, type shell:startup and press Enter. Drag the app from the first window into the second. To undo it, delete only the shortcut in the startup folder. It counts from the next sign-in.
+    First look in Settings > Apps > Startup (open_setting "startupapps"): if the app is listed, turn it On. If not, right-click Start > Run, type shell:appsfolder and click OK; repeat for shell:startup. Drag the app from the first window into the second. To undo it, delete only the shortcut in the startup folder. It counts from the next sign-in. If nothing on the screen does it: press Enter after typing.
 
     # Take a screenshot with a delay
     words: screenshot delay, screenshot of menu, screenshot timer, screenshot with countdown, delay snip
@@ -864,7 +864,7 @@ extension Book {
     # Copy text out of a picture in Windows 11
     words: text from picture, text from image, ocr text, copy text from screenshot, photo se text, extract text
     on: 11
-    Open Snipping Tool from Start, click New and drag over the text on the screen. In the Snipping Tool window click Text actions in the toolbar; the text it finds is marked. Click Copy all text, or select a part with the mouse and press Ctrl+C. Paste it with Ctrl+V into Notepad and compare it with the picture, since single letters and digits can be wrong. If Text actions is missing, Snipping Tool needs an update from Microsoft Store.
+    Open Snipping Tool from Start, click New and drag over the text. In the Snipping Tool window click Text actions in the toolbar; the text it finds is marked. Click Copy all text, or select a part with the mouse and click Copy. Paste it into Notepad by right-clicking and compare it with the picture, since single letters and digits can be wrong. If Text actions is missing, update Snipping Tool from Microsoft Store. If nothing on the screen does it: press Ctrl+C and Ctrl+V.
 
     # Pin a folder to Quick access
     words: quick access, pin folder, favourite folder, folder in left pane, folder pin karo
@@ -889,12 +889,12 @@ extension Book {
     # Tabs in File Explorer in Windows 11
     words: explorer tab, file explorer tabs, folder in new tab, two folders one window
     on: 11
-    In File Explorer press Ctrl+T or click the + beside the tab to open a new tab. Ctrl+W closes the tab in front; when it is the last one, the window closes too. To copy between two tabs, select the files, press Ctrl+C, click the other tab and press Ctrl+V. Windows 11 needs version 22H2 or newer for this, and Windows 10 has no tabs: use Ctrl+N for a second window there. It worked when both folders stand as tabs at the top.
+    In Explorer click + beside the tab for a new tab, and its X to close it; the last tab closes the window. To copy between tabs, select the files, right-click > Copy, then right-click the other tab > Paste. Windows 11 needs 22H2 or newer; Windows 10 has no tabs: right-click the folder's taskbar icon and click Open new window. Both folders show as tabs. If nothing on the screen does it: Ctrl+T opens a new tab, Ctrl+W closes it, Ctrl+C and Ctrl+V copy, Ctrl+N a second window.
 
     # Search files by date, size or kind
     words: find big files, find large files, search by date, find photos, files from today, badi file dhoondo
     on: 10, 11
-    Open the folder or drive in File Explorer, click the search box, type a filter and press Enter. Examples: kind:pics for pictures, kind:docs for documents, date:today, date:last week, ext:.pdf for one file type. Two filters with a space between them must both fit, such as kind:pics date:today. Capital OR and NOT also work, and quotation marks look for exact words. If nothing shows, check the spelling: there is no space after the colon.
+    Open the folder or drive in Explorer, click the search box and type a filter; results appear as you type. Examples: kind:pics for pictures, kind:docs for documents, date:today, date:last week, ext:.pdf for one file type. Two filters with a space must both fit, such as kind:pics date:today. Capital OR and NOT work, and quotation marks look for exact words. If nothing shows, check the spelling: there is no space after the colon. If nothing on the screen does it: press Enter.
 
     # Open a file with another program
     words: open file with, open in another app, always open with, wrong program opens, dusre app me kholo
@@ -904,12 +904,12 @@ extension Book {
     # Drag files with Ctrl or Alt
     words: drag file, drag and drop copy, copy by dragging, drag shortcut, file properties shortcut
     on: 10, 11
-    Dragging a file to another place on the same drive moves it. Hold Ctrl while letting go to copy it instead: a small plus shows at the pointer. Hold Alt while letting go to make only a shortcut. Alt+Enter opens the Properties of the chosen file, and Ctrl with the mouse wheel changes the size of the icons. If a file lands in the wrong place, press Ctrl+Z at once. Keep the mouse button down until the target folder is marked.
+    Use move_file to move a file to another folder. By mouse: dragging a file to another place on the same drive moves it. Keep the mouse button down until the target folder is marked. If nothing on the screen does it: hold Ctrl while letting go to copy (a plus shows at the pointer), hold Alt while letting go for a shortcut, Alt+Enter opens Properties, Ctrl with the wheel changes icon size, and Ctrl+Z undoes a wrong drop.
 
     # Chrome: group tabs and find an open tab
     words: tab group, group tabs, search tabs, too many tabs, find open tab, tabs group karo
     on: 10, 11
-    Right-click a tab and choose Add tab to group > New group, then type a name and pick a colour. Drag other tabs into the group. A click on the group's name folds it together or opens it again. To take a tab out, right-click it and choose Remove from group. Ctrl+Shift+A opens Tab Search: type a part of the page's name and press Enter to jump to that tab. It worked when the tabs stand together under one colour.
+    Right-click a tab and choose Add tab to group > New group, then type a name and pick a colour. Drag other tabs into the group. A click on the group's name folds it together or opens it again. To take a tab out, right-click it and choose Remove from group. It worked when the tabs stand together under one colour. If nothing on the screen does it: press Ctrl+Shift+A to open Tab Search, type a part of the page's name and press Enter to jump to that tab.
 
     # Chrome: watch a video in a small window
     words: picture in picture, small video window, video on top, floating video, video chhota window
@@ -924,7 +924,7 @@ extension Book {
     # Chrome: save a web page or a picture from it
     words: save web page, save image, save picture from website, download picture, photo save karo
     on: 10, 11
-    For a picture: right-click it and choose Save Image As, pick the folder and click Save. For the whole page: press Ctrl+S, or click the three dots > More Tools > Save Page As. If a right-click on a picture shows no Save Image As, the page puts something over it: click the picture first to open it large, then try again. Tell the owner the name and folder of the file. It worked when the file opens from there.
+    For a picture: right-click it and choose Save Image As, pick the folder and click Save. For the whole page: click the three dots > More Tools > Save Page As. If a right-click on a picture shows no Save Image As, the page puts something over it: click the picture first to open it large, then try again. Tell the owner the name and folder of the file. It worked when the file opens from there. If nothing on the screen does it: press Ctrl+S to save the page.
 
     # Chrome: home button and pages at start
     words: homepage, home button, startup page, open last tabs, continue where i left off, chrome start page
@@ -939,17 +939,17 @@ extension Book {
     # Chrome: put a website on the desktop
     words: website shortcut, website on desktop, website as app, site icon desktop, website ka shortcut
     on: 10, 11
-    Open the website. Click the three dots at the top right > Cast, save, and share > Create shortcut. Give it a name and click Create. An icon with the sign of the website appears on the desktop, and a double-click opens the page. To remove it, delete the icon; nothing else is lost. Do not choose Install page as app unless the owner wants that. It worked when the icon opens the right page.
+    Open the website. Click the three dots at the top right > Cast, save, and share > Create shortcut. Give it a name and click Create. An icon with the sign of the website appears on the desktop, and a double-click opens the page. To remove it, use delete_file on the icon; nothing else is lost. Do not choose Install page as app unless the owner wants that. It worked when the icon opens the right page.
 
     # Edge: reading mode and read aloud
     words: read aloud, edge reading mode, read page to me, page without ads, immersive reader, padh ke sunao
     on: 10, 11
-    In Edge open an article and press F9, or click the Reading mode icon in the address bar if it is there: only the text and its pictures remain. F9 again goes back. Ctrl+Shift+U or three dots > More tools > Read aloud starts reading aloud; a bar at the top has play, next paragraph and Voice options for voice and speed, and its X ends it. F9 does nothing on pages that are not an article, such as a shop or a start page.
+    In Edge open an article and click the Reading mode icon in the address bar if present: only the text and its pictures remain. Click it again to go back. Click the three dots > More tools > Read aloud; a bar at the top has play, next paragraph and Voice options for voice and speed, and its X ends it. If nothing on the screen does it: press F9 for Reading mode and F9 again to go back, or Ctrl+Shift+U for Read aloud; F9 does nothing on a shop or start page.
 
     # Edge: screenshot of a whole web page
     words: full page screenshot, long screenshot, scrolling screenshot, web capture, whole page picture, poora page screenshot
     on: 10, 11
-    In Edge open the page and press Ctrl+Shift+S, or right-click an empty part and choose Screenshot. Drag over one part of the page, or choose the full page for everything down to its end, even what is not on the screen. The picture then opens with tools to draw on it, copy it and save it. Scroll once to the end of a long page first, so that all its pictures are loaded. It worked when the saved picture shows the page to the bottom.
+    In Edge open the page and right-click an empty part and choose Screenshot. Drag over one part of the page, or choose the full page for everything down to its end, even what is not on the screen. The picture then opens with tools to draw on it, copy it and save it. Scroll once to the end of a long page first, so that all its pictures are loaded. It worked when the saved picture shows the page to the bottom. If nothing on the screen does it: press Ctrl+Shift+S.
 
     # YouTube: picture quality and speed
     words: youtube quality, blurry video, 1080p, 4k, youtube speed, faster video, slow video, video saaf karo
@@ -974,7 +974,7 @@ extension Book {
     # Steam: record gameplay and take screenshots
     words: steam recording, steam clip, record gameplay, game screenshot, steam screenshot, game record karo
     on: 10, 11
-    F12 in a game takes a screenshot; it needs the overlay, which is under Steam > Settings > In Game. For video open Steam > Settings > Game Recording and choose Record in Background or Record on Demand. View > Recordings & Screenshots in the main window shows all of them. There mark a part with Clip and choose Save/Share > Export Video File to get an mp4. Recording fills the drive, so watch the limit on the same settings page.
+    For video open Steam > Settings > Game Recording and choose Record in Background or Record on Demand. View > Recordings & Screenshots in the main window shows all of them. There mark a part with Clip and choose Save/Share > Export Video File to get an mp4. Recording fills the drive, so watch the limit on the same settings page. If nothing on the screen does it: F12 in a game takes a screenshot; it needs the overlay, which is under Steam > Settings > In Game.
 
     # Epic Games: repair a game that does not start
     words: epic verify, epic repair, epic game not starting, epic game crash, epic game thik karo
@@ -1004,7 +1004,7 @@ extension Book {
     # Discord: push to talk and background noise
     words: push to talk, discord mic, voice activity, discord noise, discord mic always on, input sensitivity
     on: 10, 11
-    Click the gear at the bottom left (User Settings) > Voice & Video. Under Input Mode choose Push to Talk so that the microphone is open only while a key is held, then click Edit Keybind and press the key wanted. Voice Activity opens it by itself when somebody speaks; Automatically determine input sensitivity sets the limit for noise. Pick a key that is not used in games or for typing. Test it with the green ring around the picture.
+    Click the gear at the bottom left (User Settings) > Voice & Video. Under Input Mode choose Voice Activity so the microphone opens by itself when somebody speaks, or Push to Talk so it opens only while a key is held; then click Edit Keybind. Automatically determine input sensitivity sets the limit for noise. Test it with the green ring around the picture. If nothing on the screen does it: press the key wanted for Push to Talk; pick a key not used in games or for typing.
 
     # Discord: share your screen
     words: discord screen share, go live, share screen, stream to friends, screen dikhao discord
@@ -1019,7 +1019,7 @@ extension Book {
     # Discord: bold text, spoilers and code
     words: discord bold, discord spoiler, discord format, strikethrough, discord code, quote message
     on: 10, 11
-    Put signs around the words while typing: **bold**, *slanted*, ~~crossed out~~, ||spoiler|| hides the words until somebody clicks, and one ` on each side shows code. At the beginning of a line > makes a quote, # a big heading and - a list, each followed by a space. Shift+Enter begins a new line without sending. Enter sends at once, so read the text first.
+    Click the message box and put signs around the words while typing: **bold**, *slanted*, ~~crossed out~~, ||spoiler|| hides the words until somebody clicks, and one ` on each side shows code. At the beginning of a line > makes a quote, # a big heading and - a list, each followed by a space. Read the text first, then click the send button. If nothing on the screen does it: Shift+Enter begins a new line without sending, and Enter sends at once.
 
     # OBS: record the screen or a game
     words: obs studio, obs record, record with obs, start recording, obs se record karo
@@ -1034,7 +1034,7 @@ extension Book {
     # OBS: move, resize and crop the picture
     words: obs source, obs fit screen, obs crop, obs layers, webcam in corner, obs black border
     on: 10, 11
-    Click a source in the list Sources: a red box appears around it in the preview. Drag inside to move it, drag a corner to resize it, and hold Alt while dragging an edge to crop. Ctrl+F fits it to the screen, Ctrl+S stretches it, Ctrl+D puts it in the middle and Ctrl+R resets it. What stands higher in the list lies on top, so drag the webcam above the game. The eye icon hides a source without deleting it.
+    Click a source in the list Sources: a red box appears around it in the preview. Drag inside to move it, drag a corner to resize it. What stands higher in the list lies on top, so drag the webcam above the game. The eye icon hides the source without deleting it. If nothing on the screen does it: hold Alt while dragging an edge to crop; Ctrl+F fits it to the screen, Ctrl+S stretches it, Ctrl+D puts it in the middle and Ctrl+R resets it.
 
     # OBS: sound is missing, too quiet or too loud
     words: obs no sound, obs audio, obs mic, obs too loud, obs volume, obs me awaaz nahi

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isWaiting, menuState } from "../src/components/nova/NativeCommands";
+import { appMenuState, isWaiting, menuState } from "../src/components/nova/NativeCommands";
 
 describe("menuState", () => {
   it("offers only a start while the PC is off", () => {
@@ -25,11 +25,36 @@ describe("menuState", () => {
     expect(isWaiting({ state: "Starting", queuePosition: null, startWaits: true })).toBe(true);
     expect(isWaiting({ state: "Starting", queuePosition: null })).toBe(false);
     expect(isWaiting({ state: "Booting", queuePosition: -1 })).toBe(false);
+    expect(isWaiting({ state: "Booting", queuePosition: 3 })).toBe(true);
+    expect(isWaiting({ state: "Booting", queuePosition: 0 })).toBe(false);
+    expect(isWaiting({ state: "Booting", queuePosition: null })).toBe(false);
     expect(menuState("Starting", "Idle", false, false, true)).toMatchObject({
       machineOn: false,
       waiting: true,
       canStart: false,
     });
+  });
+
+  it("counts a numbered place in line while the PC shows Booting as waiting, not on", () => {
+    const waiting = isWaiting({ state: "Booting", queuePosition: 3 });
+    const items = menuState("Booting", "Idle", false, false, waiting);
+    expect(items).toMatchObject({ machineOn: false, waiting: true, canStart: false });
+    expect(appMenuState(items, "s-1", false)).toMatchObject({ waiting: true, startWaits: true });
+
+    const booting = menuState("Booting", "Idle", false, false, isWaiting({ state: "Booting", queuePosition: null }));
+    expect(booting).toMatchObject({ machineOn: true, waiting: false, canStart: false });
+    expect(appMenuState(booting, "s-1", false).startWaits).toBe(false);
+  });
+
+  it("tells the app a start waits in line too, not only during the cooldown", () => {
+    const items = menuState("Starting", "Idle", false, false, true);
+    expect(appMenuState(items, "s-1", false)).toMatchObject({
+      sessionId: "s-1",
+      waiting: true,
+      startWaits: true,
+    });
+    expect(appMenuState(menuState("Idle", "Idle", false), "s-1", false).startWaits).toBe(false);
+    expect(appMenuState(menuState("Starting", "Idle", false), undefined, true).startWaits).toBe(true);
   });
 
   it("passes on the recording and hides a failed one", () => {

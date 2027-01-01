@@ -234,7 +234,7 @@ public final class Routines: Sendable {
 
     static func secret(_ text: String) -> Bool {
         let lower = folded(text)
-        let words = #"\b(pass\s*words?|pass[\s._-]*(codes?|phrases?)|passwd|pwd|pin[\s._-]*(codes?|numbers?)|pin\s*[:=#]?\s*[0-9]+|cvv2?|cvc|csc|card[\s._-]*(numbers?|no\.?|#)|credit[\s._-]*cards?|debit[\s._-]*cards?|(api|secret|private|access|licen[cs]e|product|serial|recovery|encryption|signing|ssh|gpg|auth)[\s._-]*keys?|key\s*[:=]|key\s+is|(verification|security|confirmation|one[\s-]*time|otp|2fa|mfa|backup|recovery|login|access|invite|gift|voucher|discount|promo)[\s._-]*codes?|code\s*[:=#]\s*[a-z0-9]{3,}|code\s+is\s+[a-z0-9]*[0-9][a-z0-9]*|code\s+[a-z0-9]*[0-9][a-z0-9]*|one[\s-]*time[\s-]*passcodes?|seed[\s-]*phrase|recovery[\s-]*(phrase|seed)|secret\s+question)\b"#
+        let words = #"\b(pass\s*words?|pass[\s._-]*(codes?|phrases?)|passwd|pwd|pin[\s._-]*(codes?|numbers?)|pin\s*[:=#]?\s*[0-9]+|cvv2?|cvc|csc|card[\s._-]*(numbers?|no\.?|#)|credit[\s._-]*cards?|debit[\s._-]*cards?|(api|secret|private|access|licen[cs]e|product|serial|recovery|encryption|signing|ssh|gpg|auth)[\s._-]*keys?|key\s*[:=]|key\s+is|(verification|security|confirmation|one[\s-]*time|otp|2fa|mfa|backup|recovery|login|access|invite|gift|voucher|discount|promo)[\s._-]*codes?|code\s*[:=#]\s*[a-z0-9]{3,}|code\s+is\s+[a-z0-9]*[0-9][a-z0-9]*|code\s+[a-z0-9]*[0-9][a-z0-9]*|one[\s-]*time[\s-]*passcodes?|seed[\s-]*phrase|recovery[\s-]*(phrase|seed)|secret\s+question|otp|totp|2fa|mfa|one[\s._-]*time|passcodes?)\b"#
         if lower.range(of: words, options: .regularExpression) != nil { return true }
         // Codes and card numbers.
         if lower.range(of: #"[0-9]{5,}"#, options: .regularExpression) != nil { return true }

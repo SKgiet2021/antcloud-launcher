@@ -20,9 +20,18 @@ import {
   rememberHelper,
 } from "@/lib/nova/helperInstall";
 import { useLinkStatus } from "@/lib/nova/useLinkStatus";
+import { useFromPc } from "@/lib/nova/useFromPc";
 import { BridgeMethods, isNovaBridge, type LinkStatus, type UpdateCheckResult } from "@/bridge/types";
 import { StreamShortcuts } from "../Shortcuts";
+import {
+  FILES_FROM_PC_LINE,
+  FILES_FROM_PC_TITLE,
+  HELPER_OLD_FROM_PC,
+  OPEN_FOLDER,
+  SKIPPED_FOLDERS,
+} from "../filesCopy";
 import { DesktopAlertsSettings } from "./DesktopAlertsSettings";
+import { GpuSettings } from "./GpuSettings";
 import { ScheduleSettings } from "./ScheduleSettings";
 import { VegaSettings } from "./VegaSettings";
 import {
@@ -51,6 +60,8 @@ const SECTIONS = [
   { id: "stream", label: "Stream" },
   { id: "vega", label: "Vega", macOnly: true },
   { id: "clipboard", label: "Clipboard" },
+  { id: "files", label: "Files", macOnly: true },
+  { id: "gpu", label: "PC graphics card", macOnly: true },
   { id: "helper", label: "PC helper", macOnly: true },
   { id: "capture", label: "Recording" },
   { id: "schedule", label: "Ready at a time" },
@@ -115,6 +126,8 @@ function SettingsScreenBody({ initialSection }: { initialSection: Section }) {
           {section === "stream" && <StreamPane />}
           {section === "vega" && mac && <VegaSettings />}
           {section === "clipboard" && <ClipboardPane />}
+          {section === "files" && mac && <FilesPane />}
+          {section === "gpu" && mac && <GpuSettings />}
           {section === "helper" && mac && <HelperPane />}
           {section === "capture" && <CapturePane />}
           {section === "schedule" && <ScheduleSettings />}
@@ -520,6 +533,44 @@ function signInProblem(status: LinkStatus | null, startingLong: boolean): string
     default:
       return "This part of Antcloud is not running yet. If this stays, quit Antcloud and open it again.";
   }
+}
+
+function FilesPane() {
+  const n = useNova();
+  const { status, show } = useFromPc();
+  const helperOld = status?.helper === "old";
+  const skipped = status?.skipped ?? 0;
+  return (
+    <>
+      <PaneHead title={FILES_FROM_PC_TITLE} />
+      <div className="set-group">
+        <div className="set-row">
+          <div className="set-row-txt">
+            <span>{FILES_FROM_PC_LINE}</span>
+            {helperOld && (
+              <span>
+                {HELPER_OLD_FROM_PC}{" "}
+                <Link className="set-link" to="/settings" state={{ section: "helper" }}>
+                  PC helper settings
+                </Link>
+              </span>
+            )}
+            {skipped > 0 && <span>{SKIPPED_FOLDERS}</span>}
+          </div>
+          <SwitchLike
+            checked={n.settings.filesFromPc !== false}
+            onChange={(v) => void nova.setSettings({ filesFromPc: v })}
+            label={FILES_FROM_PC_TITLE}
+          />
+        </div>
+        <div className="set-actions">
+          <Btn variant="quiet" className="btn-sm" onClick={() => void show()}>
+            {OPEN_FOLDER}
+          </Btn>
+        </div>
+      </div>
+    </>
+  );
 }
 
 function HelperPane() {

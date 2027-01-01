@@ -31,6 +31,7 @@ public enum Book {
     static func fitting(_ task: String, windows: Int?, most: Int = 3, among pages: [Page]) -> [Page] {
         guard most > 0, !pages.isEmpty else { return [] }
         let taskTokens = tokens(task)
+        let taskWords = plain(task)
         guard !taskTokens.isEmpty else { return [] }
         let taskSet = Set(taskTokens)
 
@@ -44,10 +45,16 @@ public enum Book {
         var scored: [(page: Page, score: Double, order: Int)] = []
         for (index, page) in pages.enumerated() {
             if let windows, windows == 10 || windows == 11, !page.systems.contains(windows) { continue }
-            // "off screen" without its "off" would fit every task with a screen, so such a phrase is left out.
+            // "off screen" without its "off" would fit every task with a screen, so a phrase that loses
+            // all but one word to the stop words counts only when it stands whole in the task.
             let phrases = page.words.compactMap { words -> [String]? in
                 let kept = tokens(words)
-                return kept.isEmpty || (kept.count == 1 && words.contains(" ")) ? nil : kept
+                guard !kept.isEmpty else { return nil }
+                if kept.count == 1 {
+                    let spoken = plain(words)
+                    if spoken.count > 1, !stands(spoken, in: taskWords) { return nil }
+                }
+                return kept
             }
             // One word in common says little. A page fits only when a whole phrase of its words is in the task, in any order.
             var score = 0.0
@@ -165,18 +172,27 @@ public enum Book {
 
     /// Lower case, no accents or punctuation, simple endings removed, stop words dropped.
     static func tokens(_ text: String) -> [String] {
+        plain(text).map { stem($0) }.filter { !$0.isEmpty && !stop.contains($0) }
+    }
+
+    /// Lower case, no accents or punctuation, nothing removed.
+    private static func plain(_ text: String) -> [String] {
         let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX")).lowercased()
-        return folded.split(whereSeparator: { !($0.isLetter || $0.isNumber) })
-            .map { stem(String($0)) }
-            .filter { !$0.isEmpty && !stop.contains($0) }
+        return folded.split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map(String.init)
     }
 
     private static func stem(_ word: String) -> String {
         var w = word
-        if w.count > 4, w.hasSuffix("ing") {
+        var chopped = false, doubled = false
+        if w.count > 5, w.hasSuffix("ings") {
+            w.removeLast(4)
+            chopped = true
+        } else if w.count > 4, w.hasSuffix("ing") {
             w.removeLast(3)
+            chopped = true
         } else if w.count > 3, w.hasSuffix("ed") {
             w.removeLast(2)
+            chopped = true
         } else if w.count > 3, w.hasSuffix("es") {
             let base = String(w.dropLast(2))
             if base.hasSuffix("s") || base.hasSuffix("x") || base.hasSuffix("z") || base.hasSuffix("ch") || base.hasSuffix("sh") {
@@ -188,8 +204,19 @@ public enum Book {
             w.removeLast()
         }
         // "snapping" is "snap", "renaming" is "rename".
-        if w.count < word.count, w.count > 3, let last = w.last, !"lsz".contains(last), w.dropLast().last == last { w.removeLast() }
+        if w.count < word.count, w.count > 3, let last = w.last, !"lsz".contains(last), w.dropLast().last == last {
+            w.removeLast()
+            doubled = true
+        }
         if w.count > 4, w.hasSuffix("e") { w.removeLast() }
+        // "saving" is "save", "typing" is "type": put back the silent e that -ing and -ed drop.
+        let vowels: Set<Character> = ["a", "e", "i", "o", "u", "y"]
+        if chopped, !doubled, let last = w.last, !vowels.contains(last), last != "x" {
+            let letters = Array(w)
+            let returns = letters.count == 2
+                || (letters.count == 3 && !vowels.contains(letters[0]) && vowels.contains(letters[1]))
+            if returns { w.append("e") }
+        }
         return w
     }
 }

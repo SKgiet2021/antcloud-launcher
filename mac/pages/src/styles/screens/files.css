@@ -37,6 +37,18 @@
   justify-content: space-between;
   gap: 12px;
 }
+.files-row-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.files-arrow {
+  flex: none;
+  font-size: 12px;
+  line-height: 19px;
+  color: var(--ink-3);
+}
 .files-row-txt {
   display: grid;
   gap: 4px;

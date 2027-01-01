@@ -1,10 +1,10 @@
 /** SHA-256 of mac/link/package/setup.ps1, filled in by release.sh next to it. The
  *  script checks the helper and this checks the script, so neither can be swapped. */
-export const SETUP_SHA256 = "92E7895EC628ADE52BE02E3AC6C98EB9F3E0AC7EAACFD5E386427D22761B5F05";
+export const SETUP_SHA256 = "FB5111FAC6D4562DE688B7F88D5ADB9A11940E723216417223E7ED8B7FEAF210";
 
 // The closing ";" keeps the line valid when it is typed twice in a row.
 const SETUP =
-  "$s=irm https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-1/setup.ps1;" +
+  "$s=irm https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-2/setup.ps1;" +
   "if((Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes(\"$s\")))).Hash" +
   ` -eq '${SETUP_SHA256}'){iex $s}else{'The setup file did not arrive as expected. Nothing was changed. ` +
   "Check the internet on this PC and try again. If that does not help, get the newest Antcloud.'};";

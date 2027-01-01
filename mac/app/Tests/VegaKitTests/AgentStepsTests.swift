@@ -164,7 +164,7 @@ private func mark(_ number: Int, _ kind: String = "button", _ name: String = "",
     let result = try await hand.perform(AgentStep(see: "the newest picture", point: 1, act: .click(mark: 7, double: false, right: false)))
     #expect(result.end == .did)
     #expect(!result.changed)
-    #expect(result.say == "Clicked 7, Save. Nothing has changed yet. The site may be slow: use wait and look before you press it again.")
+    #expect(result.say == "Clicked 7, Save. Nothing has changed yet. The site may be slow: use wait and look before you click it again.")
     #expect(pc.acts == ["click 0.25,0.45 left x1"])
 }
 
@@ -408,11 +408,30 @@ private func acted(_ point: Int, _ act: AgentDo, _ worked: AgentWorked = .unknow
     deskSend(desk, box, "f1", finish)
     try await until { box.sent.count == 3 }
     #expect(box.sent[2].result.hasPrefix("Not finished: the last step did not show the typed text on the screen."))
+    #expect(box.sent[2].result.contains("Point 1 (Type Test)") && box.sent[2].result.hasSuffix("Do not tell the owner it is done."))
     #expect(box.sent[2].picture == Data([9]))
     #expect(box.finishes.isEmpty && desk.job != nil)
     deskSend(desk, box, "f2", finish)
     try await until { box.sent.count == 4 }
-    #expect(box.finishes.count == 1 && desk.job == nil)
+    #expect(box.sent[3].result.hasPrefix("Not finished: the last step did not show the typed text on the screen."))
+    #expect(box.finishes.isEmpty && desk.job != nil)
+    deskSend(desk, box, "f3", finish)
+    try await until { box.sent.count == 5 }
+    #expect(box.sent[4].result.hasPrefix("Closed, but the app could not confirm: point 1 (Type Test)."))
+    #expect(box.finishes.count == 1 && box.finishes[0].done == false && desk.job == nil)
+}
+
+@Test @MainActor func aLostLineBreakKeepsThePointOpen() async throws {
+    let box = DeskBox(), desk = try await startDesk(box, todo: ["Type the months"])
+    box.actReply = { _ in
+        AgentReply(text: "Typed 86 characters. NOT RIGHT: the line break between \"January\" and \"February\" is missing. Put only that right.", jpeg: Data([9]))
+    }
+    deskSend(desk, box, "a", acted(1, .type("January\nFebruary", mark: nil, enter: false), .unknown))
+    try await until { box.sent.count == 2 }
+    deskSend(desk, box, "f1", AgentCall.finish(done: true, proof: "All months are there.", say: "Done.", checks: ["The months are typed"]))
+    try await until { box.sent.count == 3 }
+    #expect(box.sent[2].result.hasPrefix("Not finished: the last step typed the text with a line break missing."), "\(box.sent[2].result.prefix(120))")
+    #expect(box.finishes.isEmpty && desk.job != nil)
 }
 
 @Test @MainActor func finishDoneIsRefusedOnceAfterWorkedNo() async throws {
@@ -428,11 +447,17 @@ private func acted(_ point: Int, _ act: AgentDo, _ worked: AgentWorked = .unknow
     deskSend(desk, box, "f1", finish)
     try await until { box.sent.count == 4 }
     #expect(box.sent[3].result.hasPrefix("Not finished: the last step changed nothing on the screen."))
+    #expect(box.sent[3].result.contains("Point 1 (Type Test)") && box.sent[3].result.hasSuffix("Do not tell the owner it is done."))
     #expect(box.sent[3].picture == Data([6]))
     #expect(box.finishes.isEmpty && desk.job != nil)
     deskSend(desk, box, "f2", finish)
     try await until { box.sent.count == 5 }
-    #expect(box.finishes.count == 1 && desk.job == nil)
+    #expect(box.sent[4].result.hasPrefix("Not finished: the last step changed nothing on the screen."))
+    #expect(box.finishes.isEmpty && desk.job != nil)
+    deskSend(desk, box, "f3", finish)
+    try await until { box.sent.count == 6 }
+    #expect(box.sent[5].result.hasPrefix("Closed, but the app could not confirm: point 1 (Type Test)."))
+    #expect(box.finishes.count == 1 && box.finishes[0].done == false && desk.job == nil)
 }
 
 

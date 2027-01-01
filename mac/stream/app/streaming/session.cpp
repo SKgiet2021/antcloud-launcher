@@ -1,5 +1,6 @@
 // Antcloud fork modification: see MODIFICATIONS.md in the distributed source archive.
 #include "session.h"
+#include "backend/seconddisplay.h"
 #include "settings/streamingpreferences.h"
 #include "streaming/streamutils.h"
 #include "backend/richpresencemanager.h"
@@ -14,6 +15,7 @@
 #include <Limelight.h>
 #include <SDL.h>
 #ifdef Q_OS_DARWIN
+#include <ApplicationServices/ApplicationServices.h>
 #include <SDL_syswm.h>
 #endif
 #include "utils.h"
@@ -59,7 +61,9 @@
 #define SDL_CODE_LEAVE_STREAM 109
 #define SDL_CODE_SET_MINI 110
 #define SDL_CODE_SET_MOUSE_FREE 112
-#define SDL_CODE_VEGA_TASK 113
+#define SDL_CODE_VEGA_REPLY 113
+#define SDL_CODE_CONNECTION_STATUS 114
+#define SDL_CODE_VEGA_INPUT 115
 
 #define NOTE_DURATION_MS 2500
 
@@ -163,6 +167,9 @@ void Session::clStageFailed(int stage, int errorCode)
 
 void Session::clConnectionTerminated(int errorCode)
 {
+    // No input is retried once the connection has ended.
+    s_ActiveSession->m_ConnectionEnded = true;
+
     // Tell the launcher at once. It has about a minute to attach a new stream
     // before the PC turns itself off, so nothing may wait in front of this.
     switch (errorCode) {
@@ -280,21 +287,34 @@ void Session::clConnectionStatusUpdate(int connectionStatus)
 
     s_ActiveSession->m_ConnectionStatus = connectionStatus;
 
-    if (!s_ActiveSession->m_Preferences->connectionWarnings) {
+    // The renderer is replaced on the SDL thread. Queue each change in order.
+    SDL_Event event = {};
+    event.type = SDL_USEREVENT;
+    event.user.code = SDL_CODE_CONNECTION_STATUS;
+    event.user.windowID = s_ActiveSession->m_SessionId;
+    event.user.data1 = (void*)(uintptr_t)connectionStatus;
+    SDL_PushEvent(&event);
+}
+
+void Session::updateConnectionWarning(int connectionStatus)
+{
+    // A note may end between two queued status changes.
+    m_WarningStatus = connectionStatus;
+    if (!m_Preferences->connectionWarnings) {
         return;
     }
 
-    if (s_ActiveSession->m_MouseEmulationRefCount > 0) {
+    if (m_MouseEmulationRefCount > 0) {
         // Don't display the overlay if mouse emulation is already using it
         return;
     }
 
     // Once dismissed, connection quality is only shown in the stats overlay.
-    if (s_ActiveSession->m_ConnectionWarningDismissed) {
+    if (m_ConnectionWarningDismissed) {
         return;
     }
 
-    if (s_ActiveSession->m_NoteVisible) {
+    if (m_NoteVisible) {
         // The current state is shown when the note goes away
         return;
     }
@@ -302,10 +322,10 @@ void Session::clConnectionStatusUpdate(int connectionStatus)
     switch (connectionStatus)
     {
     case CONN_STATUS_POOR:
-        s_ActiveSession->showConnectionWarning();
+        showConnectionWarning();
         break;
     case CONN_STATUS_OKAY:
-        s_ActiveSession->m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
+        m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
         break;
     }
 }
@@ -380,7 +400,7 @@ void Session::hideNote()
     }
 
     if (m_Preferences->connectionWarnings && !m_ConnectionWarningDismissed &&
-            m_ConnectionStatus == CONN_STATUS_POOR) {
+            m_WarningStatus == CONN_STATUS_POOR) {
         showConnectionWarning();
     }
     else {
@@ -733,7 +753,8 @@ bool Session::populateDecoderProperties(SDL_Window* window)
 
 Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *preferences)
     : m_Preferences(preferences ? preferences : StreamingPreferences::get()),
-      m_IsFullScreen(m_Preferences->windowMode != StreamingPreferences::WM_WINDOWED || !WMUtils::isRunningDesktopEnvironment()),
+      m_IsFullScreen(SecondDisplay::isEnabled() ? false :
+                     (m_Preferences->windowMode != StreamingPreferences::WM_WINDOWED || !WMUtils::isRunningDesktopEnvironment())),
       m_Computer(computer),
       m_App(app),
       m_Window(nullptr),
@@ -780,17 +801,28 @@ bool Session::initialize()
         bool shouldUseFullScreenSpaces = true;
         SDL_DisplayMode desktopMode;
         SDL_Rect safeArea;
-        for (int displayIndex = 0; StreamUtils::getNativeDesktopMode(displayIndex, &desktopMode, &safeArea); displayIndex++) {
-            // Check if this display has a notch (safeArea != desktopMode)
-            if (desktopMode.h != safeArea.h || desktopMode.w != safeArea.w) {
-                // Check if we're trying to stream at the full native resolution (including notch)
-                if (m_Preferences->width == desktopMode.w && m_Preferences->height == desktopMode.h) {
-                    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                                "Overriding default fullscreen mode for native fullscreen resolution");
-                    shouldUseFullScreenSpaces = false;
+        // SDL video is not up yet. Match the Qt screen by its origin just as
+        // getWindowDimensions does, using the display list in getNativeDesktopMode.
+        int displayIndex = 0;
+        if (m_QtWindow != nullptr && m_QtWindow->screen() != nullptr) {
+            const QPoint origin = m_QtWindow->screen()->geometry().topLeft();
+            CGDirectDisplayID displays[16];
+            uint32_t count = 0;
+            CGGetActiveDisplayList(16, displays, &count);
+            for (uint32_t i = 0; i < count; i++) {
+                const CGPoint point = CGDisplayBounds(displays[i]).origin;
+                if (point.x == origin.x() && point.y == origin.y()) {
+                    displayIndex = static_cast<int>(i);
                     break;
                 }
             }
+        }
+        if (StreamUtils::getNativeDesktopMode(displayIndex, &desktopMode, &safeArea) &&
+            (desktopMode.h != safeArea.h || desktopMode.w != safeArea.w) &&
+            m_Preferences->width == desktopMode.w && m_Preferences->height == desktopMode.h) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Overriding default fullscreen mode for native fullscreen resolution");
+            shouldUseFullScreenSpaces = false;
         }
 
         // Using modesetting on modern versions of macOS is extremely unreliable
@@ -885,10 +917,12 @@ bool Session::initialize()
     }
 
     LiInitializeAudioCallbacks(&m_AudioCallbacks);
-    m_AudioCallbacks.init = arInit;
-    m_AudioCallbacks.cleanup = arCleanup;
-    m_AudioCallbacks.decodeAndPlaySample = arDecodeAndPlaySample;
-    m_AudioCallbacks.capabilities = getAudioRendererCapabilities(m_StreamConfig.audioConfiguration);
+    if (!SecondDisplay::isEnabled()) {
+        m_AudioCallbacks.init = arInit;
+        m_AudioCallbacks.cleanup = arCleanup;
+        m_AudioCallbacks.decodeAndPlaySample = arDecodeAndPlaySample;
+        m_AudioCallbacks.capabilities = getAudioRendererCapabilities(m_StreamConfig.audioConfiguration);
+    }
 
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                 "Audio channel count: %d",
@@ -1049,29 +1083,35 @@ bool Session::initialize()
         m_SupportedVideoFormats.deprioritizeByMask(~VIDEO_FORMAT_MASK_10BIT);
     }
 
-    switch (m_Preferences->windowMode)
-    {
-    default:
-    case StreamingPreferences::WM_FULLSCREEN_DESKTOP:
-        // Only use full-screen desktop mode if we're running a desktop environment
-        if (WMUtils::isRunningDesktopEnvironment()) {
-            m_FullScreenFlag = SDL_WINDOW_FULLSCREEN_DESKTOP;
+    if (SecondDisplay::isEnabled()) {
+        // The second display is always a window.
+        m_FullScreenFlag = 0;
+    }
+    else {
+        switch (m_Preferences->windowMode)
+        {
+        default:
+        case StreamingPreferences::WM_FULLSCREEN_DESKTOP:
+            // Only use full-screen desktop mode if we're running a desktop environment
+            if (WMUtils::isRunningDesktopEnvironment()) {
+                m_FullScreenFlag = SDL_WINDOW_FULLSCREEN_DESKTOP;
+                break;
+            }
+            // Fall-through
+        case StreamingPreferences::WM_FULLSCREEN:
+#ifdef Q_OS_DARWIN
+            if (qEnvironmentVariableIntValue("I_WANT_BUGGY_FULLSCREEN") == 0) {
+                // Don't use "real" fullscreen on macOS by default. See comments above.
+                m_FullScreenFlag = SDL_WINDOW_FULLSCREEN_DESKTOP;
+            }
+            else {
+                m_FullScreenFlag = SDL_WINDOW_FULLSCREEN;
+            }
+#else
+            m_FullScreenFlag = SDL_WINDOW_FULLSCREEN;
+#endif
             break;
         }
-        // Fall-through
-    case StreamingPreferences::WM_FULLSCREEN:
-#ifdef Q_OS_DARWIN
-        if (qEnvironmentVariableIntValue("I_WANT_BUGGY_FULLSCREEN") == 0) {
-            // Don't use "real" fullscreen on macOS by default. See comments above.
-            m_FullScreenFlag = SDL_WINDOW_FULLSCREEN_DESKTOP;
-        }
-        else {
-            m_FullScreenFlag = SDL_WINDOW_FULLSCREEN;
-        }
-#else
-        m_FullScreenFlag = SDL_WINDOW_FULLSCREEN;
-#endif
-        break;
     }
 
 #if !SDL_VERSION_ATLEAST(2, 0, 11)
@@ -1337,25 +1377,29 @@ bool Session::validateLaunch(SDL_Window* testWindow)
         }
     }
 
-    // Test if audio works at the specified audio configuration
-    bool audioTestPassed = testAudio(m_StreamConfig.audioConfiguration);
+    // The second display has no sound; no audio device is opened.
+    bool audioTestPassed = true;
+    if (!SecondDisplay::isEnabled()) {
+        // Test if audio works at the specified audio configuration
+        audioTestPassed = testAudio(m_StreamConfig.audioConfiguration);
 
-    // Gracefully degrade to stereo if surround sound doesn't work
-    if (!audioTestPassed && CHANNEL_COUNT_FROM_AUDIO_CONFIGURATION(m_StreamConfig.audioConfiguration) > 2) {
-        audioTestPassed = testAudio(AUDIO_CONFIGURATION_STEREO);
-        if (audioTestPassed) {
-            m_StreamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
-            emitLaunchWarning(tr("Your selected surround sound setting is not supported by the current audio device."));
+        // Gracefully degrade to stereo if surround sound doesn't work
+        if (!audioTestPassed && CHANNEL_COUNT_FROM_AUDIO_CONFIGURATION(m_StreamConfig.audioConfiguration) > 2) {
+            audioTestPassed = testAudio(AUDIO_CONFIGURATION_STEREO);
+            if (audioTestPassed) {
+                m_StreamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
+                emitLaunchWarning(tr("Your selected surround sound setting is not supported by the current audio device."));
+            }
+        }
+
+        // If nothing worked, warn the user that audio will not work
+        if (!audioTestPassed) {
+            emitLaunchWarning(tr("Failed to open audio device. Audio will be unavailable during this session."));
         }
     }
 
-    // If nothing worked, warn the user that audio will not work
-    if (!audioTestPassed) {
-        emitLaunchWarning(tr("Failed to open audio device. Audio will be unavailable during this session."));
-    }
-
     // Check for unmapped gamepads
-    if (!SdlInputHandler::getUnmappedGamepads().isEmpty()) {
+    if (!SecondDisplay::isEnabled() && !SdlInputHandler::getUnmappedGamepads().isEmpty()) {
         emitLaunchWarning(tr("An attached gamepad has no mapping and won't be usable. Visit the Antcloud help to resolve this."));
     }
 
@@ -1452,6 +1496,23 @@ private:
         // LiStartConnection() and LiStopConnection().
         SDL_assert(m_Session->m_VideoDecoder == nullptr);
 
+#ifdef Q_OS_DARWIN
+        // Give the sender time to drain off the event thread. A lost
+        // connection must still be able to shut down.
+        auto& held = m_Session->m_VegaAtShutdown;
+        Uint32 deadline = SDL_GetTicks() + 2000;
+        while (!m_Session->m_ConnectionLost && !SDL_TICKS_PASSED(SDL_GetTicks(), deadline)) {
+            const auto count = held.keys.size() + held.buttons.size();
+            if (held.release()) {
+                break;
+            }
+            if (held.keys.size() + held.buttons.size() < count) {
+                deadline = SDL_GetTicks() + 2000;
+            }
+            SDL_Delay(5);
+        }
+#endif
+
         // Finish cleanup of the connection state
         LiStopConnection();
 
@@ -1477,6 +1538,45 @@ private:
 void Session::getWindowDimensions(int& x, int& y,
                                   int& width, int& height)
 {
+    if (SecondDisplay::isEnabled()) {
+        // Windowed on a screen without the main stream, about 70% of it, in
+        // the picture's shape.
+        const float aspect = (m_StreamConfig.height > 0) ?
+                    (float)m_StreamConfig.width / (float)m_StreamConfig.height : 16.0f / 9.0f;
+        int targetDisplay = 0;
+#ifdef Q_OS_DARWIN
+        int targetX = 0, targetY = 0;
+        if (macSecondDisplayTargetDisplay(&targetX, &targetY)) {
+            for (int i = 0; i < SDL_GetNumVideoDisplays(); i++) {
+                SDL_Rect bounds;
+                if (SDL_GetDisplayBounds(i, &bounds) == 0 &&
+                        bounds.x == targetX && bounds.y == targetY) {
+                    targetDisplay = i;
+                    break;
+                }
+            }
+        }
+#endif
+        SDL_Rect usableBounds;
+        if (SDL_GetDisplayUsableBounds(targetDisplay, &usableBounds) == 0 &&
+                usableBounds.w > 0 && usableBounds.h > 0) {
+            float w = usableBounds.w * 0.70f;
+            float h = w / aspect;
+            if (h > usableBounds.h * 0.70f) {
+                h = usableBounds.h * 0.70f;
+                w = h * aspect;
+            }
+            width = qMax(2, ((int)qRound(w)) & ~0x1);
+            height = qMax(2, ((int)qRound(h)) & ~0x1);
+        }
+        else {
+            width = qMax(2, m_StreamConfig.width * 7 / 10);
+            height = qMax(2, m_StreamConfig.height * 7 / 10);
+        }
+        x = y = SDL_WINDOWPOS_CENTERED_DISPLAY(targetDisplay);
+        return;
+    }
+
     int displayIndex = 0;
 
     if (m_Window != nullptr) {
@@ -1709,6 +1809,8 @@ void Session::notifyMouseEmulationMode(bool enabled)
     }
     else {
         m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
+        // The connection may still be poor, and nothing reports that a second time
+        updateConnectionWarning(m_WarningStatus);
     }
 }
 
@@ -1775,9 +1877,9 @@ bool Session::startConnectionAsync()
                       m_Computer->isNvidiaServerSoftware,
                       m_App.id, &m_StreamConfig,
                       enableGameOptimizations,
-                      m_Preferences->playAudioOnHost,
-                      m_InputHandler->getAttachedGamepadMask(),
-                      !m_Preferences->multiController,
+                      SecondDisplay::isEnabled() ? false : m_Preferences->playAudioOnHost,
+                      SecondDisplay::isEnabled() ? 0 : m_InputHandler->getAttachedGamepadMask(),
+                      !SecondDisplay::isEnabled() && !m_Preferences->multiController,
                       rtspSessionUrl);
     } catch (const GfeHttpResponseException& e) {
         reportFailure("host");
@@ -1968,11 +2070,13 @@ void Session::updateDecodeSuspension()
 #ifdef Q_OS_DARWIN
         // Hiding the application does not set SDL_WINDOW_HIDDEN.
         suspended = suspended || m_WindowHidden;
-        MacReplay::setVisible(!suspended);
+        if (!SecondDisplay::isEnabled()) {
+            MacReplay::setVisible(!suspended);
 
-        // A recording or a Vega run goes on while the window is hidden.
-        suspended = suspended && !MacRecorder::isActive() &&
-                !s_VegaDecoding.load(std::memory_order_acquire);
+            // A recording or a Vega run goes on while the window is hidden.
+            suspended = suspended && !MacRecorder::isActive() &&
+                    !s_VegaDecoding.load(std::memory_order_acquire);
+        }
 #endif
     }
 
@@ -1983,7 +2087,7 @@ void Session::updateDecodeSuspension()
     m_DecodeSuspended = suspended;
 
 #ifdef Q_OS_DARWIN
-    if (!suspended) {
+    if (!suspended && !SecondDisplay::isEnabled()) {
         // Nobody may take the last picture from before the pause for a new one.
         MacRecorder::forgetPicture();
     }
@@ -2053,17 +2157,35 @@ void Session::setVegaDecoding(bool on, bool recheck)
 
 bool Session::runOnStreamThread(std::function<void()> work)
 {
+    return queueVegaInput([work]() {
+        work();
+        return true;
+    });
+}
+
+void Session::wakeForVegaReply()
+{
+    SDL_Event event = {};
+    event.type = SDL_USEREVENT;
+    event.user.code = SDL_CODE_VEGA_REPLY;
+    SDL_PushEvent(&event);
+}
+
+bool Session::queueVegaInput(std::function<bool()> work)
+{
     if (!isVegaReady()) {
         return false;
     }
-    // One heap task per event, freed after it runs on the SDL thread.
+    // Mac IPC and SDL run on the main thread. Keep the work with this
+    // session so a full SDL queue cannot lose a release.
+    s_ActiveSession->m_VegaReleaseLast = false;
+    s_ActiveSession->m_VegaInputs.push_back(std::move(work));
     SDL_Event event = {};
     event.type = SDL_USEREVENT;
-    event.user.code = SDL_CODE_VEGA_TASK;
-    event.user.data1 = new std::function<void()>(std::move(work));
+    event.user.code = SDL_CODE_VEGA_INPUT;
+    event.user.windowID = s_ActiveSession->m_SessionId;
     if (SDL_PushEvent(&event) <= 0) {
-        delete static_cast<std::function<void()>*>(event.user.data1);
-        return false;
+        ++s_ActiveSession->m_VegaReadyCount;
     }
     return true;
 }
@@ -2071,16 +2193,7 @@ bool Session::runOnStreamThread(std::function<void()> work)
 bool Session::postVegaInput(const QJsonObject& command,
                             std::function<void(bool, const QString&)> done)
 {
-    if (!isVegaReady()) {
-        return false;
-    }
-    return runOnStreamThread([command, done]() {
-        if (s_ActiveSession == nullptr || s_ActiveSession->m_InputHandler == nullptr) {
-            if (done) {
-                done(false, QStringLiteral("The stream ended."));
-            }
-            return;
-        }
+    return queueVegaInput([command, done]() {
         SdlInputHandler* handler = s_ActiveSession->m_InputHandler;
         const QString cmd = command.value(QStringLiteral("cmd")).toString();
         bool ok = false;
@@ -2101,7 +2214,8 @@ bool Session::postVegaInput(const QJsonObject& command,
                     error = QStringLiteral("x and y must be between 0 and 1.");
                 }
                 else if (!handler->vegaMove(x, y, width, height)) {
-                    error = QStringLiteral("The pointer could not be moved.");
+                    // A later click must not pass a move refused by the queue.
+                    return false;
                 }
                 else {
                     ok = true;
@@ -2114,11 +2228,15 @@ bool Session::postVegaInput(const QJsonObject& command,
             if (!downValue.isBool() || !buttonValue.isString()) {
                 error = QStringLiteral("button and down are needed.");
             }
-            else if (!handler->vegaButton(buttonValue.toString(), downValue.toBool())) {
-                error = QStringLiteral("button must be left, right, middle, back or forward.");
-            }
             else {
-                ok = true;
+                const auto result = handler->vegaButton(buttonValue.toString(), downValue.toBool());
+                if (result == SdlInputHandler::VegaResult::Busy && !downValue.toBool()) {
+                    return false;
+                }
+                if (result == SdlInputHandler::VegaResult::Invalid) {
+                    error = QStringLiteral("button must be left, right, middle, back or forward.");
+                }
+                ok = result == SdlInputHandler::VegaResult::Sent;
             }
         }
         else if (cmd == QLatin1String("vega.scroll")) {
@@ -2167,11 +2285,15 @@ bool Session::postVegaInput(const QJsonObject& command,
                     vkValue.toDouble() != std::floor(vkValue.toDouble())) {
                 error = QStringLiteral("vk and down are needed.");
             }
-            else if (!handler->vegaKey((int)vkValue.toDouble(), downValue.toBool())) {
-                error = QStringLiteral("vk is out of range.");
-            }
             else {
-                ok = true;
+                const auto result = handler->vegaKey(vkValue.toInt(), downValue.toBool());
+                if (result == SdlInputHandler::VegaResult::Busy && !downValue.toBool()) {
+                    return false;
+                }
+                if (result == SdlInputHandler::VegaResult::Invalid) {
+                    error = QStringLiteral("vk is out of range.");
+                }
+                ok = result == SdlInputHandler::VegaResult::Sent;
             }
         }
         else if (cmd == QLatin1String("vega.text")) {
@@ -2181,37 +2303,50 @@ bool Session::postVegaInput(const QJsonObject& command,
             }
             else {
                 // The text itself is never logged.
-                handler->vegaText(textValue.toString());
-                ok = true;
+                ok = handler->vegaText(textValue.toString());
             }
         }
         else {
             error = QStringLiteral("Unknown command.");
         }
         if (done) {
-            done(ok, error);
+            done(ok, !ok && error.isEmpty() ? QStringLiteral("The stream is busy.") : error);
         }
+        return true;
     });
 }
 
 bool Session::postVegaRelease(std::function<void()> done)
 {
-    if (!isVegaReady()) {
-        return false;
+    // Reconnecting and hanging up without input needs no extra release.
+    if (!done && isVegaReady() && s_ActiveSession->m_VegaReleaseLast) {
+        return true;
     }
-    return runOnStreamThread([done]() {
-        if (s_ActiveSession != nullptr && s_ActiveSession->m_InputHandler != nullptr) {
-            s_ActiveSession->m_InputHandler->releaseVegaInputs();
+    const bool queued = queueVegaInput([done]() {
+        if (!s_ActiveSession->m_InputHandler->releaseVegaInputs()) {
+            return false;
         }
         if (done) {
             done();
         }
+        return true;
     });
+    if (queued) {
+        s_ActiveSession->m_VegaReleaseLast = true;
+    }
+    return queued;
 }
 
 bool Session::leaveFromOutside(bool systemQuit)
 {
     SDL_Event event = {};
+
+    if (SecondDisplay::isEnabled()) {
+        // Nothing announces the main stream's leave here.
+        event.type = SDL_QUIT;
+        SDL_PushEvent(&event);
+        return false;
+    }
 
     if (isStreamVisible()) {
         if (!systemQuit && s_ActiveSession != nullptr && s_ActiveSession->m_Window != nullptr &&
@@ -2240,6 +2375,9 @@ bool Session::isStreamVisible()
 
 void Session::setStreamVisible(bool visible)
 {
+    if (SecondDisplay::isEnabled()) {
+        return;
+    }
     const bool wasVisible = s_StreamVisible.exchange(visible, std::memory_order_acq_rel);
 
     // Apply on the SDL event loop that owns the window and input handler.
@@ -2287,9 +2425,7 @@ void Session::applyStreamVisibility(bool visible)
         m_InputHandler->raiseAllKeys();
         // A stick rarely rests at exactly 0, and nothing else of it gets through now.
         m_InputHandler->releaseAllGamepads();
-        for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
-            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
-        }
+        m_InputHandler->releaseOwnerMouseButtons();
 
         // Qt quits when the last window closes. Hiding the application must
         // not be treated as closing the UI while the stream stays alive.
@@ -2360,7 +2496,7 @@ bool Session::isMiniStream()
 
 void Session::requestMiniStream(bool on)
 {
-    if (s_ActiveSession == nullptr || s_ActiveSession->m_Window == nullptr ||
+    if (SecondDisplay::isEnabled() || s_ActiveSession == nullptr || s_ActiveSession->m_Window == nullptr ||
             s_ActiveSession->m_InputHandler == nullptr) {
         return;
     }
@@ -2374,7 +2510,7 @@ void Session::requestMiniStream(bool on)
 
 void Session::toggleMiniStream()
 {
-    if (m_Window == nullptr) {
+    if (SecondDisplay::isEnabled() || m_Window == nullptr) {
         return;
     }
     // While the window still changes, turn round what was asked last.
@@ -2423,9 +2559,7 @@ void Session::enterMiniStream()
         SDL_CaptureMouse(SDL_FALSE);
         m_InputHandler->raiseAllKeys();
         m_InputHandler->releaseAllGamepads();
-        for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
-            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
-        }
+        m_InputHandler->releaseOwnerMouseButtons();
         m_InputHandler->setWatching(true);
     }
     SDL_ShowCursor(SDL_ENABLE);
@@ -2553,6 +2687,8 @@ void Session::execInternal()
     s_ActiveSessionSemaphore.acquire();
 
     // We're now active
+    static Uint32 nextSessionId = 0;
+    m_SessionId = ++nextSessionId;
     s_ActiveSession = this;
 
     // Initialize the gamepad code with our preferences
@@ -2622,7 +2758,7 @@ void Session::execInternal()
 
     // If we're starting in windowed mode and the Moonlight GUI is maximized or
     // minimized, match that with the streaming window.
-    if (!m_IsFullScreen && m_QtWindow != nullptr) {
+    if (!SecondDisplay::isEnabled() && !m_IsFullScreen && m_QtWindow != nullptr) {
 #if QT_VERSION >= QT_VERSION_CHECK(5, 10, 0)
         // Qt 5.10+ can propagate multiple states together
         if (m_QtWindow->windowStates() & Qt::WindowMaximized) {
@@ -2645,9 +2781,11 @@ void Session::execInternal()
     // We use only the computer name on macOS to match Apple conventions where the
     // app name is featured in the menu bar and the document name is in the title bar.
 #ifdef Q_OS_DARWIN
-    std::string windowName = QString(m_Computer->name).toStdString();
+    std::string windowName = (SecondDisplay::isEnabled() ? SecondDisplay::windowTitle() :
+                                                          QString(m_Computer->name)).toStdString();
 #else
-    std::string windowName = QString(m_Computer->name + " - Antcloud").toStdString();
+    std::string windowName = (SecondDisplay::isEnabled() ? SecondDisplay::windowTitle() :
+                                                          QString(m_Computer->name + " - Antcloud")).toStdString();
 #endif
 
     m_Window = SDL_CreateWindow(windowName.c_str(),
@@ -2798,12 +2936,14 @@ void Session::execInternal()
 
     // Disable the screen saver if requested
 #ifdef Q_OS_DARWIN
-    macKeepStreamRunning(true);
-    macGuardShortcuts([]() {
-        return s_ActiveSession != nullptr && s_ActiveSession->m_InputHandler != nullptr &&
-                s_ActiveSession->m_InputHandler->isSystemKeyCaptureActive();
-    });
-    if (m_Preferences->keepAwake && !m_WindowHidden) {
+    if (!SecondDisplay::isEnabled()) {
+        macKeepStreamRunning(true);
+        macGuardShortcuts([]() {
+            return s_ActiveSession != nullptr && s_ActiveSession->m_InputHandler != nullptr &&
+                    s_ActiveSession->m_InputHandler->isSystemKeyCaptureActive();
+        });
+    }
+    if (!SecondDisplay::isEnabled() && m_Preferences->keepAwake && !m_WindowHidden) {
 #else
     if (m_Preferences->keepAwake) {
 #endif
@@ -2854,7 +2994,36 @@ void Session::execInternal()
         if (IpcManager::instance() != nullptr) {
             IpcManager::instance()->tickVega();
         }
-        if (MacReplay::wantsTick() && MacReplay::tick(SDL_GetTicks())) {
+        // Retry a refused release before any later Vega input. Never wait
+        // for the network queue here, even while it is sending long text.
+        if (m_VegaReadyCount && (!m_VegaRetryAt || SDL_TICKS_PASSED(SDL_GetTicks(), m_VegaRetryAt))) {
+            if (m_VegaInputs.front()()) {
+                m_VegaInputs.pop_front();
+                --m_VegaReadyCount;
+                m_VegaRetryAt = 0;
+            }
+            else {
+                m_VegaRetryAt = SDL_GetTicks() + 5;
+            }
+        }
+#endif
+        // Send the owner's refused releases again in order, never after the connection ended.
+        if (m_InputHandler->hasPendingReleases()) {
+            if (m_ConnectionEnded) {
+                m_InputHandler->clearPendingReleases();
+                m_ReleaseRetryAt = 0;
+            }
+            else if (!m_ReleaseRetryAt || SDL_TICKS_PASSED(SDL_GetTicks(), m_ReleaseRetryAt)) {
+                if (m_InputHandler->retryPendingReleases()) {
+                    m_ReleaseRetryAt = 0;
+                }
+                else {
+                    m_ReleaseRetryAt = SDL_GetTicks() + 5;
+                }
+            }
+        }
+#ifdef Q_OS_DARWIN
+        if (!SecondDisplay::isEnabled() && MacReplay::wantsTick() && MacReplay::tick(SDL_GetTicks())) {
             LiRequestIdrFrame();
         }
 #endif
@@ -2887,13 +3056,17 @@ void Session::execInternal()
         // NB: This behavior was introduced in SDL 2.0.16, but had a few critical
         // issues that could cause indefinite timeouts, delayed joystick detection,
         // and other problems.
+        const bool releaseRetry = m_InputHandler->hasPendingReleases() && !m_ConnectionEnded;
 #ifdef Q_OS_WIN32
-        if (!SDL_WaitEventTimeout(&event, 150)) {
+        const int waitMs = releaseRetry ? (m_ReleaseRetryAt ? 5 : 0) : 150;
+        if (!SDL_WaitEventTimeout(&event, waitMs)) {
 #else
 #ifdef Q_OS_DARWIN
-        const int waitMs = MacReplay::wantsTick() ? 250 : 1000;
+        const int waitMs = m_VegaReadyCount ? (m_VegaRetryAt ? 5 : 0) :
+                           releaseRetry ? (m_ReleaseRetryAt ? 5 : 0) :
+                           (!SecondDisplay::isEnabled() && MacReplay::wantsTick()) ? 250 : 1000;
 #else
-        const int waitMs = 1000;
+        const int waitMs = releaseRetry ? (m_ReleaseRetryAt ? 5 : 0) : 1000;
 #endif
         if (!SDL_WaitEventTimeout(&event, waitMs)) {
 #endif
@@ -3043,6 +3216,12 @@ void Session::execInternal()
 
         case SDL_USEREVENT:
             switch (event.user.code) {
+            case SDL_CODE_CONNECTION_STATUS:
+                // A late event can outlive the previous stream.
+                if (event.user.windowID == m_SessionId) {
+                    updateConnectionWarning((int)(uintptr_t)event.user.data1);
+                }
+                break;
             case SDL_CODE_FRAME_READY:
                 if (m_VideoDecoder != nullptr) {
                     m_VideoDecoder->renderFrameOnMainThread();
@@ -3055,6 +3234,9 @@ void Session::execInternal()
                 m_InputHandler->rumble((uint16_t)(uintptr_t)event.user.data1,
                                        (uint16_t)((uintptr_t)event.user.data2 >> 16),
                                        (uint16_t)((uintptr_t)event.user.data2 & 0xFFFF));
+                break;
+            case SDL_CODE_GAMEPAD_MOUSE_TICK:
+                m_InputHandler->handleMouseEmulationTick((SDL_JoystickID)(uintptr_t)event.user.data1);
                 break;
             case SDL_CODE_GAMECONTROLLER_RUMBLE_TRIGGERS:
                 m_InputHandler->rumbleTriggers((uint16_t)(uintptr_t)event.user.data1,
@@ -3097,15 +3279,16 @@ void Session::execInternal()
                 // The launcher may be in front: never take the pointer that the stream did not have.
                 m_InputHandler->setMouseFree(event.user.data1 != nullptr, m_InputHandler->isCaptureActive());
                 break;
-            case SDL_CODE_VEGA_TASK:
-            {
-                auto* work = static_cast<std::function<void()>*>(event.user.data1);
-                if (work != nullptr) {
-                    (*work)();
-                    delete work;
+            case SDL_CODE_VEGA_INPUT:
+                if (event.user.windowID == m_SessionId) {
+                    ++m_VegaReadyCount;
                 }
                 break;
-            }
+            case SDL_CODE_VEGA_REPLY:
+                if (IpcManager::instance() != nullptr) {
+                    QCoreApplication::sendPostedEvents(IpcManager::instance(), QEvent::MetaCall);
+                }
+                break;
 #endif
             default:
                 SDL_assert(false);
@@ -3440,9 +3623,12 @@ DispatchDeferredCleanup:
 
     // Raise any keys that are still down
     m_InputHandler->raiseAllKeys();
+    m_InputHandler->clearPendingReleases();
 #ifdef Q_OS_DARWIN
     // Vega's run ends with the stream: let go of everything it holds.
-    m_InputHandler->releaseVegaInputs();
+    m_VegaInputs.clear();
+    m_VegaAtShutdown = m_InputHandler->takeVegaHeld();
+    m_VegaAtShutdown.release();
     if (IpcManager::instance() != nullptr) {
         IpcManager::instance()->vegaStreamEnded();
     }
@@ -3456,10 +3642,12 @@ DispatchDeferredCleanup:
 
 #ifdef Q_OS_DARWIN
     // Complete a running recording, and let the launcher hear about it.
-    MacRecorder::finish(8000);
-    MacRecorder::releasePicture();
-    MacReplay::finish(8000);
-    MacReplay::reset();
+    if (!SecondDisplay::isEnabled()) {
+        MacRecorder::finish(8000);
+        MacRecorder::releasePicture();
+        MacReplay::finish(8000);
+        MacReplay::reset();
+    }
     if (IpcManager::instance() != nullptr) {
         QCoreApplication::sendPostedEvents(IpcManager::instance(), QEvent::MetaCall);
     }
@@ -3475,7 +3663,9 @@ DispatchDeferredCleanup:
 
 #ifdef Q_OS_DARWIN
     // The decoder worked until now and may have left one more picture.
-    MacRecorder::releasePicture();
+    if (!SecondDisplay::isEnabled()) {
+        MacRecorder::releasePicture();
+    }
 #endif
 
     // Propagate state changes from the SDL window back to the Qt window

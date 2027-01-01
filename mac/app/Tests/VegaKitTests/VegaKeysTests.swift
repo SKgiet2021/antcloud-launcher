@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import VegaKit
@@ -347,5 +348,44 @@ struct VegaKeysTests {
         try? await keys.remove(id: "brain", address: address)
         let gone = await keys.has(id: "brain", address: address)
         #expect(!gone)
+    }
+
+    @Test func securityProcessIsStoppedAtItsTimeLimit() async throws {
+        let limits = VegaKeys.Limits(plain: .seconds(20), prompt: .seconds(90))
+        #expect(VegaKeys.timeLimit(for: ["find-generic-password", "-a", "brain@host", "-s", "svc", "-w"], limits) == .seconds(90))
+        #expect(VegaKeys.timeLimit(for: ["delete-generic-password", "-a", "brain@host", "-s", "svc"], limits) == .seconds(20))
+        #expect(VegaKeys.timeLimit(for: ["-i"], limits) == .seconds(20))
+
+        let tool = URL(fileURLWithPath: "/bin/sh")
+        let quick = try await VegaKeys.runSecurity(["-c", "printf hello"], nil, tool: tool,
+                                                   limits: VegaKeys.Limits(plain: .seconds(2), prompt: .seconds(2)))
+        #expect(quick.status == 0 && String(decoding: quick.output, as: UTF8.self) == "hello")
+
+        let base = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory
+        let folder = base.appendingPathComponent("vega-keys-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let pidFile = folder.appendingPathComponent("pid")
+        let command = "echo $$ > '\(pidFile.path)'; exec sleep 30"
+        let start = ContinuousClock.now
+        do {
+            _ = try await VegaKeys.runSecurity(["-c", command], nil, tool: tool,
+                                               limits: VegaKeys.Limits(plain: .milliseconds(150), prompt: .milliseconds(150)))
+            Issue.record("the security process was not stopped")
+        } catch let failure as VegaFailure {
+            #expect(failure.message == "The Mac's keychain did not answer. Try again.")
+        }
+        #expect(start.duration(to: .now) < .seconds(3))
+        var pid: Int32 = 0
+        for _ in 0..<40 {
+            if let text = try? String(contentsOf: pidFile, encoding: .utf8),
+               let value = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                pid = value
+                if kill(pid, 0) != 0 { break }
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(pid > 0)
+        #expect(pid > 0 && kill(pid, 0) != 0)
     }
 }

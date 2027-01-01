@@ -36,6 +36,8 @@ public struct Pilot: Sendable {
         public var settle = 4.0
         /// How long something that was just started gets to show, before the model looks again.
         public var patience = 4.0
+        /// Seconds in which the same program is not started a second time.
+        var startsOnce = 12.0
         /// Shows the model what flashed up between two screenshots.
         public var film = false
         /// Short notes of tasks done before, when the owner keeps them. nil: no hints are shown and none are kept.
@@ -48,6 +50,8 @@ public struct Pilot: Sendable {
     }
     /// Asks the person. true = go ahead.
     public typealias Approve = @Sendable (Step, String) async -> Bool
+    /// Asks the person and also tells when the owner refused the way, not the step.
+    public typealias Reply = @Sendable (Step, String) async -> ApprovalReply
     /// Puts the model's question to the person. nil = stop.
     public typealias Answer = @Sendable (String) async -> String?
     /// What the person has added since the last time.
@@ -56,8 +60,17 @@ public struct Pilot: Sendable {
     let pc: any PC, brain: any Brain, limits: Limits, helper: (any Helper)?
     /// The web look-up, when the owner has a key for it. nil: no look_up action.
     let web: (any WebLook)?
-    public init(pc: any PC, brain: any Brain, limits: Limits = Limits(), helper: (any Helper)? = nil, web: (any WebLook)? = nil) {
+    let reply: Reply?
+    let carriedOut: (@Sendable () async -> Void)?
+    public init(pc: any PC, brain: any Brain, limits: Limits = Limits(), helper: (any Helper)? = nil, web: (any WebLook)? = nil,
+                reply: Reply? = nil, carriedOut: (@Sendable () async -> Void)? = nil) {
         self.pc = pc; self.brain = brain; self.limits = limits; self.helper = helper; self.web = web
+        self.reply = reply; self.carriedOut = carriedOut
+    }
+
+    private func ask(_ step: Step, _ why: String, approve: Approve) async -> ApprovalReply {
+        if let reply { return await reply(step, why) }
+        return await approve(step, why) ? .yes : .no
     }
 
     static let rules = """
@@ -234,6 +247,8 @@ public struct Pilot: Sendable {
         var acts: [String] = []
         /// Typed since the last Enter or click, and how often the picture changed while the model was thinking.
         var typed = "", moved = 0, busy = 0
+        /// The field clicked last, and the window it was in, for knowing where Enter goes.
+        var lastClicked: String?, lastClickedWindow: String?
         /// Orders to the assistant that pages have shown so far. They count until the task ends.
         var trap = Trap()
         /// The numbers on the last screen the model saw.
@@ -266,6 +281,8 @@ public struct Pilot: Sendable {
         /// Look-ups used in this task, and the web answer that goes into the next question once.
         var lookUps = 0
         var looked: String?
+        /// Whether the app already tried a look-up by itself in this job, whether the model looked up since the trouble began, and whether the screen is stuck.
+        var autoLooked = false, modelLookedInTrouble = false, inTrouble = false
         /// Whether Guard stopped a step, the owner had to allow one, or the owner said something in between.
         var refusedByGuard = false, neededYes = false, ownerSpoke = false
         /// The steps that really happened, with where their line stands in the log.
@@ -279,10 +296,14 @@ public struct Pilot: Sendable {
         var jobRules: [String] = []
         var windows: Int? = nil
         var games: [String]? = nil
+        var frontTitle: String? = nil
+        var knownApps: [String] = []
         if let offered = self.helper, let lists = try? await offered.lists() {
             helper = offered
             windows = lists.version
             games = lists.games
+            knownApps = lists.apps + lists.games
+            if let states = lists.states, let front = states.first(where: { $0.front == true }) { frontTitle = front.title }
             jobRules.append(Self.helperRules(lists))
         }
         event(.helper(helper != nil))
@@ -306,6 +327,20 @@ public struct Pilot: Sendable {
         let active = brain.forTask()
         async let _ = active.prepare(system: system)
         func stepLine(_ number: Int) -> String? { log.last { $0.hasPrefix("\(number). ") } }
+        func windowNow(_ seen: Sight) -> String {
+            if let title = seen.controls?.window, !title.isEmpty { return title }
+            return frontTitle ?? ""
+        }
+        /// The name of the field that has the focus, nil when none was clicked or the window changed since.
+        func focusedField(_ seen: Sight) -> String? {
+            guard let field = lastClicked else { return nil }
+            if windowNow(seen) != (lastClickedWindow ?? "") {
+                lastClicked = nil
+                lastClickedWindow = nil
+                return nil
+            }
+            return field
+        }
         func flushArchive(_ number: Int) async {
             guard let did = dids[number] else { return }
             await story.recordResult(step: number, did: did, came: stepLine(number) ?? "")
@@ -475,7 +510,31 @@ public struct Pilot: Sendable {
                 if let recorder, dragged || log.last?.hasSuffix(Self.nothing) == true {
                     strip = await recorder.strip(before: past?.image, after: image)
                 }
-                let answered = try await timed(.think) { try await next(task, known, sight, image, brain: active, story: story, jobRules: jobRulesText, sentLog: sentLog, number: number, careful: surprised || Care.pays(task), circling: Self.circling(acts), again: Self.repeating(acts), idle: idle, exhausted: exhausted, searched: searched, lookingFor: missing.map { number - $0 } ?? 0, check: number > 5, recheck: review, corrections: corrections, added: added, addedChecked: addedChecked, rules: system, fromWeb: looked, offerLookUp: web != nil && lookUps == 0, film: strip, event) }
+                let circlingNow = Self.circling(acts)
+                let stuckNow = idle > 0 || circlingNow
+                if !stuckNow { inTrouble = false } else if !inTrouble { inTrouble = true; modelLookedInTrouble = false }
+                // When stuck it gets one web look-up by itself, with only the task and the program in front as words.
+                if !autoLooked, idle >= 4 || circlingNow, !modelLookedInTrouble, let offered = web, lookUps < 2 {
+                    autoLooked = true
+                    let window = [sight.controls?.window, frontTitle].compactMap { $0 }.first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                    if let query = Self.autoQuestion(task: task, window: window, apps: knownApps), !Notes.privateWords(query) {
+                        lookUps += 1
+                        let found = await Self.lookUp(query, web: offered)
+                        try Task.checkCancellation()
+                        if let found {
+                            let result = String(found.prefix(1800))
+                            if Trap.orders(in: result).isEmpty {
+                                looked = result
+                                log.append("You looked on the web by yourself, because you are stuck. The result is in the next question.")
+                            } else {
+                                log.append("You looked on the web by yourself, because you are stuck. The answer gave orders, so it was dropped. Go on without it.")
+                            }
+                        } else {
+                            log.append("You looked on the web by yourself, because you are stuck. The web search found nothing, so go on without it.")
+                        }
+                    }
+                }
+                let answered = try await timed(.think) { try await next(task, known, sight, image, brain: active, story: story, jobRules: jobRulesText, sentLog: sentLog, number: number, careful: surprised || Care.pays(task), circling: circlingNow, again: Self.repeating(acts), idle: idle, exhausted: exhausted, searched: searched, lookingFor: missing.map { number - $0 } ?? 0, check: number > 5, recheck: review, corrections: corrections, added: added, addedChecked: addedChecked, rules: system, fromWeb: looked, offerLookUp: web != nil && lookUps == 0, film: strip, event) }
                 sentLog = answered.sent
                 looked = nil
                 let plan = answered.plan
@@ -516,7 +575,7 @@ public struct Pilot: Sendable {
             trap.look(at: sight.words)
             // A program that was just started shows nothing for a while. Starting it again would open it twice.
             if let name = Self.opens(step.move, after: last, next: later.first),
-               let again = opened.lastIndex(where: { $0.at.duration(to: .now) < .seconds(12) && Self.same($0.name, name) }) {
+               let again = opened.lastIndex(where: { $0.at.duration(to: .now) < .seconds(limits.startsOnce) && Self.same($0.name, name) }) {
                 opened.remove(at: again)
                 _ = try await timed(.wait) { try await changed(from: thumb, most: limits.patience) }
                 log.append("\(number). \(step.log): NOT done a second time. You did this a moment ago, it only needs time to show. Look at the new screenshot.")
@@ -601,6 +660,7 @@ public struct Pilot: Sendable {
                     continue
                 }
                 lookUps += 1
+                if idle > 0 || Self.circling(acts) { modelLookedInTrouble = true }
                 let found = await Self.lookUp(words, web: offered)
                 try Task.checkCancellation()
                 last = step.move
@@ -679,7 +739,7 @@ public struct Pilot: Sendable {
                     let judged = Self.landing(step.move).map { step.aimed(at: $0, on: seen) } ?? step
                     let now = Self.onText(judged.move) ?? ""
                     let gone = named.map { !$0.isEmpty && !Self.sameText($0, now) } ?? false
-                    let verdict = Guard.check(judged, on: Guard.Scene(words: seen.words, size: seen.size, typed: typed, trap: trap, controls: sight.controls), everyStep: limits.everyStep)
+                    let verdict = Guard.check(judged, on: Guard.Scene(words: seen.words, size: seen.size, typed: typed, trap: trap, controls: sight.controls, field: focusedField(sight)), everyStep: limits.everyStep)
                     let blocked: Bool
                     switch verdict {
                     case .go: blocked = gone
@@ -704,7 +764,8 @@ public struct Pilot: Sendable {
             }
             var allowed = ""
             var approved: String?
-            switch Guard.check(step, on: Guard.Scene(words: sight.words, size: sight.size, typed: typed, trap: trap, controls: sight.controls, pointer: pointer?.at), everyStep: limits.everyStep) {
+            let fieldHere = focusedField(sight)
+            switch Guard.check(step, on: Guard.Scene(words: sight.words, size: sight.size, typed: typed, trap: trap, controls: sight.controls, pointer: pointer?.at, field: fieldHere), everyStep: limits.everyStep) {
             case .go: break
             case .never(let why):
                 event(.refused(why))
@@ -719,8 +780,16 @@ public struct Pilot: Sendable {
                 if why == "This closes a window.", let games, let front = sight.controls?.window, !front.isEmpty {
                     asked = AgentHand.isGame(front, games) ? "The game may not have saved your progress." : SpokenTrust.plainClose
                 }
-                let yes = await approve(step, asked)
-                guard yes else {
+                let answered = await ask(step, asked, approve: approve)
+                if case .otherWay(let words) = answered {
+                    try Task.checkCancellation()
+                    await story.recordResult(step: number, did: step.log, came: "the owner asked for another way")
+                    log.append("\(number). \(step.log): NOT DONE. \(SpokenApproval.otherWayMessage(words))")
+                    last = nil
+                    later = []
+                    continue
+                }
+                guard answered.isYes else {
                     try Task.checkCancellation()
                     await story.recordResult(step: number, did: step.log, came: "the owner said no")
                     guard await noGoesOn() else { return .stopped }
@@ -762,31 +831,47 @@ public struct Pilot: Sendable {
                 continue
             }
             if spoke { later = [] }
+            await carriedOut?()
             if case .type(let words, true) = step.move {
                 typed += words
                 try await Task.sleep(for: .milliseconds(300))
+                async let told = controls(true)
                 let fresh = try await pc.look()
-                let seen = try await Eyes.see(fresh, picture: false)
+                var seen = try await Eyes.see(fresh, picture: false)
+                seen.controls = await told
+                if let fieldHere, let old = sight.controls?.all.first(where: { $0.name == fieldHere && AgentHand.typableKind($0.kind) }),
+                   seen.controls?.all.contains(where: { $0.enabled && $0.kind == old.kind && $0.name == fieldHere && $0.box.contains(old.middle) }) != true {
+                    lastClicked = nil
+                    lastClickedWindow = nil
+                }
                 let press = Step(say: step.say, move: .press(Self.enterKey), risk: nil, note: nil)
-                let scene = Guard.Scene(words: seen.words, size: seen.size, typed: typed, trap: trap, controls: sight.controls)
+                let scene = Guard.Scene(words: seen.words, size: seen.size, typed: typed, trap: trap, controls: seen.controls, field: focusedField(seen))
                 switch Guard.check(press, on: scene, everyStep: limits.everyStep && approved == nil) {
                 case .go: break
                 case .never(let why):
                     event(.refused(why))
                     refusedByGuard = true
-                    log.append("\(number). \(step.log): NOT DONE, forbidden. \(why)")
+                    log.append("\(number). \(step.log): the words are typed, but Enter was NOT DONE, forbidden. \(why)")
                     last = nil
                     later = []
                     continue
                 case .ask(let why):
                     if approved != why {
                         try Task.checkCancellation()
-                        let yes = await approve(press, why)
-                        guard yes else {
+                        let answered = await ask(press, why, approve: approve)
+                        if case .otherWay(let words) = answered {
+                            try Task.checkCancellation()
+                            await story.recordResult(step: number, did: step.log, came: "the owner asked for another way")
+                            log.append("\(number). \(step.log): the words are typed, but Enter was NOT DONE. \(SpokenApproval.otherWayMessage(words))")
+                            last = nil
+                            later = []
+                            continue
+                        }
+                        guard answered.isYes else {
                             try Task.checkCancellation()
                             await story.recordResult(step: number, did: step.log, came: "the owner said no")
                             guard await noGoesOn() else { return .stopped }
-                            log.append("\(number). \(step.log): NOT DONE, the owner said no to this step. Leave it out for good, never reach it another way, and go on with the rest of the task. If nothing is left, finish and say what was left out.")
+                            log.append("\(number). \(step.log): the words are typed, but Enter was NOT DONE, the owner said no to this step. Leave it out for good, never reach it another way, and go on with the rest of the task. If nothing is left, finish and say what was left out.")
                             last = nil
                             later = []
                             continue
@@ -794,7 +879,7 @@ public struct Pilot: Sendable {
                         neededYes = true
                         allowed = " (\(Care.allowed). It is under way now, even if it needs time. Do not do it to another one unless the task says more than one)"
                         if try await screenMoved(from: fresh, Eyes.thumb(fresh), press.move) {
-                            log.append("\(number). \(step.log): not done, the screen changed while the owner was deciding. Look again.")
+                            log.append("\(number). \(step.log): the words are typed, but Enter was not pressed, the screen changed while the owner was deciding. Look again.")
                             last = nil
                             later = []
                             continue
@@ -813,6 +898,25 @@ public struct Pilot: Sendable {
                     later = []
                     continue
                 }
+                await carriedOut?()
+            }
+            // Remember where the keyboard focus is now: the control clicked last, or none after Enter, Tab,
+            // Escape, Alt or Win, or typing with Enter.
+            switch step.move {
+            case .click(let point, _, _, let on):
+                let name = sight.controls.flatMap { Controls.under(point, in: $0)?.name }?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let picked = name.isEmpty ? on : name
+                lastClicked = picked.isEmpty ? nil : picked
+                lastClickedWindow = windowNow(sight)
+            case .press(let keys) where AgentOwner.clearsFocus(keys):
+                lastClicked = nil
+                lastClickedWindow = nil
+            case .type(_, true):
+                lastClicked = nil
+                lastClickedWindow = nil
+            default:
+                break
             }
             // Remember the item a click picked for a rename, and a rename box that was just opened for it.
             if Self.startsRename(step.move) {
@@ -1551,6 +1655,16 @@ public struct Pilot: Sendable {
     }
     /// Moves that may leave the picture as it was without anything being wrong.
     private static func isQuiet(_ move: Move) -> Bool { switch move { case .wait, .hover, .command, .find, .lookUp: true; default: false } }
+
+    /// A web question from the task and the program in front, never from what is on the screen.
+    static func autoQuestion(task: String, window: String?, apps: [String] = []) -> String? {
+        let words = task.components(separatedBy: .newlines).joined(separator: " ")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !words.isEmpty, !Lookup.forSomebody(words), !Lookup.privateTask(words, apps: apps) else { return nil }
+        let program = AgentRescue.programName(from: window ?? "", apps: apps)
+        let question = String("how to \(words)\(program.isEmpty ? "" : " in \(program)")".prefix(400))
+        return Lookup.privateWords(question) || Notes.privateWords(question) ? nil : question
+    }
 
     /// Runs a web look-up with a hard 8 second limit. nil when it failed, was empty or was stopped.
     private static func lookUp(_ words: String, web: any WebLook) async -> String? {

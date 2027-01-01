@@ -134,14 +134,19 @@ export function ScheduleSettings() {
     wanted.current = { ...current(), ...patch };
     if (running) return;
     setSaving(true);
+    let saved = false;
     try {
       let sent: ScheduleConfig;
       do {
         sent = wanted.current;
         await nova.setSchedule(sent);
+        saved = true;
       } while (wanted.current !== sent);
     } catch {
-      toast.error("Schedule not saved", "Nothing was changed. Try again.");
+      toast.error(
+        "Schedule not saved",
+        saved ? "Your last change was not saved. Try again." : "Nothing was changed. Try again.",
+      );
     } finally {
       wanted.current = null;
       setSaving(false);
@@ -272,7 +277,7 @@ export function ScheduleSettings() {
 
         <Row
           title="Start before"
-          note="A start usually takes 2 to 6 minutes, and it may wait in line."
+          note="A start usually takes a minute or two, sometimes longer, and it may wait in line."
         >
           <select
             className="sched-input"

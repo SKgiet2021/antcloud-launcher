@@ -2,9 +2,8 @@
 #pragma once
 
 #include <atomic>
-#ifdef Q_OS_DARWIN
+#include <deque>
 #include <functional>
-#endif
 
 #include <QJsonObject>
 #include <QSemaphore>
@@ -173,6 +172,7 @@ public:
     static bool postVegaRelease(std::function<void()> done);
     // Runs work on the stream's event thread (where the input handler lives).
     static bool runOnStreamThread(std::function<void()> work);
+    static void wakeForVegaReply();
 
     // The small floating stream window (Mini stream).
     static bool isMiniStream();
@@ -336,19 +336,30 @@ private:
     bool m_ThreadedExec;
     bool m_UnexpectedTermination;
     std::atomic<bool> m_ConnectionLost{false};
+    std::atomic<bool> m_ConnectionEnded{false};
+    Uint32 m_ReleaseRetryAt = 0; // SDL thread only
     SdlInputHandler* m_InputHandler;
     int m_MouseEmulationRefCount;
     int m_FlushingWindowEventsRef;
     void showNote(const char* text);
     void hideNote();
+    void updateConnectionWarning(int connectionStatus);
     void showConnectionWarning();
 
     bool m_ConnectionWarningDismissed;
     std::atomic<bool> m_NoteVisible;
     Uint32 m_NoteHideAt;
-    int m_ConnectionStatus;
+    std::atomic<int> m_ConnectionStatus;
+    int m_WarningStatus = CONN_STATUS_OKAY;
+    Uint32 m_SessionId;
     bool m_DecodeSuspended;
 #ifdef Q_OS_DARWIN
+    static bool queueVegaInput(std::function<bool()> work);
+    std::deque<std::function<bool()>> m_VegaInputs;
+    SdlInputHandler::VegaHeld m_VegaAtShutdown;
+    unsigned int m_VegaReadyCount = 0;
+    Uint32 m_VegaRetryAt = 0;
+    bool m_VegaReleaseLast = false;
     QStringList m_LaunchWarnings;
     bool m_WindowHidden;
     Uint32 m_HiddenFullScreenFlag;

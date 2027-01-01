@@ -116,16 +116,22 @@ private func fastTimings(open: Double = 0.08) -> AgentHand.Timings {
 private func makeHand(
     pc: FakePC, helper: FakeHelper?, source: SightSource,
     clock: TestClock = TestClock(), log: Log = Log(), yes: Bool = true,
-    timings: AgentHand.Timings = fastTimings()
+    timings: AgentHand.Timings = fastTimings(), ownerWords: String = "",
+    reply: ApprovalReply? = nil
 ) -> AgentHand {
-    AgentHand(
+    let answerClosure: (@Sendable (Step, String) async -> ApprovalReply)? = reply.map { value in
+        { @Sendable step, why in log.ask(step, why); return value }
+    }
+    return AgentHand(
         pc: pc, helper: helper,
         on: { log.bar($0) },
         approve: { step, why in log.ask(step, why); return yes },
+        answer: answerClosure,
         lookAt: { _, _ in source.next() },
         changed: { old, new in old.jpeg != new.jpeg || old.window != new.window || old.sight.words.map(\.text) != new.sight.words.map(\.text) },
         now: { clock.now() },
-        timings: timings
+        timings: timings,
+        ownerWords: { ownerWords }
     )
 }
 
@@ -253,6 +259,40 @@ private func withProof(_ sentence: String, _ before: AgentView, _ after: AgentVi
     #expect(pc.acts == ["click 0.35,0.14 left x1", "type hello"])
 }
 
+@Test func theNextPartOfATextNeedsNoSecondClick() async throws {
+    let pc = FakePC()
+    let view = makeView([mark(5, "document", "Page 1", x: 0.1, y: 0.1, w: 0.5, h: 0.6)], words: ["one", "two"], jpeg: "a")
+    let hand = makeHand(pc: pc, helper: nil, source: SightSource([view]))
+    _ = try await hand.look()
+    _ = try await hand.perform(step(.type("one", mark: 5, enter: false)))
+    _ = try await hand.perform(step(.type("two", mark: 5, enter: false)))
+    #expect(pc.acts == ["click 0.35,0.40 left x1", "type one", "type two"])
+    // Any other act may have moved the cursor.
+    _ = try await hand.perform(step(.press(KeyPress("up")!, times: 1)))
+    _ = try await hand.perform(step(.type("two", mark: 5, enter: false)))
+    #expect(pc.acts.suffix(2) == ["click 0.35,0.40 left x1", "type two"])
+}
+
+@Test func aSmallFieldIsClickedForEveryText() async throws {
+    let pc = FakePC()
+    let view = makeView([mark(5, "field", "Day", x: 0.1, y: 0.1, w: 0.1, h: 0.05)], words: ["one", "two"], jpeg: "a")
+    let hand = makeHand(pc: pc, helper: nil, source: SightSource([view]))
+    _ = try await hand.look()
+    _ = try await hand.perform(step(.type("one", mark: 5, enter: false)))
+    _ = try await hand.perform(step(.type("two", mark: 5, enter: false)))
+    #expect(pc.acts.filter { $0.hasPrefix("click") }.count == 2)
+}
+
+@Test func explorerShowsExactlyThisFolder() {
+    #expect(AgentHand.showsFolder("Pictures - File Explorer", "Pictures"))
+    #expect(AgentHand.showsFolder("Pictures and 2 more tabs - File Explorer", "Pictures"))
+    #expect(AgentHand.showsFolder("Pictures", "Pictures"))
+    #expect(AgentHand.showsFolder("C:\\Users\\Me\\Pictures - File Explorer", "Pictures"))
+    #expect(!AgentHand.showsFolder("Pictures 2025 - File Explorer", "Pictures"))
+    #expect(!AgentHand.showsFolder("Holiday Pictures - File Explorer", "Pictures"))
+    #expect(!AgentHand.showsFolder("Pictures - Notepad", "Pictures"))
+}
+
 @Test func lineBreaksAreTypedAsLineBreaks() async throws {
     let pc = FakePC()
     let view = makeView(jpeg: "a")
@@ -366,7 +406,7 @@ private func withProof(_ sentence: String, _ before: AgentView, _ after: AgentVi
     let result = try await hand.perform(step(.click(mark: 7, double: false, right: false)))
     #expect(result.end == .did)
     #expect(!result.changed)
-    #expect(result.say == "Clicked 7, Save. Nothing has changed yet. The site may be slow: use wait and look before you press it again.")
+    #expect(result.say == "Clicked 7, Save. Nothing has changed yet. The site may be slow: use wait and look before you click it again.")
     #expect(pc.acts == ["click 0.25,0.45 left x1"])
 }
 
@@ -407,7 +447,7 @@ private func withProof(_ sentence: String, _ before: AgentView, _ after: AgentVi
     _ = try await hand.look()
     let result = try await hand.perform(step(.open("Notepad")))
     #expect(result.end == .cant)
-    #expect(result.say == "Click it in the picture, or press win and type its name.")
+    #expect(result.say == "Click it in the picture: the start menu or the taskbar.")
     #expect(pc.acts.isEmpty)
 }
 
@@ -425,7 +465,10 @@ private func withProof(_ sentence: String, _ before: AgentView, _ after: AgentVi
 }
 
 @Test func closingWithKeysAsksLikeClosingByName() async throws {
-    for (window, why) in [("Harbor Lights", "The game may not have saved your progress."), ("Setup - Editor", SpokenTrust.plainClose)] {
+    for (window, why) in [
+        ("Harbor Lights", "The game may not have saved your progress."),
+        ("Setup - Editor", SpokenTrust.plainClose),
+    ] {
         let pc = FakePC(), log = Log()
         let helper = FakeHelper(lists: HelperLists(games: ["Harbor Lights"], windows: [window]))
         let hand = makeHand(pc: pc, helper: helper, source: SightSource([makeView(window: window, jpeg: "a")]), log: log, yes: false)
@@ -679,6 +722,39 @@ struct AgentHandTests {
         let hand = makeHand(pc: FakePC(), helper: nil, source: SightSource([makeView()]))
         let result = try await hand.perform(step(.type(text, mark: nil, enter: false)))
         #expect(!result.say.contains("another line"))
+    }
+
+    @Test func typingAFieldsLabelIsNoReadback() async throws {
+        let field = mark(1, "field", "Search", x: 0.1, y: 0.1, w: 0.4, h: 0.08)
+        let control = Control(id: 1, kind: "edit", name: "Search", box: field.box)
+        let view = makeView([field], window: "Form", controls: [control], jpeg: "a")
+        let marked = makeHand(pc: FakePC(), helper: nil, source: SightSource([view]))
+        let result = try await marked.perform(step(.type("Search", mark: 1, enter: false)))
+        #expect(result.say.contains("NOT SEEN"))
+        let bare = makeHand(pc: FakePC(), helper: nil, source: SightSource([view]))
+        let result2 = try await bare.perform(step(.type("Search", mark: nil, enter: false)))
+        #expect(result2.say.contains("NOT SEEN"))
+    }
+
+    @Test func typedTextStillCountsWhenTheFieldKeepsItsLabel() async throws {
+        let field = mark(5, "field", "Search", x: 0.1, y: 0.1, w: 0.5, h: 0.08)
+        let control = Control(id: 1, kind: "edit", name: "Search", box: field.box)
+        let before = makeView([field], window: "Form", controls: [control], jpeg: "a")
+        let after = makeView([field], words: ["hello"], window: "Form", controls: [control], jpeg: "b")
+        let hand = makeHand(pc: FakePC(), helper: nil, source: SightSource([before, before, before, after, after]))
+        _ = try await hand.look()
+        let result = try await hand.perform(step(.type("hello", mark: 5, enter: false)))
+        #expect(result.end == .did)
+        #expect(result.say.contains("I can read it on the screen."))
+        #expect(!result.say.contains("NOT SEEN"))
+    }
+
+    @Test func typingWithoutMarkDoesNotCountWordsAlreadyOnScreen() async throws {
+        let view = makeView(words: ["hello"], jpeg: "a")
+        let hand = makeHand(pc: FakePC(), helper: nil, source: SightSource([view]))
+        _ = try await hand.look()
+        let result = try await hand.perform(step(.type("hello", mark: nil, enter: false)))
+        #expect(result.say.contains("NOT SEEN"))
     }
 
     @Test func questionBeatsVanishedTitleAndReportsRemainingWindows() async throws {
@@ -974,6 +1050,20 @@ extension AgentHandTests {
 }
 
 extension AgentHandTests {
+    @Test func typingAloneDoesNotProveEnterWorked() async throws {
+        let before = makeView(window: "Notes", jpeg: "a")
+        let typed = makeView(words: ["hello"], window: "Notes", jpeg: "b")
+        let sent = makeView(words: ["Sent"], window: "Notes", jpeg: "c")
+        for moved in [false, true] {
+            let pc = FakePC()
+            let hand = makeHand(pc: pc, helper: nil, source: SightSource([before, typed, moved ? sent : typed]))
+            let result = try await hand.perform(step(.type("hello", mark: nil, enter: true)))
+            #expect(pc.acts == ["type hello", "press enter"])
+            #expect(result.changed)
+            #expect(result.changes == [moved])
+        }
+    }
+
     @Test func aNewTitleOfTheSameProgramStopsNothing() async throws {
         // Notepad puts a star before the name while one types.
         let pc = FakePC()
@@ -999,5 +1089,408 @@ extension AgentHandTests {
         #expect(!same("Steam", "Discord"))
         #expect(!same("poem - Notepad", "poem - Paint"))
         #expect(AgentHand.isBrowser("New tab - Personal - Microsoft\u{200B} Edge"))
+    }
+
+    @Test func keysIntoFocusedSecretFieldsAreRefusedAndOtherKeysStayFree() async throws {
+        let secrets = [("Password", "Passwords are for the owner to type."),
+                       ("Verification code", "Codes for signing in are for the owner to type."),
+                       ("Card number", "Card details are for the owner to type.")]
+        for (name, reason) in secrets {
+            let field = mark(1, "field", name, x: 0.1, y: 0.1, w: 0.4, h: 0.08)
+            let view = makeView([field], window: "Sign in", jpeg: "a")
+            let pc = FakePC()
+            let hand = makeHand(pc: pc, helper: nil, source: SightSource([view]))
+            _ = try await hand.look()
+            let clicked = try await hand.perform(step(.click(mark: 1, double: false, right: false)))
+            #expect(clicked.end == .did, "\(name)")
+            let keysToRefuse = [try #require(KeyPress("a")), try #require(KeyPress("7")), try #require(KeyPress("space")),
+                                try #require(KeyPress("enter")), try #require(KeyPress("ctrl+v")),
+                                try #require(KeyPress("shift+insert")), try #require(KeyPress("shift+a")),
+                                try #require(KeyPress("plus"))]
+            for key in keysToRefuse {
+                let result = try await hand.perform(step(.press(key, times: 1)))
+                #expect(result.end == .refused, "\(name) \(key.text)")
+                #expect(result.say.contains(reason), "\(name) \(key.text): \(result.say)")
+            }
+            #expect(pc.acts == ["click 0.30,0.14 left x1"], "\(name)")
+            for keys in ["tab", "escape", "up"] {
+                let result = try await hand.perform(step(.press(try #require(KeyPress(keys)), times: 1)))
+                #expect(result.end == .did, "\(name) \(keys): \(result.say)")
+            }
+        }
+    }
+
+    @Test func printableKeysAndPasteOnAProtectedPageNeedAKnownFocus() async throws {
+        let field = mark(1, "field", "Password", x: 0.1, y: 0.1, w: 0.4, h: 0.08)
+        let view = makeView([field], window: "Sign in", jpeg: "a")
+        let pc = FakePC()
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([view]))
+        _ = try await hand.look()
+        let keysToRefuse = [try #require(KeyPress("a")), try #require(KeyPress("7")), try #require(KeyPress("ctrl+v")),
+                            try #require(KeyPress("shift+insert"))]
+        for key in keysToRefuse {
+            let result = try await hand.perform(step(.press(key, times: 1)))
+            #expect(result.end == .refused, "\(key.text)")
+            #expect(result.say.contains("use the box number of another field"), "\(key.text): \(result.say)")
+        }
+        #expect(pc.acts.isEmpty)
+        for keys in ["space", "enter", "tab", "escape"] {
+            let result = try await hand.perform(step(.press(try #require(KeyPress(keys)), times: 1)))
+            #expect(result.end == .did, "\(keys): \(result.say)")
+        }
+    }
+
+    @Test func enterAfterTypingClearsTheClickedMark() async throws {
+        let field = mark(1, "field", "Search", x: 0.1, y: 0.1, w: 0.4, h: 0.08)
+        let view = makeView([field], window: "Form", jpeg: "a")
+        let hand = makeHand(pc: FakePC(), helper: nil, source: SightSource([view]))
+        _ = try await hand.look()
+        let clicked = try await hand.perform(step(.click(mark: 1, double: false, right: false)))
+        #expect(clicked.end == .did)
+        let remembered = await hand.lastClicked
+        #expect(remembered != nil)
+        let typed = try await hand.perform(step(.type("hello", mark: nil, enter: true)))
+        #expect(typed.end == .did, "\(typed.say)")
+        let after = await hand.lastClicked
+        #expect(after == nil)
+    }
+
+    @Test func aTabAfterAnotherFieldMakesTheFocusUnknownAgain() async throws {
+        let email = mark(1, "field", "Email", x: 0.1, y: 0.1, w: 0.4, h: 0.08)
+        let pass = mark(2, "field", "Password", x: 0.6, y: 0.1, w: 0.3, h: 0.08)
+        let view = makeView([email, pass], window: "Sign in", jpeg: "a")
+        let pc = FakePC()
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([view]))
+        _ = try await hand.look()
+        _ = try await hand.perform(step(.click(mark: 1, double: false, right: false)))
+        let tab = try await hand.perform(step(.press(try #require(KeyPress("tab")), times: 1)))
+        #expect(tab.end == .did)
+        let typed = try await hand.perform(step(.press(try #require(KeyPress("a")), times: 1)))
+        #expect(typed.end == .refused)
+        #expect(typed.say.contains("use the box number of another field"))
+        #expect(!pc.acts.contains("press a"))
+    }
+
+    @Test func keysAfterClickingANonSecretFieldAreAllowed() async throws {
+        let email = mark(1, "field", "Email", x: 0.1, y: 0.1, w: 0.4, h: 0.08)
+        let pass = mark(2, "field", "Password", x: 0.6, y: 0.1, w: 0.3, h: 0.08)
+        let view = makeView([email, pass], window: "Sign in", jpeg: "a")
+        let pc = FakePC()
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([view]))
+        _ = try await hand.look()
+        let clicked = try await hand.perform(step(.click(mark: 1, double: false, right: false)))
+        #expect(clicked.end == .did)
+        for keys in ["a", "7", "space", "enter"] {
+            let result = try await hand.perform(step(.press(try #require(KeyPress(keys)), times: 1)))
+            #expect(result.end == .did, "\(keys): \(result.say)")
+        }
+        #expect(pc.acts.first == "click 0.30,0.14 left x1")
+        #expect(pc.acts.contains("press a"))
+    }
+
+    @Test func gamesKeepTheirKeysEvenWithAProtectedLookingField() async throws {
+        let helper = FakeHelper(lists: HelperLists(games: ["Harbor Lights"], windows: ["Harbor Lights"]))
+        let field = mark(1, "field", "Password", x: 0.1, y: 0.1, w: 0.4, h: 0.08)
+        let view = makeView([field], window: "Harbor Lights", jpeg: "a")
+        let pc = FakePC()
+        let hand = makeHand(pc: pc, helper: helper, source: SightSource([view]))
+        _ = try await hand.look()
+        let result = try await hand.perform(step(.press(try #require(KeyPress("w")), times: 1)))
+        #expect(result.end == .did)
+        #expect(pc.acts == ["press w"])
+    }
+
+    @Test func vendorWindowsAreNeverClosedWithKeys() async throws {
+        let hands = "That touches Antcloud's own programs, which keep the PC reachable."
+        for title in ["Antcloud", "Apollo", "Sunshine", "vmauth"] {
+            for keys in ["alt+f4", "ctrl+w"] {
+                let pc = FakePC(), log = Log()
+                let helper = FakeHelper(lists: HelperLists(windows: [title]))
+                let hand = makeHand(pc: pc, helper: helper, source: SightSource([makeView(window: title)]), log: log)
+                let result = try await hand.perform(step(.press(try #require(KeyPress(keys)), times: 1)))
+                #expect(result.end == .refused, "\(title) \(keys)")
+                #expect(result.say == hands, "\(title) \(keys): \(result.say)")
+                #expect(pc.acts.isEmpty && log.asked.isEmpty, "\(title) \(keys)")
+            }
+        }
+    }
+}
+
+// MARK: Unmarked typing after a field was clicked
+
+extension AgentHandTests {
+    private func signInView() -> AgentView {
+        let email = mark(1, "field", "Email", x: 0.1, y: 0.1, w: 0.4, h: 0.08)
+        let password = mark(2, "field", "Password", x: 0.1, y: 0.5, w: 0.4, h: 0.08)
+        return makeView([email, password], window: "Sign in", jpeg: "a")
+    }
+
+    @Test func unmarkedTypingAfterClickingANonSecretFieldIsAllowed() async throws {
+        let view = signInView()
+        let pc = FakePC()
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([view]))
+        let clicked = try await hand.perform(step(.click(mark: 1, double: false, right: false)))
+        #expect(clicked.end == .did)
+        let result = try await hand.perform(step(.type("a@b.com", mark: nil, enter: false)))
+        #expect(result.end == .did, "\(result.say)")
+        #expect(!result.say.contains("Passwords are for the owner to type."))
+        #expect(pc.acts.contains("type a@b.com"))
+    }
+
+    @Test func unmarkedTypingAfterClickingAPasswordFieldIsStillRefused() async throws {
+        let view = signInView()
+        let pc = FakePC()
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([view]))
+        let clicked = try await hand.perform(step(.click(mark: 2, double: false, right: false)))
+        #expect(clicked.end == .did)
+        let result = try await hand.perform(step(.type("secret", mark: nil, enter: false)))
+        #expect(result.end == .refused)
+        #expect(result.say.hasPrefix("Passwords are for the owner to type."))
+        #expect(!pc.acts.contains("type secret"))
+    }
+
+    @Test func unmarkedTypingWithUnknownFocusIsStillRefused() async throws {
+        let view = signInView()
+        let pc = FakePC()
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([view]))
+        let result = try await hand.perform(step(.type("a@b.com", mark: nil, enter: false)))
+        #expect(result.end == .refused)
+        #expect(result.say.hasPrefix("Passwords are for the owner to type."))
+        #expect(pc.acts.isEmpty)
+    }
+
+    @Test func tabAfterClickingEmailRefusesUnmarkedTyping() async throws {
+        let view = signInView()
+        let pc = FakePC()
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([view]))
+        _ = try await hand.perform(step(.click(mark: 1, double: false, right: false)))
+        let tab = try await hand.perform(step(.press(try #require(KeyPress("tab")), times: 1)))
+        #expect(tab.end == .did)
+        #expect(await hand.lastClicked == nil)
+        let result = try await hand.perform(step(.type("a@b.com", mark: nil, enter: false)))
+        #expect(result.end == .refused)
+        #expect(!pc.acts.contains("type a@b.com"))
+    }
+
+    @Test func unmarkedTypingAfterFillIntoANonSecretFieldIsAllowed() async throws {
+        let email = mark(1, "field", "Email", x: 0.1, y: 0.1, w: 0.4, h: 0.08)
+        let password = mark(2, "field", "Password", x: 0.1, y: 0.5, w: 0.4, h: 0.08)
+        let view = makeView([email, password], window: "Form", jpeg: "a")
+        let pc = FakePC()
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([view]))
+        let filled = try await hand.perform(step(.fill("a@b.com", mark: 1)))
+        #expect(filled.end == .did, "\(filled.say)")
+        let result = try await hand.perform(step(.type("more", mark: nil, enter: false)))
+        #expect(result.end == .did, "\(result.say)")
+        #expect(!result.say.contains("Passwords are for the owner to type."))
+        #expect(pc.acts.contains("type more"))
+    }
+}
+
+// MARK: A field that shows only part of the typed text
+
+extension AgentHandTests {
+    @Test func typingIntoANarrowBoxThatShowsPartIsPartlyRight() async throws {
+        let field = mark(5, "field", "Search", x: 0.05, y: 0.05, w: 0.4, h: 0.12)
+        let before = makeView([field], window: "Form", jpeg: "a")
+        let after = makeView([field], words: ["john.doe@example.co"], window: "Form", jpeg: "b")
+        let pc = FakePC()
+        // The picture follows the typing, not the number of looks: a busy Mac takes fewer of them.
+        let hand = AgentHand(pc: pc, helper: nil, on: { _ in }, approve: { _, _ in true },
+                             lookAt: { _, _ in pc.acts.contains { $0.hasPrefix("type") } ? after : before },
+                             changed: { $0.jpeg != $1.jpeg }, now: { Date(timeIntervalSinceReferenceDate: 1000) }, timings: fastTimings())
+        let result = try await hand.perform(step(.type("john.doe@example.com", mark: 5, enter: false)))
+        #expect(result.end == .did, "\(result.say)")
+        #expect(result.say.contains("The box shows only a part of it, and that part is right."))
+        #expect(!result.say.contains("I can read it on the screen."))
+    }
+}
+
+// MARK: A lost line break
+
+extension AgentHandTests {
+    private var twelveMonths: [String] {
+        ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    }
+    private var twelveMonthsText: String { twelveMonths.joined(separator: "\n") }
+
+    @Test func twelveCorrectLinesReadBackCleanly() async throws {
+        let before = makeView(jpeg: "a")
+        let after = makeView(words: twelveMonths, jpeg: "b")
+        let pc = FakePC()
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([before, after, after]))
+        let result = try await hand.perform(step(.type(twelveMonthsText, mark: nil, enter: false)))
+        #expect(result.end == .did, "\(result.say)")
+        #expect(pc.acts == ["type \(twelveMonthsText)"])
+        #expect(result.say.contains("I can read it on the screen."))
+        #expect(!result.say.contains("NOT RIGHT"))
+    }
+
+    @Test func lostLineBreakBetweenTwoLinesIsSaidPlainly() async throws {
+        let joined = ["JanuaryFebruary"] + Array(twelveMonths.dropFirst(2))
+        let before = makeView(jpeg: "a")
+        let after = makeView(words: joined, jpeg: "b")
+        let hand = makeHand(pc: FakePC(), helper: nil, source: SightSource([before, after, after]))
+        let result = try await hand.perform(step(.type(twelveMonthsText, mark: nil, enter: false)))
+        #expect(result.end == .did, "\(result.say)")
+        #expect(result.say.contains("NOT RIGHT: the line break between \"January\" and \"February\" is missing. Put only that right: click between them and press Enter, or clear it and type it again."))
+        #expect(!result.say.contains("I can read it on the screen."))
+    }
+
+    @Test func lostLineBreakWithOneSpaceIsAlsoSaid() async throws {
+        let joined = ["January February"] + Array(twelveMonths.dropFirst(2))
+        let before = makeView(jpeg: "a")
+        let after = makeView(words: joined, jpeg: "b")
+        let hand = makeHand(pc: FakePC(), helper: nil, source: SightSource([before, after, after]))
+        let result = try await hand.perform(step(.type(twelveMonthsText, mark: nil, enter: false)))
+        #expect(result.say.contains("NOT RIGHT: the line break between \"January\" and \"February\" is missing."))
+    }
+
+    @Test func joinedWordsThereBeforeTypingGiveNoLineBreakWarning() async throws {
+        let before = makeView(words: ["JanuaryFebruary"], jpeg: "a")
+        let after = makeView(words: ["JanuaryFebruary"] + Array(twelveMonths.dropFirst(2)), jpeg: "b")
+        let hand = makeHand(pc: FakePC(), helper: nil, source: SightSource([before, after, after]))
+        let result = try await hand.perform(step(.type(twelveMonthsText, mark: nil, enter: false)))
+        #expect(!result.say.contains("NOT RIGHT"))
+        #expect(result.say.contains("I can read it on the screen."))
+    }
+
+    @Test func joinedTextThatIsPartOfASingleTypedLineGivesNoWarning() async throws {
+        let text = "January\nFebruary\nJanuaryFebruary\nMarch\nApril\nMay\nJune\nJuly"
+        let before = makeView(jpeg: "a")
+        let after = makeView(words: ["JanuaryFebruary", "JanuaryFebruary", "March", "April", "May", "June", "July"], jpeg: "b")
+        let hand = makeHand(pc: FakePC(), helper: nil, source: SightSource([before, after, after]))
+        let result = try await hand.perform(step(.type(text, mark: nil, enter: false)))
+        #expect(!result.say.contains("NOT RIGHT"))
+    }
+
+    @Test func lostLineBreakNamesAreClippedToThirtyCharacters() async throws {
+        let a = String(repeating: "a", count: 35), b = String(repeating: "b", count: 35)
+        let before = makeView(jpeg: "a")
+        let after = makeView(words: [a + b], jpeg: "b")
+        let hand = makeHand(pc: FakePC(), helper: nil, source: SightSource([before, after, after]))
+        let result = try await hand.perform(step(.type("\(a)\n\(b)", mark: nil, enter: false)))
+        let clippedA = String(repeating: "a", count: 29) + "…"
+        let clippedB = String(repeating: "b", count: 29) + "…"
+        #expect(result.say.contains("between \"\(clippedA)\" and \"\(clippedB)\" is missing"))
+    }
+}
+
+// MARK: Launchers, the owner's close, another way, one yes, coming back to the front
+
+extension AgentHandTests {
+    @Test func launcherIsNoGameAndOwnerAskedCloseAsksNoProgressQuestion() async throws {
+        let title = "Epic Games Launcher"
+        let helper = FakeHelper(lists: HelperLists(games: [title], windows: [title]))
+        let log = Log()
+        let hand = makeHand(pc: FakePC(), helper: helper, source: SightSource([makeView(window: title)]), log: log, yes: false, ownerWords: "close \(title)")
+        let result = try await hand.perform(step(.close(title)))
+        #expect(result.end == .refused)
+        #expect(log.asked.map(\.why) == [SpokenTrust.plainClose])
+    }
+
+    @Test func ownerAskedCloseWithSaveDialogStillStopsAndAsksNothing() async throws {
+        let title = "Notes"
+        let helper = FakeHelper(lists: HelperLists(windows: [title]), controls: ControlList(window: title, all: []))
+        let log = Log()
+        let hand = makeHand(pc: FakePC(), helper: helper, source: SightSource([makeView(words: ["Save changes?", "Cancel"], window: title)]), log: log, ownerWords: "close Notes")
+        let result = try await hand.perform(step(.close(title)))
+        #expect(result.end == .cant)
+        #expect(result.say.contains("Save changes?"))
+        #expect(log.asked.isEmpty)
+    }
+
+    @Test func refusingTheWayIsNoApprovalAndReportsTheOwnersWords() async throws {
+        let pc = FakePC(), log = Log()
+        let words = "Don't close it with Alt+F4, close it with the mouse"
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([makeView(window: "Notes")]), log: log, reply: .otherWay(words))
+        let result = try await hand.perform(step(.press(try #require(KeyPress("alt+f4")), times: 1)))
+        #expect(result.end == .cant)
+        #expect(pc.acts.isEmpty)
+        #expect(result.say == "The owner does not want it this way. They said: \"\(words)\". Do it the way they said.")
+    }
+
+    @Test func aYesToAQuestionNotCarriedOutIsUsedOnceForTheSameThing() async throws {
+        let delete = mark(4, "button", "Delete", x: 0.2, y: 0.2)
+        let before = makeView([delete], window: "One - Notepad", jpeg: "a")
+        let prompt = makeView([delete], words: ["Save changes?"], window: "One - Notepad", jpeg: "b")
+        let next = makeView([delete], window: "One - Notepad", jpeg: "c")
+        let pc = FakePC(), log = Log()
+        let hand = makeHand(pc: pc, helper: nil, source: SightSource([before, prompt, next]), log: log)
+        let click = step(.click(mark: 4, double: false, right: false))
+        let first = try await hand.perform(click)
+        #expect(first.end == .cant)
+        #expect(log.asked.count == 1)
+        // The same act again uses that one yes, without another question.
+        let second = try await hand.perform(click)
+        #expect(second.end == .did)
+        #expect(log.asked.count == 1)
+        #expect(pc.acts.count == 1)
+        // It is used only once: a third time asks again.
+        _ = try await hand.perform(click)
+        #expect(log.asked.count == 2)
+    }
+
+    @Test func aYesForAnotherWindowOrAnotherStepOrLaterIsNeverUsed() async throws {
+        let delete = mark(4, "button", "Delete", x: 0.2, y: 0.2)
+        let before = makeView([delete], window: "One - Notepad", jpeg: "a")
+        let prompt = makeView([delete], words: ["Save changes?"], window: "One - Notepad", jpeg: "b")
+        let other = makeView([delete], window: "Two - Notepad", jpeg: "c")
+        // Another window asks again.
+        do {
+            let log = Log()
+            let hand = makeHand(pc: FakePC(), helper: nil, source: SightSource([before, prompt, other]), log: log)
+            let click = step(.click(mark: 4, double: false, right: false))
+            _ = try await hand.perform(click)
+            _ = try await hand.perform(click)
+            #expect(log.asked.count == 2)
+        }
+        // Another step on the same window asks again.
+        do {
+            let log = Log()
+            let hand = makeHand(pc: FakePC(), helper: nil, source: SightSource([before, prompt, makeView([delete], window: "One - Notepad", jpeg: "d")]), log: log)
+            _ = try await hand.perform(step(.click(mark: 4, double: false, right: false)))
+            _ = try await hand.perform(step(.press(try #require(KeyPress("delete")), times: 1)))
+            #expect(log.asked.count == 2)
+        }
+        // After ten seconds it is gone.
+        do {
+            let log = Log(), clock = TestClock()
+            let hand = makeHand(pc: FakePC(), helper: nil, source: SightSource([before, prompt, makeView([delete], window: "One - Notepad", jpeg: "d")]), clock: clock, log: log)
+            let click = step(.click(mark: 4, double: false, right: false))
+            _ = try await hand.perform(click)
+            clock.advance(11)
+            _ = try await hand.perform(click)
+            #expect(log.asked.count == 2)
+        }
+    }
+
+    @Test func afterYesToCloseTheSameWindowComesBackAndClosesUnderThatYes() async throws {
+        let title = "Steam"
+        let helper = FakeHelper(lists: HelperLists(windows: [title]), controls: ControlList(window: title, all: []))
+        helper.thenList([HelperLists()])
+        let views = [makeView(window: title, jpeg: "a"), makeView(window: title, jpeg: "b"),
+                     makeView(window: "Desktop", jpeg: "c"), makeView(window: title, jpeg: "d"), makeView(window: "Desktop", jpeg: "e")]
+        let pc = FakePC(), log = Log()
+        let hand = makeHand(pc: pc, helper: helper, source: SightSource(views), log: log, ownerWords: "close \(title)")
+        let result = try await hand.perform(step(.close(title)))
+        #expect(result.end == .did)
+        #expect(log.asked.count == 1)
+        #expect(pc.acts == ["press alt+f4"])
+        #expect(helper.commands.filter { $0.act == "show_window" }.count == 2)
+    }
+
+    @Test func afterYesToCloseAWindowThatCannotComeBackIsNotClosed() async throws {
+        let title = "Steam"
+        let helper = FakeHelper(lists: HelperLists(windows: [title]), controls: ControlList(window: title, all: []))
+        let views = [makeView(window: title, jpeg: "a"), makeView(window: title, jpeg: "b"), makeView(window: "Desktop", jpeg: "c")]
+        let pc = FakePC(), log = Log()
+        let hand = makeHand(pc: pc, helper: helper, source: SightSource(views), log: log, ownerWords: "close \(title)")
+        let result = try await hand.perform(step(.close(title)))
+        #expect(result.end == .cant)
+        #expect(result.say == "\(title) is not in front, so I did not close it.")
+        #expect(pc.acts.isEmpty)
+        #expect(log.asked.count == 1)
+        #expect(helper.commands.filter { $0.act == "show_window" }.count == 2)
     }
 }

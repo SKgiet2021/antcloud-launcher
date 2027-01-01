@@ -124,6 +124,95 @@ func TestSteamUnclearStateIsUnknown(t *testing.T) {
 	}
 }
 
+func TestSteamEmptyOrBrokenLibraryListIsUnknown(t *testing.T) {
+	steam := t.TempDir()
+	write(t, filepath.Join(steam, "steamapps", "appmanifest_1.acf"), acf("1", "A", "4", "0"))
+	list := filepath.Join(steam, "steamapps", "libraryfolders.vdf")
+	path := strings.ReplaceAll(steam, `\`, `\\`)
+	for _, c := range []struct {
+		name, text string
+	}{
+		{"empty file", ""},
+		{"whitespace only", "  \n\t\n"},
+		{"no libraryfolders root", `"other" { "0" { "path" "` + path + `" } }`},
+		{"empty libraryfolders", `"libraryfolders" { }`},
+		{"root is text", `"libraryfolders" "` + path + `"`},
+		{"entry without path", `"libraryfolders" { "0" { "label" "x" } }`},
+		{"empty path", `"libraryfolders" { "0" { "path" "" } }`},
+		{"relative path", `"libraryfolders" { "0" { "path" "SteamLibrary" } }`},
+	} {
+		write(t, list, c.text)
+		if got := steamDownloadState(steam); got != dlUnknown {
+			t.Errorf("%s: got %s, want unknown", c.name, got)
+		}
+	}
+
+	// An active download in a library that could be read still counts.
+	write(t, list, "")
+	write(t, filepath.Join(steam, "steamapps", "appmanifest_1.acf"), acf("1", "A", "1026", "0"))
+	if got := steamDownloadState(steam); got != dlDownloading {
+		t.Fatalf("primary downloading with a broken list: %s", got)
+	}
+	// A valid list with one bad entry is unknown too, but still finds a download in the valid one.
+	second := t.TempDir()
+	write(t, filepath.Join(second, "steamapps", "appmanifest_2.acf"), acf("2", "B", "1026", "0"))
+	write(t, list, `"libraryfolders" { "0" { "path" "`+path+`" } "1" { "path" "`+
+		strings.ReplaceAll(second, `\`, `\\`)+`" } "2" { "label" "bad" } }`)
+	if got := steamDownloadState(steam); got != dlDownloading {
+		t.Fatalf("valid library downloading next to a bad entry: %s", got)
+	}
+	write(t, filepath.Join(second, "steamapps", "appmanifest_2.acf"), acf("2", "B", "4", "0"))
+	write(t, filepath.Join(steam, "steamapps", "appmanifest_1.acf"), acf("1", "A", "4", "0"))
+	if got := steamDownloadState(steam); got != dlUnknown {
+		t.Fatalf("valid list with a bad entry: %s", got)
+	}
+}
+
+func TestSteamLibraryListSkipsNonLibraryKeysAndOldFormat(t *testing.T) {
+	steam, second := t.TempDir(), t.TempDir()
+	write(t, filepath.Join(steam, "steamapps", "appmanifest_1.acf"), acf("1", "A", "4", "0"))
+	write(t, filepath.Join(second, "steamapps", "appmanifest_2.acf"), acf("2", "B", "1026", "0"))
+	p0 := strings.ReplaceAll(steam, `\`, `\\`)
+	p1 := strings.ReplaceAll(second, `\`, `\\`)
+	list := filepath.Join(steam, "steamapps", "libraryfolders.vdf")
+
+	write(t, list, `"libraryfolders" { "contentstatsid" "1234567890" "TimeNextStatsReport" "1700000000" "0" { "path" "`+p0+`" } "1" { "path" "`+p1+`" } }`)
+	if got := steamDownloadState(steam); got != dlDownloading {
+		t.Fatalf("non-library keys hid a download: %s", got)
+	}
+	write(t, filepath.Join(second, "steamapps", "appmanifest_2.acf"), acf("2", "B", "4", "0"))
+	if got := steamDownloadState(steam); got != dlNone {
+		t.Fatalf("finished next to non-library keys: %s", got)
+	}
+
+	// The old format puts the path directly under the digit key.
+	write(t, filepath.Join(second, "steamapps", "appmanifest_2.acf"), acf("2", "B", "1026", "0"))
+	write(t, list, `"libraryfolders" { "contentstatsid" "123" "0" "`+p0+`" "1" "`+p1+`" }`)
+	if got := steamDownloadState(steam); got != dlDownloading {
+		t.Fatalf("old format download: %s", got)
+	}
+	write(t, filepath.Join(second, "steamapps", "appmanifest_2.acf"), acf("2", "B", "4", "0"))
+	if got := steamDownloadState(steam); got != dlNone {
+		t.Fatalf("old format finished: %s", got)
+	}
+
+	// A digit entry without a usable path stays unknown.
+	write(t, list, `"libraryfolders" { "contentstatsid" "123" "0" { "path" "`+p0+`" } "1" { "label" "x" } }`)
+	if got := steamDownloadState(steam); got != dlUnknown {
+		t.Fatalf("digit entry without a path: %s", got)
+	}
+	// No digit entry at all counts like an empty list.
+	write(t, list, `"libraryfolders" { "contentstatsid" "123" "TimeNextStatsReport" "456" }`)
+	if got := steamDownloadState(steam); got != dlUnknown {
+		t.Fatalf("no digit entries: %s", got)
+	}
+	// Steam's own folder still counts while the list is unknown.
+	write(t, filepath.Join(steam, "steamapps", "appmanifest_1.acf"), acf("1", "A", "1026", "0"))
+	if got := steamDownloadState(steam); got != dlDownloading {
+		t.Fatalf("primary download with no digit entries: %s", got)
+	}
+}
+
 func epicManifests(t *testing.T, programData string) string {
 	dir := filepath.Join(programData, "Epic", "EpicGamesLauncher", "Data", "Manifests")
 	if err := os.MkdirAll(dir, 0o755); err != nil {

@@ -36,10 +36,18 @@ public sealed record MoonlightHostTarget(
 
 public sealed record SecondDisplayStatus
 {
+    private readonly string? _state;
+
     public bool Running { get; init; }
     public int? Pid { get; init; }
     public string? Address { get; init; }
     public string? Error { get; init; }
+    /// <summary>idle, notReady, needsPairing, pairing, starting, running or stopping.</summary>
+    public string State { get => _state ?? (Running ? "running" : "idle"); init => _state = value; }
+    /// <summary>Shown to the user while pairing; never written to a log.</summary>
+    public string? Pin { get; init; }
+    /// <summary>linkOff, pcOff, noServer or noPicture, when the state is notReady.</summary>
+    public string? Reason { get; init; }
 
     public static SecondDisplayStatus Idle { get; } = new();
 }

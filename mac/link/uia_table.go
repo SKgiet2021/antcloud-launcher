@@ -101,7 +101,9 @@ const (
 	uiaPropControlType       = 30003
 	uiaPropName              = 30005
 	uiaPropIsEnabled         = 30010
-	uiaPropLabeledBy         = 30028
+	uiaPropAutomationId      = 30011 // UIA_AutomationIdPropertyId
+	uiaPropHelpText          = 30013 // UIA_HelpTextPropertyId
+	uiaPropLabeledBy         = 30018 // UIA_LabeledByPropertyId
 	uiaPropIsPassword        = 30019
 	uiaPropIsOffscreen       = 30022
 	uiaPropIsSelectAvailable = 30036
@@ -111,6 +113,10 @@ const (
 	uiaPropValueIsReadOnly   = 30046
 	uiaPropSelectionSelected = 30079
 	uiaPropToggleState       = 30086
+	uiaPropLegacyName        = 30092 // UIA_LegacyIAccessibleNamePropertyId
+	uiaPropLegacyDescription = 30094 // UIA_LegacyIAccessibleDescriptionPropertyId
+	uiaPropLegacyHelp        = 30097 // UIA_LegacyIAccessibleHelpPropertyId
+	uiaPropFullDescription   = 30159 // UIA_FullDescriptionPropertyId
 
 	uiaPatternInvoke         = 10000
 	uiaPatternSelection      = 10001

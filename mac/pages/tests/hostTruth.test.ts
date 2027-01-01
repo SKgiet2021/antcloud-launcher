@@ -10,6 +10,7 @@ import {
   type StreamStatusWire,
 } from "@/bridge/types";
 import { fmtDate } from "@/lib/nova/format";
+import { STOP_NOT_CONNECTED, STOP_NOT_SENT } from "@/lib/nova/failureText";
 import { MockSessionController } from "@/lib/nova/mockController";
 import type { SessionState } from "@/lib/nova/types";
 import { FakeBridge } from "./fakeBridge";
@@ -150,7 +151,48 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("night plan hours", () => {
+  it("uses the server offset and advances from the moment the clock arrived", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 30, 19, 30));
+    const bridge = new FakeBridge();
+    const controller = new HostSessionController(bridge);
+    controllers.push(controller);
+    bridge.emit(BridgeEvents.planChanged, plan({ isNightPlan: true }));
+    expect(controller.state.night.isOpen).toBe(true);
+    const clock = (serverTime: string) => bridge.emit(BridgeEvents.environmentChanged, { serverTime });
+    clock("2026-12-31T00:29:59.0000000+05:30");
+    expect(controller.state.night.isOpen).toBe(false);
+    vi.advanceTimersByTime(1000);
+    expect(controller.state.night.isOpen).toBe(true);
+    clock("2026-12-31T09:34:59-04:00");
+    expect(controller.state.night.isOpen).toBe(true);
+    vi.advanceTimersByTime(1000);
+    expect(controller.state.night.isOpen).toBe(false);
+    clock("no answer");
+    expect(controller.state.night.isOpen).toBe(true);
+  });
+});
+
 describe("1. controller actions", () => {
+  it("explains an unsent stop and still accepts a local cancellation", async () => {
+    const { bridge, controller } = await make();
+    bridge.responses.set(BridgeMethods.sessionStop, { sent: false, cancelled: false });
+
+    // A reconnect offer: the PC runs, but this Mac was never connected to it.
+    bridge.emit(BridgeEvents.snapshotChanged, snapshot("Ready", iso(1), { reconnectOffered: true }));
+    await expect(controller.stop()).rejects.toThrow(STOP_NOT_CONNECTED);
+    expect(controller.state.snapshot.state).toBe("Ready");
+    expect(controller.state.snapshot.reconnectOffered).toBe(true);
+
+    // Connected before, but the connection to the server was gone at Stop.
+    bridge.emit(BridgeEvents.snapshotChanged, snapshot("Streaming", iso(2), { reconnectOffered: false }));
+    await expect(controller.stop()).rejects.toThrow(STOP_NOT_SENT);
+
+    bridge.responses.set(BridgeMethods.sessionStop, { sent: false, cancelled: true });
+    await expect(controller.stop()).resolves.toBeUndefined();
+  });
+
   it("resolveLeave sends { keep } and reports host confirmation", async () => {
     const { bridge, controller } = await make();
 

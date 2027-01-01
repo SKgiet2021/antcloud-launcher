@@ -10,11 +10,16 @@ public enum PCMessage {
     public static let stillShuttingDown = "Your PC is still shutting down. Try again in a moment."
     public static let couldNotStart = "Your PC could not start. Open Antcloud to see what happened."
     public static let stopQuestion = "Turn off your PC? Your PC shuts down and saves its disk. Save your open work first."
+    public static let stopNotConnected = "This Mac is not connected to your PC, so it could not stop it. Connect first and then stop it, or stop it on the device that is streaming it."
+    public static let stopNotSent = "The stop may not have reached your PC. Without a connection it usually turns itself off after about 90 seconds."
+    /// When session.current gave no reconnect flag, say what is true either way.
+    public static let stopNotSentUnknown = "The stop did not reach your PC, so it may still be on. Open Antcloud to see it."
     public static let stopping = "Turning off your PC."
     public static let alreadyOff = "Your PC is already off."
     public static let nothingStopped = "Nothing was turned off."
     public static let couldNotStop = "Could not turn off your PC. Open Antcloud to see what happened."
     public static let openingStream = "Opening the stream."
+    public static let openingStreamSlow = "Opening your stream. It can take a moment."
     public static let pcOff = "Your PC is off. Start it first."
     public static let stillStarting = "Your PC is still starting. Try again in a moment."
     public static let pcShuttingDown = "Your PC is shutting down."
@@ -37,6 +42,8 @@ public enum PCStopStep: Equatable, Sendable {
 public enum PCControlFailure: Error, Equatable, Sendable {
     case notReady
     case failed(String)
+    /// A connect or start reached the engine and the answer did not arrive in time.
+    case underWay
 }
 
 public enum EngineCallResult: Equatable, Sendable {
@@ -50,16 +57,27 @@ public struct PCStatus: Equatable, Sendable {
     public var placeInLine: Int?
     public var minutesLeft: Int?
     public var onSince: Date?
+    /// Nil when the engine's snapshot does not say whether this is a reconnect offer.
+    public var reconnectOffered: Bool?
+    private(set) var stopNotSent = false
 
-    public init(state: PCState, placeInLine: Int? = nil, minutesLeft: Int? = nil, onSince: Date? = nil) {
+    public init(
+        state: PCState,
+        placeInLine: Int? = nil,
+        minutesLeft: Int? = nil,
+        onSince: Date? = nil,
+        reconnectOffered: Bool? = nil
+    ) {
         self.state = state
         self.placeInLine = placeInLine
         self.minutesLeft = minutesLeft
         self.onSince = onSince
+        self.reconnectOffered = reconnectOffered
     }
 
     /// Reads the answer to `session.current`, or a snapshot event plus the last plan.
-    public init?(snapshot: JSONValue, plan: JSONValue?) {
+    /// `rememberedMinutes` stands in for a missing time left before the plan's own value.
+    public init?(snapshot: JSONValue, plan: JSONValue?, rememberedMinutes: Int? = nil) {
         guard let rawState = snapshot["state"]?.stringValue else { return nil }
         switch rawState {
         case "LoggedOut": state = .loggedOut
@@ -69,7 +87,15 @@ public struct PCStatus: Equatable, Sendable {
         case "Connecting": state = .connecting
         case "Streaming": state = .streaming
         case "KeepAlive": state = .kept
-        case "Cooldown": state = snapshot["startWaits"]?.boolValue == true ? .starting : .shuttingDown
+        case "Cooldown":
+            if snapshot["startWaits"]?.boolValue == true {
+                state = .starting
+            } else if snapshot["error"]?.stringValue == "stopNotSent" {
+                stopNotSent = true
+                state = .problem
+            } else {
+                state = .shuttingDown
+            }
         case "Error": state = .problem
         default: state = .problem
         }
@@ -89,19 +115,20 @@ public struct PCStatus: Equatable, Sendable {
             minutesLeft = nil
             onSince = nil
         } else {
-            if let minutes = timeLeft ?? planLeft {
+            if let minutes = timeLeft ?? rememberedMinutes ?? planLeft {
                 minutesLeft = max(0, minutes)
             } else {
                 minutesLeft = nil
             }
             onSince = snapshot["onSince"]?.stringValue.flatMap(Self.parseDate)
         }
+        reconnectOffered = snapshot["reconnectOffered"]?.boolValue
     }
 
-    public init?(current: JSONValue) {
+    public init?(current: JSONValue, rememberedMinutes: Int? = nil) {
         guard let snapshot = current["snapshot"] else { return nil }
         let plan = current["plan"] == .null ? nil : current["plan"]
-        self.init(snapshot: snapshot, plan: plan)
+        self.init(snapshot: snapshot, plan: plan, rememberedMinutes: rememberedMinutes)
     }
 
     public func summary(checkedAt: Date) -> SessionSummary {
@@ -115,6 +142,7 @@ public struct PCStatus: Equatable, Sendable {
     }
 
     public func spokenAnswer(now: Date = Date(), timeZone: TimeZone = .current) -> String {
+        if stopNotSent { return PCMessage.stopNotSent }
         let first: String
         switch state {
         case .loggedOut:
@@ -195,17 +223,23 @@ public struct PCControl: Sendable {
 
     private let call: Call
     private let showStream: ShowStream
+    private let rememberedMinutes: @Sendable () async -> Int?
 
-    public init(call: @escaping Call, showStream: @escaping ShowStream = { false }) {
+    public init(
+        call: @escaping Call,
+        showStream: @escaping ShowStream = { false },
+        rememberedMinutes: @escaping @Sendable () async -> Int? = { nil }
+    ) {
         self.call = call
         self.showStream = showStream
+        self.rememberedMinutes = rememberedMinutes
     }
 
     public func status() async -> PCReply {
         switch await readStatus() {
         case .success(let status):
             return PCReply(status.spokenAnswer())
-        case .failure(.notReady):
+        case .failure(.notReady), .failure(.underWay):
             return PCReply(PCMessage.notReady)
         case .failure(.failed(_)):
             return PCReply(PCMessage.problem)
@@ -214,11 +248,12 @@ public struct PCControl: Sendable {
 
     public func start() async -> PCReply {
         switch await readStatus() {
-        case .failure(.notReady):
+        case .failure(.notReady), .failure(.underWay):
             return PCReply(PCMessage.notReady)
         case .failure(.failed(_)):
             return PCReply(PCMessage.couldNotStart)
         case .success(let status):
+            if status.stopNotSent { return PCReply(PCMessage.stopNotSent) }
             switch status.state {
             case .loggedOut:
                 return PCReply(PCMessage.signIn)
@@ -231,8 +266,29 @@ public struct PCControl: Sendable {
             case .problem:
                 switch await call("session.dismissError", .null) {
                 case .success:
-                    break
-                case .failure(.notReady):
+                    // Dismissing can leave the PC on, so look again before starting.
+                    switch await readStatus() {
+                    case .failure(.notReady), .failure(.underWay):
+                        return PCReply(PCMessage.notReady)
+                    case .failure(.failed(_)):
+                        return PCReply(PCMessage.couldNotStart)
+                    case .success(let after):
+                        switch after.state {
+                        case .loggedOut:
+                            return PCReply(PCMessage.signIn)
+                        case .starting:
+                            return PCReply(PCMessage.alreadyStarting)
+                        case .ready, .connecting, .streaming, .kept:
+                            return PCReply(PCMessage.alreadyOn)
+                        case .shuttingDown:
+                            return PCReply(PCMessage.stillShuttingDown)
+                        case .problem:
+                            return PCReply(PCMessage.couldNotStart)
+                        case .off:
+                            break
+                        }
+                    }
+                case .failure(.notReady), .failure(.underWay):
                     return PCReply(PCMessage.notReady)
                 case .failure(.failed(_)):
                     return PCReply(PCMessage.couldNotStart)
@@ -246,7 +302,7 @@ public struct PCControl: Sendable {
         switch await call("settings.get", .null) {
         case .success(let value) where value.objectValue != nil:
             settings = value
-        case .failure(.notReady):
+        case .failure(.notReady), .failure(.underWay):
             return PCReply(PCMessage.notReady)
         case .failure(.failed(_)), .success:
             return PCReply(PCMessage.couldNotStart)
@@ -260,6 +316,8 @@ public struct PCControl: Sendable {
         switch await call("session.start", payload) {
         case .success:
             return PCReply(PCMessage.started)
+        case .failure(.underWay):
+            return PCReply(PCMessage.started)
         case .failure(.notReady):
             return PCReply(PCMessage.notReady)
         case .failure(.failed(_)):
@@ -270,11 +328,12 @@ public struct PCControl: Sendable {
     /// Checks the state before asking the person to confirm.
     public func stopStep() async -> PCStopStep {
         switch await readStatus() {
-        case .failure(.notReady):
+        case .failure(.notReady), .failure(.underWay):
             return .reply(PCReply(PCMessage.notReady))
         case .failure(.failed(_)):
             return .reply(PCReply(PCMessage.couldNotStop))
         case .success(let status):
+            if status.stopNotSent { return .reply(PCReply(PCMessage.stopNotSent)) }
             switch status.state {
             case .loggedOut:
                 return .reply(PCReply(PCMessage.signIn))
@@ -287,12 +346,15 @@ public struct PCControl: Sendable {
     }
 
     public func stopConfirmed(onSince: Date?) async -> PCReply {
+        let reconnectOffered: Bool?
         switch await readStatus() {
-        case .failure(.notReady):
+        case .failure(.notReady), .failure(.underWay):
             return PCReply(PCMessage.notReady)
         case .failure(.failed(_)):
             return PCReply(PCMessage.couldNotStop)
         case .success(let status):
+            if status.stopNotSent { return PCReply(PCMessage.stopNotSent) }
+            reconnectOffered = status.reconnectOffered
             switch status.state {
             case .loggedOut:
                 return PCReply(PCMessage.signIn)
@@ -305,9 +367,17 @@ public struct PCControl: Sendable {
         }
 
         switch await call("session.stop", .null) {
-        case .success:
+        case .success(let result):
+            if result["cancelled"]?.boolValue == true { return PCReply("Start cancelled.") }
+            if result["sent"]?.boolValue == false {
+                switch reconnectOffered {
+                case .some(true): return PCReply(PCMessage.stopNotConnected)
+                case .some(false): return PCReply(PCMessage.stopNotSent)
+                case .none: return PCReply(PCMessage.stopNotSentUnknown)
+                }
+            }
             return PCReply(PCMessage.stopping)
-        case .failure(.notReady):
+        case .failure(.notReady), .failure(.underWay):
             return PCReply(PCMessage.notReady)
         case .failure(.failed(_)):
             return PCReply(PCMessage.couldNotStop)
@@ -316,11 +386,12 @@ public struct PCControl: Sendable {
 
     public func openStream() async -> PCReply {
         switch await readStatus() {
-        case .failure(.notReady):
+        case .failure(.notReady), .failure(.underWay):
             return PCReply(PCMessage.notReady)
         case .failure(.failed(_)):
             return PCReply(PCMessage.streamDidNotOpen)
         case .success(let status):
+            if status.stopNotSent { return PCReply(PCMessage.stopNotSent) }
             switch status.state {
             case .loggedOut:
                 return PCReply(PCMessage.signIn)
@@ -343,7 +414,7 @@ public struct PCControl: Sendable {
                 switch await call("settings.get", .null) {
                 case .success(let value) where value.objectValue != nil:
                     settings = value
-                case .failure(.notReady):
+                case .failure(.notReady), .failure(.underWay):
                     return PCReply(PCMessage.notReady)
                 case .failure(.failed(_)), .success:
                     return PCReply(PCMessage.streamDidNotOpen)
@@ -352,6 +423,8 @@ public struct PCControl: Sendable {
                 case .success:
                     _ = await showStream()
                     return PCReply(PCMessage.openingStream)
+                case .failure(.underWay):
+                    return PCReply(PCMessage.openingStreamSlow)
                 case .failure(.notReady):
                     return PCReply(PCMessage.notReady)
                 case .failure(.failed(_)):
@@ -364,7 +437,8 @@ public struct PCControl: Sendable {
     private func readStatus() async -> Result<PCStatus, PCControlFailure> {
         switch await call("session.current", .null) {
         case .success(let value):
-            guard let status = PCStatus(current: value) else {
+            let remembered = await rememberedMinutes()
+            guard let status = PCStatus(current: value, rememberedMinutes: remembered) else {
                 return .failure(.failed("bad reply"))
             }
             return .success(status)

@@ -129,3 +129,14 @@ struct HostCallTests {
         #expect(await router.route(method: "shell.format", payload: .null) == .failure("unknown"))
     }
 }
+
+@Test func onlyTheOwnAIPagesOpenWithoutHttps() {
+    func ok(_ text: String) -> Bool { URL(string: text).map(ShellHostHandler.isAllowed) ?? false }
+    #expect(ok("http://127.0.0.1:8188"))
+    #expect(ok("http://127.0.0.1:27860"))
+    #expect(!ok("http://127.0.0.1:47812"))
+    #expect(!ok("http://127.0.0.1:8188/evil"))
+    #expect(!ok("http://user@127.0.0.1:8188"))
+    #expect(!ok("http://example.com:8188"))
+    #expect(ok("https://antcloud.co/pricing"))
+}

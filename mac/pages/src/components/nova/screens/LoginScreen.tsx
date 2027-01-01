@@ -26,14 +26,17 @@ export function friendlyAuthError(error: unknown, fallback: string, action?: Aut
   if (/no refresh token|no saved session|no stored session/i.test(text)) {
     return "There is no saved sign-in yet. Sign in here once.";
   }
-  if (/network|timed out|timeout|ENOTFOUND|ECONN|fetch failed/i.test(text)) {
-    return "The service couldn't be reached. Check your connection and try again.";
+  if (text === "offline") {
+    return "Antcloud is still starting. Try again in a moment.";
   }
   if (/HTTP\s*429/i.test(text)) {
     return "Too many tries. Wait a few minutes, then try again.";
   }
   if (/HTTP\s*5\d\d|server error|service unavailable/i.test(text)) {
     return "Antcloud is having trouble right now. Try again in a moment.";
+  }
+  if (/network|timed out|timeout|ENOTFOUND|ECONN|fetch failed/i.test(text)) {
+    return "The service couldn't be reached. Check your connection and try again.";
   }
   if (action === "saved") {
     if (/re-?auth|HTTP\s*40[013]|refresh failed|wrong ?token|expired|invalid/i.test(text)) {
@@ -77,7 +80,7 @@ function savedSignInProblem(error: unknown): "offline" | "server" | "refused" | 
   const text = error instanceof Error ? error.message : String(error ?? "");
   if (/keychain access/i.test(text)) return "refused";
   if (/HTTP\s*(429|5\d\d)/i.test(text)) return "server";
-  if (/network|timed out|timeout/i.test(text)) return "offline";
+  if (text.trim() === "offline" || /network|timed out|timeout/i.test(text)) return "offline";
   return null;
 }
 

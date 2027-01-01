@@ -2,8 +2,10 @@
 # Builds Antcloud.app into mac/build/app.noindex. install.sh and share.sh take it from there.
 # --allow-missing continues without the engine or stream window, for testing.
 # ANTCLOUD_SIGN is the certificate to sign with, for example "Apple Development".
-# Without it the app gets a signature that changes with every build, so macOS
-# asks for the Keychain password and the permissions again.
+# Without it, a certificate of our own is taken from the keychain that
+# scripts/own-signature.sh makes once: then macOS keeps the permissions, like the
+# microphone, from build to build. For the sign-in in the Keychain it still asks after
+# every build; only a certificate with an Apple team, like "Apple Development", ends that.
 set -euo pipefail
 # 1 builds the desktop widget; change it to 0 (or run WIDGET=0 ./build.sh) to leave it out.
 WIDGET="${WIDGET:-1}"
@@ -11,7 +13,9 @@ cd "$(dirname "$0")/.."
 allow_missing=0
 [[ "${1:-}" == "--allow-missing" ]] && allow_missing=1
 
-identity="${ANTCLOUD_SIGN:--}"
+identity="${ANTCLOUD_SIGN:-}"
+own_keychain="$HOME/Library/Keychains/antcloud-signing.keychain-db"
+own_name="Antcloud Local Signing"
 build="$(cd .. && pwd)/build"
 app="$build/app.noindex/Antcloud.app"
 web="../pages/out"
@@ -118,8 +122,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 	<key>CFBundleIconFile</key><string>AppIcon</string>
 	<key>CFBundleIconName</key><string>AppIcon</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>1.1.0</string>
-	<key>CFBundleVersion</key><string>2</string>
+	<key>CFBundleShortVersionString</key><string>1.2.0</string>
+	<key>CFBundleVersion</key><string>3</string>
 	<key>NSHumanReadableCopyright</key><string>An independent app for Antcloud cloud PCs, not made by Ant eSports Pvt. Ltd. The stream window is based on Moonlight (GPL 3). See Help &gt; Terms and Legal.</string>
 	<key>LSMinimumSystemVersion</key><string>26.0</string>
 	<key>NSHighResolutionCapable</key><true/>
@@ -198,6 +202,18 @@ fi
 # read the sign-in and hear the microphone. Each part gets only the rights it needs.
 sign() { codesign --force --options runtime --sign "$identity" "$@"; }
 
+if [[ -z "$identity" && -f "$own_keychain" ]]; then
+    # codesign only finds a certificate in the list of keychains. Ours is in it for this moment alone.
+    lists=()
+    while IFS= read -r line; do lists+=("$line"); done < <(security list-keychains -d user | sed -E 's/^ *"//; s/"$//')
+    trap 'security list-keychains -d user -s "${lists[@]}"' EXIT
+    if security find-generic-password -s "Antcloud signing keychain" -w | { read -r word; security unlock-keychain -p "$word" "$own_keychain"; }; then
+        security list-keychains -d user -s "${lists[@]}" "$own_keychain"
+        identity="$own_name"
+    fi
+fi
+identity="${identity:--}"
+
 # Inner parts first: signing the app seals what is inside it.
 if [[ -d "$widget" ]]; then
     sign --entitlements Signing/widget.entitlements "$widget"
@@ -207,9 +223,10 @@ if [[ -d "$window" ]]; then
     sign --entitlements Signing/stream.entitlements "$window"
 fi
 if [[ -d "$app/Contents/Helpers/engine" ]]; then
-    [[ -f "$app/Contents/Helpers/engine/link/antcloud-link" ]] && sign "$app/Contents/Helpers/engine/link/antcloud-link"
+    [[ -f "$app/Contents/Helpers/engine/link/antcloud-link" ]] &&
+        sign --identifier com.antcloud-clone.link "$app/Contents/Helpers/engine/link/antcloud-link"
     [[ -f "$app/Contents/Helpers/engine/antcloud-engine" ]] &&
-        sign --entitlements Signing/engine.entitlements "$app/Contents/Helpers/engine/antcloud-engine"
+        sign --identifier com.antcloud-clone.engine --entitlements Signing/engine.entitlements "$app/Contents/Helpers/engine/antcloud-engine"
 fi
 sign --entitlements Signing/app.entitlements "$app"
 codesign --verify --deep --strict "$app"

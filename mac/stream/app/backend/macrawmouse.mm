@@ -12,6 +12,7 @@ using Clock = std::chrono::steady_clock;
 // Everything here belongs to the main thread
 std::function<void(int, int)> s_Moved;
 id s_Observer;
+id s_GoneObserver;
 bool s_Seen;
 Clock::time_point s_LastMove;
 float s_RestX, s_RestY;
@@ -21,6 +22,13 @@ int s_HeldX, s_HeldY, s_HeldCount;
 constexpr auto k_StillMoving = std::chrono::milliseconds(100);
 // So many pointer movements without a raw one can't come from a mouse
 constexpr int k_SurelyTrackpad = 3;
+
+void forgetMouse()
+{
+    s_Seen = false;
+    s_RestX = s_RestY = 0;
+    s_HeldX = s_HeldY = s_HeldCount = 0;
+}
 
 void listenTo(GCMouse* mouse)
 {
@@ -56,6 +64,18 @@ void macStartRawMouse(std::function<void(int, int)> moved)
                                                              usingBlock:^(NSNotification* note) {
         listenTo((GCMouse*)note.object);
     }] retain];
+    // Without a mouse the trackpad's movements are all there is
+    s_GoneObserver = [[NSNotificationCenter.defaultCenter addObserverForName:GCMouseDidDisconnectNotification
+                                                                      object:nil
+                                                                       queue:NSOperationQueue.mainQueue
+                                                                  usingBlock:^(NSNotification* note) {
+        for (GCMouse* mouse in GCMouse.mice) {
+            if (mouse != note.object) {
+                return;
+            }
+        }
+        forgetMouse();
+    }] retain];
     for (GCMouse* mouse in GCMouse.mice) {
         listenTo(mouse);
     }
@@ -67,14 +87,15 @@ void macStopRawMouse()
         [NSNotificationCenter.defaultCenter removeObserver:s_Observer];
         [s_Observer release];
         s_Observer = nil;
+        [NSNotificationCenter.defaultCenter removeObserver:s_GoneObserver];
+        [s_GoneObserver release];
+        s_GoneObserver = nil;
         for (GCMouse* mouse in GCMouse.mice) {
             mouse.mouseInput.mouseMovedHandler = nil;
         }
     }
     s_Moved = nullptr;
-    s_Seen = false;
-    s_RestX = s_RestY = 0;
-    s_HeldX = s_HeldY = s_HeldCount = 0;
+    forgetMouse();
 }
 
 bool macIsPointerMovementOnly(int* dx, int* dy)

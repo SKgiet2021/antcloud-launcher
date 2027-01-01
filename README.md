@@ -21,7 +21,7 @@
 
 **A real full-screen stream.** Up to 4K and 120 frames a second, as far as your plan and your internet allow, on its own desktop. Swipe with three fingers to go back to your Mac. Or shrink it to a small window that stays on top while you do something else.
 
-**Vega, who uses your PC for you.** Press <kbd>⌃ Control</kbd> <kbd>⌥ Option</kbd> <kbd>Space</kbd> from anywhere, or click her in the title bar, and type or say what you want: "Open Steam and install Hades", "Set the volume to 30", "Turn on dark mode". She looks at the picture of your cloud PC and does it step by step: she sees the screen, clicks and types, opens and moves windows, drags sliders, fills in forms, finds, renames and moves files, looks things up on the web, learns routines you teach her (say, "gaming mode"), and tells you when something on the screen is ready. Move the mouse and she stops. She also knows your hours and your picture settings, and answers those at once.
+**Vega, who uses your PC for you.** Press <kbd>⌃ Control</kbd> <kbd>⌥ Option</kbd> <kbd>Space</kbd> from anywhere, or click her in the title bar, and type or say what you want: "Open Steam and install Hades", "Set the volume to 30", "Turn on dark mode". She looks at the picture of your cloud PC and does it step by step with the mouse, like you would: she sees the screen, clicks and types, opens and moves windows, drags sliders, fills in forms, finds, renames and moves files, looks things up on the web, learns routines you teach her (say, "gaming mode"), and tells you when something on the screen is ready. Say "use only the mouse" and she keeps to it, or "show me how" and she points at the next click. Move the mouse and she stops. She also knows your hours and your picture settings, and answers those at once.
 
 **Two ways to talk to Vega.** Under **Who does the work** in **Settings > Vega**, pick the way that fits you:
 
@@ -52,7 +52,7 @@ What you type to Vega always goes to the assistant, whichever way you pick. New 
 
 **Talk, and type what you copied.** Your microphone works in the PC, and one shortcut types your copied text there.
 
-**Drop a file on it.** Drag files onto the app or the stream, and they land on the PC in Downloads, in the folder From Mac. And the PC can turn itself off when your Steam or Epic downloads finish. Both need the [helper](#questions).
+**Files both ways.** Drag files onto the app or the stream, and they land on the PC in Downloads, in the folder From Mac. What you put into Downloads, To Mac on the PC comes to Downloads, From PC on your Mac. And the PC can turn itself off when your Steam or Epic downloads finish. Both need the [helper](#questions).
 
 **A widget and Siri.** Your hours sit on your desktop as a little space game, and "Start my PC in Antcloud" works by voice.
 

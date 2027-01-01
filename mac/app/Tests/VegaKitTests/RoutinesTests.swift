@@ -136,6 +136,15 @@ private let gaming = Routine(name: "Gaming Mode", steps: ["Close the browser", "
         Routine(name: "Seed", steps: ["Open wallet", "Type seed phrase"]),
         Routine(name: "PIN", steps: ["Type pin 4821"]),
         Routine(name: "Secret", steps: ["Open https://x.test", "Copy ghp_abcdefghijklmnopqrstuvwxyz012345"]),
+        Routine(name: "One time", steps: ["Enter OTP 4821"]),
+        Routine(name: "Authenticator", steps: ["Type TOTP 4821"]),
+        Routine(name: "Two factor", steps: ["Enter 2FA code 4821"]),
+        Routine(name: "Multi factor", steps: ["Enter mfa 4821"]),
+        Routine(name: "One time only", steps: ["Enter one-time 4821"]),
+        Routine(name: "Passcode", steps: ["Enter passcode 4821"]),
+        Routine(name: "Card check", steps: ["Enter CVV 123"]),
+        Routine(name: "Card short", steps: ["Enter CVC 123"]),
+        Routine(name: "MFA settings", steps: ["Open the mfa settings page"]),
     ]
     for routine in bad {
         let sentence = routines.keep(routine)

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -48,6 +49,8 @@ const (
 	mbSetForeground = 0x00010000
 	mbDefault2      = 0x00000100
 	idYes           = 6
+	idNo            = 7
+	wmCommand       = 0x0111
 
 	clsctxAll    = 23
 	clsctxInproc = 1
@@ -75,6 +78,20 @@ var (
 	pcSendTimeout  = pcUser32.NewProc("SendMessageTimeoutW")
 	pcDwmCloaked   = pcDwmapi.NewProc("DwmGetWindowAttribute")
 	pcCoCreate     = pcOle32.NewProc("CoCreateInstance")
+	pcMsgBoxTimed  = pcUser32.NewProc("MessageBoxTimeoutW")
+	pcPostMessage  = pcUser32.NewProc("PostMessageW")
+	pcEnumThread   = pcUser32.NewProc("EnumThreadWindows")
+	pcThreadId     = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetCurrentThreadId")
+
+	pcAskMu   sync.Mutex
+	pcAskTid  uintptr
+	pcAskStop = syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
+		if windows.IsWindowVisible(windows.HWND(hwnd)) {
+			// WM_COMMAND with IDNO is the same as pressing No.
+			pcPostMessage.Call(hwnd, wmCommand, idNo, 0)
+		}
+		return 1
+	})
 
 	pcClsidMMDeviceEnumerator = windows.GUID{Data1: 0xbcde0395, Data2: 0xe52f, Data3: 0x467c,
 		Data4: [8]byte{0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}}
@@ -84,7 +101,10 @@ var (
 		Data4: [8]byte{0x97, 0x22, 0x0c, 0xf7, 0x40, 0x78, 0x22, 0x9a}}
 )
 
-func askPC(name string, alreadyPaired bool) bool {
+// askPC asks the pairing question with a time limit a little shorter than the
+// Mac's request, and closes it when the request ends. A question nobody
+// answers is a no.
+func askPC(ctx context.Context, name string, alreadyPaired bool) bool {
 	text := pcPairText(name, alreadyPaired)
 	t, err := windows.UTF16PtrFromString(text)
 	if err != nil {
@@ -94,8 +114,71 @@ func askPC(name string, alreadyPaired bool) bool {
 	if err != nil {
 		return false
 	}
-	r, err := windows.MessageBox(0, t, title, mbYesNo|mbIconQuestion|mbTopmost|mbSetForeground|mbDefault2)
-	return err == nil && r == idYes
+	flags := uintptr(mbYesNo | mbIconQuestion | mbTopmost | mbSetForeground | mbDefault2)
+	ms := uint32(pcPairWait / time.Millisecond)
+	if deadline, ok := ctx.Deadline(); ok {
+		left := time.Until(deadline) - 500*time.Millisecond
+		if left < 100*time.Millisecond {
+			left = 100 * time.Millisecond
+		}
+		if n := uint32(left / time.Millisecond); n < ms {
+			ms = n
+		}
+	}
+	done := make(chan bool, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		tid, _, _ := pcThreadId.Call()
+		pcAskMu.Lock()
+		pcAskTid = tid
+		stopped := ctx.Err() != nil
+		pcAskMu.Unlock()
+		if stopped {
+			pcAskMu.Lock()
+			if pcAskTid == tid {
+				pcAskTid = 0
+			}
+			pcAskMu.Unlock()
+			done <- false
+			return
+		}
+		var yes bool
+		if pcMsgBoxTimed.Find() == nil {
+			r, _, _ := pcMsgBoxTimed.Call(0, uintptr(unsafe.Pointer(t)), uintptr(unsafe.Pointer(title)), flags, 0, uintptr(ms))
+			yes = r == idYes
+		} else {
+			r, err := windows.MessageBox(0, t, title, uint32(flags))
+			yes = err == nil && r == idYes
+		}
+		runtime.KeepAlive(t)
+		runtime.KeepAlive(title)
+		pcAskMu.Lock()
+		if pcAskTid == tid {
+			pcAskTid = 0
+		}
+		pcAskMu.Unlock()
+		done <- yes
+	}()
+	select {
+	case yes := <-done:
+		return yes
+	case <-ctx.Done():
+		pcAskMu.Lock()
+		tid := pcAskTid
+		pcAskMu.Unlock()
+		if tid != 0 {
+			pcEnumThread.Call(tid, pcAskStop, 0)
+		}
+		timer := time.NewTimer(pcPairGrace)
+		defer timer.Stop()
+		select {
+		case yes := <-done:
+			return yes
+		case <-timer.C:
+			return false
+		}
+	}
 }
 
 // hideControlsWindow starts the helper with no window of its own.
@@ -108,7 +191,7 @@ func hideControlsWindow(cmd *exec.Cmd) {
 // and writes no log.
 func controlsHelperMain() int {
 	useRealPixels()
-	view, err := pcReadControls(nil)
+	view, err := pcReadControlsHint(nil, os.Getenv(pcTaskbarHintEnv))
 	res := pcControlsResult{View: view}
 	if errors.Is(err, errPCSlow) {
 		res.Slow = true
@@ -445,13 +528,47 @@ func showPCWindow(w Window) error {
 	if r, _, _ := pcIsIconic.Call(w.handle); r != 0 {
 		pcShowWindow.Call(w.handle, swRestore)
 	}
+	// What Windows answers is not reliable: look which window is in front.
+	front := func() bool {
+		pcSetForegrnd.Call(w.handle)
+		for i := 0; i < 6; i++ {
+			if fg, _, _ := pcForeground.Call(); fg == w.handle {
+				return true
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		return false
+	}
+	if front() {
+		return nil
+	}
 	// Windows lets a background program take the foreground only after a key.
 	pcKeybdEvent.Call(vkMenu, 0, 0, 0)
 	pcKeybdEvent.Call(vkMenu, 0, keyeventfKeyUp, 0)
-	if r, _, _ := pcSetForegrnd.Call(w.handle); r == 0 {
-		return errors.New("Windows did not bring the window to the front")
+	if front() {
+		return nil
 	}
-	return nil
+	// Last way: share the input of the window in front for a moment.
+	fg, _, _ := pcForeground.Call()
+	if fg != 0 {
+		if hung, _, _ := pcIsHung.Call(fg); hung != 0 {
+			return errors.New("Windows did not bring the window to the front")
+		}
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		other, _, _ := pcWinPid.Call(fg, 0)
+		own := uintptr(windows.GetCurrentThreadId())
+		if other != 0 && other != own {
+			if ok, _, _ := pcAttachInput.Call(own, other, 1); ok != 0 {
+				defer pcAttachInput.Call(own, other, 0)
+			}
+		}
+	}
+	pcBringToTop.Call(w.handle)
+	if front() {
+		return nil
+	}
+	return errors.New("Windows did not bring the window to the front")
 }
 
 func pcFolder(name string) (string, error) {
@@ -637,6 +754,11 @@ var (
 	pcWinPid       = pcUser32.NewProc("GetWindowThreadProcessId")
 	pcInputDesktop = pcUser32.NewProc("OpenInputDesktop")
 	pcCloseDesktop = pcUser32.NewProc("CloseDesktop")
+	pcFindWindow   = pcUser32.NewProc("FindWindowW")
+	pcFindWindowEx = pcUser32.NewProc("FindWindowExW")
+	pcAttachInput  = pcUser32.NewProc("AttachThreadInput")
+	pcBringToTop   = pcUser32.NewProc("BringWindowToTop")
+	pcGetClassName = pcUser32.NewProc("GetClassNameW")
 	pcIsHung       = pcUser32.NewProc("IsHungAppWindow")
 	pcMTAUsage     = pcOle32.NewProc("CoIncrementMTAUsage")
 	pcOleAuto      = windows.NewLazySystemDLL("oleaut32.dll")
@@ -793,6 +915,10 @@ func pcControls() (ControlView, error) { return pcReadControls(nil) }
 // menu or popup that is a separate top-level window of the same program. step
 // hears how far it got, for the check; it is never told a name.
 func pcReadControls(step func(stage, detail string)) (ControlView, error) {
+	return pcReadControlsHint(step, "")
+}
+
+func pcReadControlsHint(step func(stage, detail string), cachedTaskbarKey string) (ControlView, error) {
 	var view ControlView
 	say := func(stage, format string, a ...any) {
 		if step != nil {
@@ -845,7 +971,17 @@ func pcReadControls(step func(stage, detail string)) (ControlView, error) {
 		say("UI Automation", "started, knows time limits: %v", version2)
 		reader := &uiaReader{sys: uiaWindows{}, until: until, step: step}
 		defer reader.release(uia)
-		view.Items, view.Partial, err = reader.read(uia, version2, append([]uintptr{fg}, popups...))
+		// An open menu comes first: a full page behind it can use up the time.
+		var order, rest []uintptr
+		for _, hwnd := range popups {
+			if pcClassName(hwnd) == "#32768" {
+				order = append(order, hwnd)
+			} else {
+				rest = append(rest, hwnd)
+			}
+		}
+		order = append(append(order, fg), rest...)
+		view.Items, view.Partial, err = reader.read(uia, version2, order)
 		// Windows does not always say no: it may show an empty window, or only
 		// the buttons of its frame.
 		if pcAbove(fg) {
@@ -854,23 +990,239 @@ func pcReadControls(step func(stage, detail string)) (ControlView, error) {
 		if now, _, _ := pcForeground.Call(); err == nil && now != fg {
 			return errPCMoved
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		// The taskbar comes after the front window and never changes its answer.
+		if !pcIsTaskbarClass(pcClassName(fg)) && !pcFullscreenGame(fg, view.Width, view.Height) {
+			pcFillTaskbar(&view, uia, version2, reader.sys, until, cachedTaskbarKey, step)
+		}
+		return nil
 	})
 	return view, err
 }
 
+// pcFillTaskbar reads the taskbar and its overflow on the same automation
+// thread. Time, errors and a missing answer all only leave it empty.
+func pcFillTaskbar(view *ControlView, uia unsafe.Pointer, version2 bool, sys uiaSystem,
+	until time.Time, cachedKey string, step func(stage, detail string)) {
+	wins := pcTaskbarWindows(view.Width, view.Height)
+	if len(wins) == 0 {
+		return
+	}
+	key := pcTaskbarKeyOf(wins)
+	view.TaskbarKey = key
+	if cachedKey != "" && cachedKey == key {
+		view.TaskbarCached = true
+		return
+	}
+	left := time.Until(until)
+	if left > pcTaskbarRead {
+		left = pcTaskbarRead
+	}
+	if left <= 0 {
+		return
+	}
+	ms := int(left / time.Millisecond)
+	if ms < 1 {
+		ms = 1
+	}
+	handles := make([]uintptr, len(wins))
+	for i, w := range wins {
+		handles[i] = w.hwnd
+	}
+	reader := &uiaReader{
+		sys: sys, until: time.Now().Add(left), wanted: pcTaskbarKinds,
+		connMs: ms, transMs: ms, step: step,
+	}
+	items, cut, err := reader.read(uia, version2, handles)
+	if err != nil || (cut && len(items) == 0) {
+		return
+	}
+	view.Taskbar = items
+	view.TaskbarDone = !cut
+}
+
+type pcTaskbarWindow struct {
+	hwnd uintptr
+	rect pcRect
+}
+
 var (
-	pcPopMu   sync.Mutex
-	pcPopFg   uintptr
-	pcPopPid  uint32
-	pcPopList []uintptr
-	pcPopEach = syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
-		if hwnd != pcPopFg && pcIsPopup(hwnd) {
-			pcPopList = append(pcPopList, hwnd)
+	pcTrayMu      sync.Mutex
+	pcTrayHandles []uintptr
+	pcTrayEach    = syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
+		if strings.EqualFold(pcClassName(hwnd), "Shell_SecondaryTrayWnd") {
+			pcTrayHandles = append(pcTrayHandles, hwnd)
 		}
 		return 1
 	})
 )
+
+func pcClassName(hwnd uintptr) string {
+	var buf [256]uint16
+	n, _, _ := pcGetClassName.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n == 0 {
+		return ""
+	}
+	if int(n) > len(buf) {
+		n = uintptr(len(buf))
+	}
+	return windows.UTF16ToString(buf[:int(n)])
+}
+
+func pcFindWindowClass(class string) uintptr {
+	p, err := windows.UTF16PtrFromString(class)
+	if err != nil {
+		return 0
+	}
+	r, _, _ := pcFindWindow.Call(uintptr(unsafe.Pointer(p)), 0)
+	runtime.KeepAlive(p)
+	return r
+}
+
+// pcTaskbarWindows finds the taskbar on the main screen and an open tray
+// overflow window, only when they are visible.
+func pcTaskbarWindows(w, h int) []pcTaskbarWindow {
+	var wins []pcTaskbarWindow
+	add := func(hwnd uintptr) {
+		if hwnd == 0 || !windows.IsWindowVisible(windows.HWND(hwnd)) {
+			return
+		}
+		var cloaked uint32
+		if hr, _, _ := pcDwmCloaked.Call(hwnd, dwmwaCloaked, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked)); int32(hr) == 0 && cloaked != 0 {
+			return
+		}
+		var r pcRect
+		if ok, _, _ := pcGetWinRect.Call(hwnd, uintptr(unsafe.Pointer(&r))); ok == 0 {
+			return
+		}
+		if r.right <= r.left || r.bottom <= r.top {
+			return
+		}
+		if r.right <= 0 || r.left >= int32(w) || r.bottom <= 0 || r.top >= int32(h) {
+			return
+		}
+		wins = append(wins, pcTaskbarWindow{hwnd: hwnd, rect: r})
+	}
+	add(pcFindWindowClass("Shell_TrayWnd"))
+	pcTrayMu.Lock()
+	pcTrayHandles = nil
+	_ = windows.EnumWindows(pcTrayEach, nil)
+	secondaries := append([]uintptr(nil), pcTrayHandles...)
+	pcTrayMu.Unlock()
+	sort.Slice(secondaries, func(i, j int) bool { return secondaries[i] < secondaries[j] })
+	for _, hwnd := range secondaries {
+		if hwnd != pcFindWindowClass("Shell_TrayWnd") { // never twice
+			add(hwnd)
+		}
+	}
+	overflow := "NotifyIconOverflowWindow"
+	if pcVersion() >= 11 {
+		overflow = "TopLevelWindowForOverflowXamlIsland"
+	}
+	add(pcFindWindowClass(overflow))
+	return wins
+}
+
+func pcTaskbarKeyOf(wins []pcTaskbarWindow) string {
+	var b strings.Builder
+	for i, w := range wins {
+		if i > 0 {
+			b.WriteByte(';')
+		}
+		fmt.Fprintf(&b, "%d:%d,%d,%d,%d", w.hwnd, w.rect.left, w.rect.top, w.rect.right, w.rect.bottom)
+	}
+	return b.String()
+}
+
+// pcFullscreenGame is true when a game covers the whole main screen, so the
+// taskbar is not worth looking at. The desktop and Explorer do not count.
+func pcFullscreenGame(fg uintptr, w, h int) bool {
+	if fg == 0 || w <= 0 || h <= 0 {
+		return false
+	}
+	if pcIsDesktopClass(pcClassName(fg)) {
+		return false
+	}
+	if pcProcessProgram(pcWindowPid(fg)) == "explorer" {
+		return false
+	}
+	r, ok := pcVisibleRect(fg)
+	if !ok {
+		return false
+	}
+	return pcFullscreenCovers(r, w, h)
+}
+
+var (
+	pcPopMu    sync.Mutex
+	pcPopFg    uintptr
+	pcPopPid   uint32
+	pcPopShell bool
+	pcPopCands []pcWindowFacts
+	pcPopEach  = syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
+		if hwnd != 0 && hwnd != pcPopFg {
+			pcPopCands = append(pcPopCands, pcPopFacts(hwnd))
+		}
+		return 1
+	})
+)
+
+// pcPopFacts is called with pcPopMu held.
+func pcPopFacts(hwnd uintptr) pcWindowFacts {
+	f := pcWindowFacts{handle: hwnd, visible: windows.IsWindowVisible(windows.HWND(hwnd))}
+	if !f.visible {
+		return f
+	}
+	var cloaked uint32
+	if hr, _, _ := pcDwmCloaked.Call(hwnd, dwmwaCloaked, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked)); int32(hr) == 0 && cloaked != 0 {
+		f.cloaked = true
+		return f
+	}
+	if f.pid = pcWindowPid(hwnd); f.pid == 0 {
+		return f
+	}
+	style, _, _ := pcGetLongPtr.Call(hwnd, gwlStyle)
+	f.popup = uint32(style)&wsPopup != 0
+	if f.pid == pcPopPid {
+		f.owned = pcOwnedBy(hwnd, pcPopFg)
+	}
+	f.menu = pcClassName(hwnd) == "#32768"
+	if pcPopShell || f.menu {
+		var r pcRect
+		if ok, _, _ := pcGetWinRect.Call(hwnd, uintptr(unsafe.Pointer(&r))); ok != 0 {
+			f.rect = r
+		}
+	}
+	return f
+}
+
+// pcAddCoreWindows adds the windows EnumWindows leaves out: since Windows 8 it
+// lists desktop programs only, so the Start menu is never among them.
+// Called with pcPopMu held.
+func pcAddCoreWindows() {
+	class, err := windows.UTF16PtrFromString("Windows.UI.Core.CoreWindow")
+	if err != nil {
+		return
+	}
+	known := map[uintptr]bool{pcPopFg: true}
+	for _, c := range pcPopCands {
+		known[c.handle] = true
+	}
+	prev := uintptr(0)
+	for i := 0; i < 100; i++ {
+		prev, _, _ = pcFindWindowEx.Call(0, prev, uintptr(unsafe.Pointer(class)), 0)
+		if prev == 0 {
+			break
+		}
+		if !known[prev] {
+			known[prev] = true
+			pcPopCands = append(pcPopCands, pcPopFacts(prev))
+		}
+	}
+	runtime.KeepAlive(class)
+}
 
 func pcWindowPid(hwnd uintptr) uint32 {
 	var pid uint32
@@ -878,41 +1230,68 @@ func pcWindowPid(hwnd uintptr) uint32 {
 	return pid
 }
 
-func pcIsPopup(hwnd uintptr) bool {
-	if !windows.IsWindowVisible(windows.HWND(hwnd)) {
-		return false
+// pcProcessFileName is the process's exe name, like "SearchHost.exe".
+func pcProcessFileName(pid uint32) string {
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ""
 	}
-	var cloaked uint32
-	if hr, _, _ := pcDwmCloaked.Call(hwnd, dwmwaCloaked, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked)); int32(hr) == 0 && cloaked != 0 {
-		return false
+	defer windows.CloseHandle(process)
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n := uint32(len(buf))
+	if windows.QueryFullProcessImageName(process, 0, &buf[0], &n) != nil {
+		return ""
 	}
-	if pid := pcWindowPid(hwnd); pid == 0 || pid != pcPopPid {
-		return false
-	}
+	return filepath.Base(windows.UTF16ToString(buf[:n]))
+}
+
+func pcOwnedBy(hwnd, root uintptr) bool {
 	owner, _, _ := pcGetWindow.Call(hwnd, gwOwner)
-	owned := false
 	for i := 0; i < 8 && owner != 0; i++ {
-		if owner == pcPopFg {
-			owned = true
-			break
+		if owner == root {
+			return true
 		}
 		owner, _, _ = pcGetWindow.Call(owner, gwOwner)
 	}
-	if !owned {
-		return false
-	}
-	style, _, _ := pcGetLongPtr.Call(hwnd, gwlStyle)
-	return uint32(style)&wsPopup != 0
+	return false
 }
 
 func pcPopups(fg uintptr) []uintptr {
+	if fg == 0 {
+		return nil
+	}
 	pid := pcWindowPid(fg)
 	if pid == 0 {
 		return nil
 	}
+	program := pcProcessFileName(pid)
+	shell := pcIsShellSurface(program)
+	w, _, _ := pcMetrics.Call(smCXScreen)
+	h, _, _ := pcMetrics.Call(smCYScreen)
+	screenW, screenH := int(int32(w)), int(int32(h))
 	pcPopMu.Lock()
 	defer pcPopMu.Unlock()
-	pcPopFg, pcPopPid, pcPopList = fg, pid, nil
+	pcPopFg, pcPopPid, pcPopShell = fg, pid, shell
+	pcPopCands = nil
 	_ = windows.EnumWindows(pcPopEach, nil)
-	return append([]uintptr(nil), pcPopList...)
+	if shell {
+		pcAddCoreWindows()
+	}
+	cands := pcPopCands
+	programs := map[uint32]string{}
+	for i := range cands {
+		c := &cands[i]
+		if !c.visible || c.cloaked || c.pid == 0 || !shell && !c.menu {
+			continue
+		}
+		name, ok := programs[c.pid]
+		if !ok {
+			name = pcProcessFileName(c.pid)
+			programs[c.pid] = name
+		}
+		c.program = name
+	}
+	out := pcChoosePopups(fg, pid, program, cands, screenW, screenH)
+	pcPopCands = nil
+	return out
 }

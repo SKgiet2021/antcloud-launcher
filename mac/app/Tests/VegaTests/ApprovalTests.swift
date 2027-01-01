@@ -59,5 +59,7 @@ struct ApprovalTests {
         #expect(Model.costsMoney("Click Buy now", "This can delete something."))
         #expect(Model.costsMoney("Click OK", "This can cost money."))
         #expect(!Model.costsMoney("Delete notes.txt", "This can delete something."))
+        #expect(!Model.costsMoney("Move Buy milk.txt from Documents to the Recycle Bin", "This can delete something.", files: ["Buy milk.txt", "Documents"]))
+        #expect(Model.costsMoney("Buy the game", "This can cost money.", files: ["the game"]))
     }
 }

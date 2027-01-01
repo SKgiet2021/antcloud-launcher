@@ -229,6 +229,15 @@ private func oaiWaitConnected(_ server: OAIFakeServer, _ connection: Int = 0, he
     }
 }
 
+/// Opens a fresh session on the given connection and waits for it to be ready.
+private func oaiReadyOn(_ server: OAIFakeServer, _ log: OAIEventLog, connection: Int) async throws {
+    try await oaiWaitConnected(server, connection)
+    server.send(#"{"type":"session.created","session":{}}"#, to: connection)
+    try await oaiPoll { server.messages(on: connection).count == 1 }
+    server.send(#"{"type":"session.updated","session":{}}"#, to: connection)
+    _ = try await log.until { $0.filter { $0 == .ready }.count == connection + 1 }
+}
+
 /// Starts a talk against a local server and opens the session up to ready.
 private func oaiReady(
     key: String = "key-stays-in-the-header",
@@ -384,10 +393,12 @@ private func oaiClose(_ talk: OpenAILiveTalk, _ log: OAIEventLog, _ reader: Task
     #expect(try frames(#"{"type":"response.output_audio.delta","item_id":"a1","delta":"not base64!!!"}"#) == [])
     #expect(try frames(#"{"type":"response.output_item.added","item":{"id":"a1","type":"message"}}"#) == [.itemAdded(itemId: "a1", type: "message")])
     #expect(try frames(#"{"type":"response.function_call_arguments.done","item_id":"fc1","call_id":"call_1","name":"open_app","arguments":"{\"task\":\"Steam\"}"}"#)
-        == [.functionCall(.init(itemId: "fc1", callId: "call_1", name: "open_app", arguments: #"{"task":"Steam"}"#))])
-    #expect(try frames(#"{"type":"response.created","response":{"id":"r1"}}"#) == [.responseCreated])
+        == [.functionCall(.init(itemId: "fc1", callId: "call_1", name: "open_app", arguments: #"{"task":"Steam"}"#), responseId: "")])
+    #expect(try frames(#"{"type":"response.function_call_arguments.done","response_id":"r1","item_id":"fc1","call_id":"call_1","name":"open_app","arguments":"{}"}"#)
+        == [.functionCall(.init(itemId: "fc1", callId: "call_1", name: "open_app", arguments: "{}"), responseId: "r1")])
+    #expect(try frames(#"{"type":"response.created","response":{"id":"r1"}}"#) == [.responseCreated(id: "r1")])
     let done = try frames(#"{"type":"response.done","response":{"id":"r1","status":"cancelled","output":[{"type":"function_call","id":"fc1","call_id":"call_1","name":"do_on_pc","arguments":"{}"}]}}"#)
-    #expect(done == [.responseDone(status: "cancelled", calls: [.init(itemId: "fc1", callId: "call_1", name: "do_on_pc", arguments: "{}")])])
+    #expect(done == [.responseDone(id: "r1", status: "cancelled", calls: [.init(itemId: "fc1", callId: "call_1", name: "do_on_pc", arguments: "{}")])])
     #expect(try frames(#"{"type":"error","error":{"code":"insufficient_quota","type":"insufficient_quota","message":"no credit"}}"#)
         == [.serverError(code: "insufficient_quota", type: "insufficient_quota", message: "no credit", about: nil)])
     #expect(try frames(#"{"type":"unknown.event","x":1}"#) == [])
@@ -692,10 +703,12 @@ private func oaiSamples(_ data: Data) -> [Int16] {
     defer { reader.cancel() }
 
     server.send(#"{"type":"response.created","response":{"id":"r1"}}"#)
+    server.send(#"{"type":"response.output_audio_transcript.delta","item_id":"a1","delta":"On it"}"#)
+    _ = try await log.until { $0.contains(.said("On it")) }
     server.send(#"{"type":"response.function_call_arguments.done","item_id":"fc1","call_id":"call_1","name":"do_on_pc","arguments":"{\"task\":\"Open Steam\",\"count\":2,\"flag\":true,\"nested\":{\"a\":1},\"nothing\":null}"}"#)
-    _ = try await log.until { $0.contains(.call(id: "call_1", name: "do_on_pc", arguments: ["task": "Open Steam", "count": "2", "flag": "true", "nested": "{\"a\":1}", "nothing": "null"])) }
-
-    // The answer item goes out at once, but response.create waits for the running response.
+    // The call is held until its response finishes, but its answer can go out already.
+    try await Task.sleep(for: .milliseconds(25))
+    #expect(await log.events.filter { if case .call = $0 { true } else { false } }.isEmpty)
     await talk.answer(id: "call_1", name: "do_on_pc", result: "Done. Opened Steam.", when: "WHEN_IDLE")
     try await oaiPoll {
         server.messages(on: 0).contains { oaiParse($0.text)?["item"].flatMap { ($0 as? [String: Any])?["type"] as? String } == "function_call_output" }
@@ -708,11 +721,16 @@ private func oaiSamples(_ data: Data) -> [Int16] {
     #expect(createsSoFar.isEmpty)
 
     server.send(#"{"type":"response.done","response":{"id":"r1","status":"completed","output":[]}}"#)
-    _ = try await log.until { $0.contains(.turnDone) }
+    _ = try await log.until { $0.contains(.call(id: "call_1", name: "do_on_pc", arguments: ["task": "Open Steam", "count": "2", "flag": "true", "nested": "{\"a\":1}", "nothing": "null"])) && $0.contains(.turnDone) }
     try await oaiPoll { server.messages(on: 0).filter { oaiParse($0.text)?["type"] as? String == "response.create" }.count == 1 }
 
     // SILENT sends the result only; WHEN_IDLE while idle asks for a response straight away.
-    server.send(#"{"type":"response.done","response":{"id":"r2","status":"completed","output":[]}}"#)
+    server.send(#"{"type":"response.done","response":{"id":"r2","status":"completed","output":[{"type":"function_call","id":"fc2","call_id":"call_2","name":"do_on_pc","arguments":"{}"},{"type":"function_call","id":"fc3","call_id":"call_3","name":"stop_task","arguments":"{}"}]}}"#)
+    _ = try await log.until { events in
+        events.filter { $0 == .turnDone }.count == 2
+            && events.contains(.call(id: "call_2", name: "do_on_pc", arguments: [:]))
+            && events.contains(.call(id: "call_3", name: "stop_task", arguments: [:]))
+    }
     await talk.answer(id: "call_2", name: "do_on_pc", result: "Added.", when: "SILENT")
     try await oaiPoll { server.messages(on: 0).contains { oaiParse($0.text).flatMap { ($0["item"] as? [String: Any])?["call_id"] as? String } == "call_2" } }
     try await Task.sleep(for: .milliseconds(25))
@@ -736,6 +754,10 @@ private func oaiSamples(_ data: Data) -> [Int16] {
             && sent.contains { ($0["item"] as? [String: Any])?["type"] as? String == "message" }
     }
     await talk.tell("two")
+    server.send(#"{"type":"response.created","response":{"id":"r1"}}"#)
+    server.send(#"{"type":"response.function_call_arguments.done","response_id":"r1","item_id":"fc9","call_id":"c9","name":"stop_task","arguments":"{}"}"#)
+    server.send(#"{"type":"response.output_audio_transcript.delta","item_id":"a9","delta":"Working"}"#)
+    _ = try await log.until { $0.contains(.said("Working")) }
     await talk.answer(id: "c9", name: "stop_task", result: "Stopped.", when: "WHEN_IDLE")
     try await oaiPoll {
         let sent = server.messages(on: 0).compactMap { oaiParse($0.text) }
@@ -821,9 +843,11 @@ private func oaiSamples(_ data: Data) -> [Int16] {
     let waitingTell = try #require(sent[3]["item"] as? [String: Any])
     #expect(((waitingTell["content"] as? [[String: Any]])?.first)?["text"] as? String == "words during the gap")
     let waitingAnswer = try #require(sent[4]["item"] as? [String: Any])
-    #expect(waitingAnswer["type"] as? String == "function_call_output")
-    #expect(waitingAnswer["call_id"] as? String == "a1")
-    #expect(waitingAnswer["output"] as? String == "Done.")
+    #expect(waitingAnswer["type"] as? String == "message")
+    #expect(waitingAnswer["role"] as? String == "user")
+    let waitingPart = try #require((waitingAnswer["content"] as? [[String: Any]])?.first)
+    #expect(waitingPart["type"] as? String == "input_text")
+    #expect(waitingPart["text"] as? String == "[From the app, not the owner] do_on_pc: Done.")
     #expect(sent[5]["type"] as? String == "response.create")
     #expect(sent.filter { $0["type"] as? String == "response.create" }.count == 1)
 
@@ -898,11 +922,264 @@ private func oaiSamples(_ data: Data) -> [Int16] {
     try await Task.sleep(for: .milliseconds(25))
     #expect(server.messages(on: 1).count == 21)
     let ids = server.messages(on: 1).dropFirst().compactMap { message -> String? in
-        (oaiParse(message.text)?["item"] as? [String: Any])?["call_id"] as? String
+        let item = oaiParse(message.text)?["item"] as? [String: Any]
+        return ((item?["content"] as? [[String: Any]])?.first)?["text"] as? String
     }
-    #expect(ids == (0..<20).map { "id\($0)" })
+    #expect(ids == (0..<20).map { "[From the app, not the owner] open_app: r\($0)" })
 
     try await oaiClose(talk, log, reader)
+}
+
+@Test func openAIServerStartedAnswerIsAskedAgainAfterReconnect() async throws {
+    let server = OAIFakeServer()
+    let port = try await server.start()
+    defer { server.stop() }
+    let url = URL(string: "ws://127.0.0.1:\(port)/ws")!
+    let talk = try OpenAILiveTalk(
+        key: "key", instructions: "Be the voice.", tools: [], url: url,
+        backoff: [.milliseconds(2), .milliseconds(2)], sessionLength: .seconds(60)
+    )
+    let stream = await talk.start()
+    let log = OAIEventLog()
+    let reader = oaiCollect(stream, into: log)
+    defer { reader.cancel() }
+    @Sendable func creates(on connection: Int) -> Int {
+        server.messages(on: connection).filter { oaiParse($0.text)?["type"] as? String == "response.create" }.count
+    }
+
+    try await oaiReadyOn(server, log, connection: 0)
+    // The server begins an answer by itself after the owner spoke.
+    server.send(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"u1","transcript":"Hello there."}"#)
+    server.send(#"{"type":"response.created","response":{"id":"r1"}}"#)
+    server.send(#"{"type":"response.output_audio_transcript.delta","item_id":"a1","delta":"Hi"}"#)
+    _ = try await log.until { $0.contains(.said("Hi")) }
+    #expect(creates(on: 0) == 0)
+    server.drop(0)
+    _ = try await log.until { $0.contains(.reconnecting) }
+
+    try await oaiReadyOn(server, log, connection: 1)
+    try await oaiPoll { creates(on: 1) >= 1 }
+    try await Task.sleep(for: .milliseconds(25))
+    #expect(creates(on: 1) == 1)
+    let replayed = server.messages(on: 1).compactMap { message -> String? in
+        let item = oaiParse(message.text)?["item"] as? [String: Any]
+        return ((item?["content"] as? [[String: Any]])?.first)?["text"] as? String
+    }
+    #expect(replayed.contains("Hello there."))
+
+    // A waiting turn already asks once; the lost server answer is not asked for twice.
+    server.send(#"{"type":"response.created","response":{"id":"r2"}}"#, to: 1)
+    server.send(#"{"type":"response.done","response":{"id":"r2","status":"completed","output":[]}}"#, to: 1)
+    _ = try await log.until { $0.filter { $0 == .turnDone }.count == 1 }
+    server.send(#"{"type":"response.created","response":{"id":"r5"}}"#, to: 1)
+    server.send(#"{"type":"response.output_audio_transcript.delta","item_id":"a5","delta":"More"}"#, to: 1)
+    _ = try await log.until { $0.contains(.said("More")) }
+    await talk.tell("another thing")
+    try await Task.sleep(for: .milliseconds(25))
+    #expect(creates(on: 1) == 1)
+    server.drop(1)
+    _ = try await log.until { $0.filter { $0 == .reconnecting }.count == 2 }
+    try await oaiReadyOn(server, log, connection: 2)
+    try await oaiPoll { creates(on: 2) >= 1 }
+    try await Task.sleep(for: .milliseconds(25))
+    #expect(creates(on: 2) == 1)
+
+    try await oaiClose(talk, log, reader)
+    #expect(await log.failure == nil)
+}
+
+private func oaiCreatesAfterServerResponse(_ frames: [String], until wait: @escaping @Sendable ([LiveEvent]) -> Bool) async throws -> Int {
+    let server = OAIFakeServer()
+    let port = try await server.start()
+    defer { server.stop() }
+    let url = URL(string: "ws://127.0.0.1:\(port)/ws")!
+    let talk = try OpenAILiveTalk(
+        key: "key", instructions: "Be the voice.", tools: [], url: url,
+        backoff: [.milliseconds(2), .milliseconds(2)], sessionLength: .seconds(60)
+    )
+    let stream = await talk.start()
+    let log = OAIEventLog()
+    let reader = oaiCollect(stream, into: log)
+    defer { reader.cancel() }
+    try await oaiReadyOn(server, log, connection: 0)
+    for frame in frames { server.send(frame) }
+    _ = try await log.until(wait)
+    server.drop(0)
+    _ = try await log.until { $0.contains(.reconnecting) }
+    try await oaiReadyOn(server, log, connection: 1)
+    try await Task.sleep(for: .milliseconds(25))
+    let creates = server.messages(on: 1).filter { oaiParse($0.text)?["type"] as? String == "response.create" }.count
+    try await oaiClose(talk, log, reader)
+    return creates
+}
+
+@Test func openAIExistingCancelledOrInterruptedServerAnswerIsNotAskedAgain() async throws {
+    let pcm = Data(repeating: 7, count: 4800)
+    let finished = try await oaiCreatesAfterServerResponse([
+        #"{"type":"response.created","response":{"id":"r1"}}"#,
+        #"{"type":"response.output_audio_transcript.delta","item_id":"a1","delta":"Done"}"#,
+        #"{"type":"response.done","response":{"id":"r1","status":"completed","output":[]}}"#,
+    ], until: { $0.contains(.turnDone) && $0.contains(.said("Done")) })
+    #expect(finished == 0)
+    let cancelled = try await oaiCreatesAfterServerResponse([
+        #"{"type":"response.created","response":{"id":"r1"}}"#,
+        #"{"type":"response.done","response":{"id":"r1","status":"cancelled","output":[]}}"#,
+    ], until: { $0.contains(.turnDone) })
+    #expect(cancelled == 0)
+    let interrupted = try await oaiCreatesAfterServerResponse([
+        #"{"type":"response.created","response":{"id":"r1"}}"#,
+        #"{"type":"response.output_audio.delta","item_id":"item_1","delta":"\#(pcm.base64EncodedString())"}"#,
+        #"{"type":"input_audio_buffer.speech_started","item_id":"u1"}"#,
+    ], until: { $0.contains(.sound(pcm)) && $0.contains(.interrupted) })
+    #expect(interrupted == 0)
+}
+
+@Test func openAIAnswerForCallNotOnCurrentSessionIsReportedAsMessage() async throws {
+    let server = OAIFakeServer()
+    let port = try await server.start()
+    defer { server.stop() }
+    let url = URL(string: "ws://127.0.0.1:\(port)/ws")!
+    let talk = try OpenAILiveTalk(
+        key: "key", instructions: "Be the voice.", tools: [], url: url,
+        backoff: [.milliseconds(2)], sessionLength: .seconds(60)
+    )
+    let stream = await talk.start()
+    let log = OAIEventLog()
+    let reader = oaiCollect(stream, into: log)
+    defer { reader.cancel() }
+
+    try await oaiReadyOn(server, log, connection: 0)
+    // Two calls are made on the first session and delivered to the app.
+    server.send(#"{"type":"response.created","response":{"id":"r1"}}"#)
+    server.send(#"{"type":"response.done","response":{"id":"r1","status":"completed","output":[{"type":"function_call","id":"fc1","call_id":"call_old","name":"open_app","arguments":"{}"},{"type":"function_call","id":"fc2","call_id":"call_wait","name":"stop_task","arguments":"{}"}]}}"#)
+    _ = try await log.until { events in
+        events.contains(.call(id: "call_old", name: "open_app", arguments: [:]))
+            && events.contains(.call(id: "call_wait", name: "stop_task", arguments: [:]))
+            && events.contains(.turnDone)
+    }
+    server.drop(0)
+    _ = try await log.until { $0.contains(.reconnecting) }
+
+    // A result that waited while the connection was down becomes a report.
+    await talk.answer(id: "call_wait", name: "stop_task", result: "yes", when: "SILENT")
+    try await oaiReadyOn(server, log, connection: 1)
+    // A result that comes after the reconnect also becomes a report.
+    await talk.answer(id: "call_old", name: "open_app", result: "Opened Steam.", when: "WHEN_IDLE")
+
+    try await oaiPoll {
+        let sent = server.messages(on: 1).compactMap { oaiParse($0.text) }
+        return sent.filter { $0["type"] as? String == "conversation.item.create" }.count == 2
+            && sent.contains { $0["type"] as? String == "response.create" }
+    }
+    try await Task.sleep(for: .milliseconds(25))
+    let sent = server.messages(on: 1).compactMap { oaiParse($0.text) }
+    #expect(!sent.contains { ($0["item"] as? [String: Any])?["type"] as? String == "function_call_output" })
+    let texts = sent.compactMap { message -> String? in
+        let item = message["item"] as? [String: Any]
+        guard item?["type"] as? String == "message" else { return nil }
+        return ((item?["content"] as? [[String: Any]])?.first?["text"] as? String)
+    }
+    #expect(texts == [
+        "[From the app, not the owner] stop_task: yes",
+        "[From the app, not the owner] open_app: Opened Steam.",
+    ])
+    #expect(sent.filter { $0["type"] as? String == "response.create" }.count == 1)
+    #expect(sent.last?["type"] as? String == "response.create")
+    let heard = await log.events.compactMap { event -> String? in
+        if case .heard(let text) = event { return text } else { return nil }
+    }
+    #expect(heard.isEmpty)
+
+    try await oaiClose(talk, log, reader)
+    #expect(await log.failure == nil)
+}
+
+@Test func openAISentAnswersSurviveADropAsReportsUntilAResponseCompletes() async throws {
+    let server = OAIFakeServer()
+    let port = try await server.start()
+    defer { server.stop() }
+    let url = URL(string: "ws://127.0.0.1:\(port)/ws")!
+    let talk = try OpenAILiveTalk(
+        key: "key", instructions: "Be the voice.", tools: [], url: url,
+        backoff: [.milliseconds(2), .milliseconds(2)], sessionLength: .seconds(60)
+    )
+    let stream = await talk.start()
+    let log = OAIEventLog()
+    let reader = oaiCollect(stream, into: log)
+    defer { reader.cancel() }
+    let reportPrefix = "[From the app, not the owner] "
+    @Sendable func reports(on connection: Int) -> [String] {
+        server.messages(on: connection).compactMap { message -> String? in
+            let item = oaiParse(message.text)?["item"] as? [String: Any]
+            guard item?["type"] as? String == "message" else { return nil }
+            return ((item?["content"] as? [[String: Any]])?.first?["text"] as? String)
+        }
+    }
+    @Sendable func creates(on connection: Int) -> Int {
+        server.messages(on: connection).filter { oaiParse($0.text)?["type"] as? String == "response.create" }.count
+    }
+
+    try await oaiReadyOn(server, log, connection: 0)
+    // Two calls are made on the first session and both answers go out on the wire.
+    server.send(#"{"type":"response.created","response":{"id":"r1"}}"#)
+    server.send(#"{"type":"response.done","response":{"id":"r1","status":"completed","output":[{"type":"function_call","id":"fc1","call_id":"call_a","name":"open_app","arguments":"{}"},{"type":"function_call","id":"fc2","call_id":"call_b","name":"quick_on_pc","arguments":"{}"}]}}"#)
+    _ = try await log.until { events in
+        events.contains(.call(id: "call_a", name: "open_app", arguments: [:]))
+            && events.contains(.call(id: "call_b", name: "quick_on_pc", arguments: [:]))
+            && events.contains(.turnDone)
+    }
+    await talk.answer(id: "call_a", name: "open_app", result: "Opened Notepad.", when: "WHEN_IDLE")
+    await talk.answer(id: "call_b", name: "quick_on_pc", result: "Scrolled.", when: "SILENT")
+    try await oaiPoll {
+        let sent = server.messages(on: 0).compactMap { oaiParse($0.text) }
+        let outputs = sent.filter { ($0["item"] as? [String: Any])?["type"] as? String == "function_call_output" }
+        return outputs.count == 2 && sent.contains { $0["type"] as? String == "response.create" }
+    }
+    // The connection drops before any response after those answers completes.
+    server.drop(0)
+    _ = try await log.until { $0.contains(.reconnecting) }
+    try await oaiReadyOn(server, log, connection: 1)
+    try await oaiPoll { reports(on: 1).count == 2 && creates(on: 1) == 1 }
+    try await Task.sleep(for: .milliseconds(25))
+    #expect(reports(on: 1) == [
+        reportPrefix + "open_app: Opened Notepad.",
+        reportPrefix + "quick_on_pc: Scrolled.",
+    ])
+    let sentOnOne = server.messages(on: 1).compactMap { oaiParse($0.text) }
+    #expect(!sentOnOne.contains { ($0["item"] as? [String: Any])?["type"] as? String == "function_call_output" })
+    #expect(creates(on: 1) == 1)
+    #expect(sentOnOne.last?["type"] as? String == "response.create")
+
+    // The response that answers the reports completes.
+    server.send(#"{"type":"response.created","response":{"id":"r2"}}"#, to: 1)
+    server.send(#"{"type":"response.done","response":{"id":"r2","status":"completed","output":[]}}"#, to: 1)
+    _ = try await log.until { $0.filter { $0 == .turnDone }.count == 2 }
+    // A SILENT answer sent now is kept until the next completed response, even one the server begins itself.
+    server.send(#"{"type":"response.done","response":{"id":"r3","status":"completed","output":[{"type":"function_call","id":"fc3","call_id":"call_c","name":"open_app","arguments":"{}"}]}}"#, to: 1)
+    _ = try await log.until { events in
+        events.contains(.call(id: "call_c", name: "open_app", arguments: [:]))
+            && events.filter { $0 == .turnDone }.count == 3
+    }
+    await talk.answer(id: "call_c", name: "open_app", result: "Opened Photos.", when: "SILENT")
+    try await oaiPoll {
+        server.messages(on: 1).compactMap { oaiParse($0.text) }.contains {
+            ($0["item"] as? [String: Any])?["call_id"] as? String == "call_c"
+        }
+    }
+    server.send(#"{"type":"response.created","response":{"id":"r4"}}"#, to: 1)
+    server.send(#"{"type":"response.done","response":{"id":"r4","status":"completed","output":[]}}"#, to: 1)
+    _ = try await log.until { $0.filter { $0 == .turnDone }.count == 4 }
+
+    // Once a completed response followed, another drop reports none of those answers again.
+    server.drop(1)
+    _ = try await log.until { $0.filter { $0 == .reconnecting }.count == 2 }
+    try await oaiReadyOn(server, log, connection: 2)
+    try await Task.sleep(for: .milliseconds(25))
+    #expect(reports(on: 2).isEmpty)
+    #expect(!server.messages(on: 2).compactMap { oaiParse($0.text) }.contains { ($0["item"] as? [String: Any])?["type"] as? String == "function_call_output" })
+
+    try await oaiClose(talk, log, reader)
+    #expect(await log.failure == nil)
 }
 
 // MARK: Errors and key safety
@@ -946,9 +1223,75 @@ private func oaiServerError(code: String?, type: String?, message: String, key: 
     return failure
 }
 
+@Test func openAIReportsSurviveASecondDrop() async throws {
+    let server = OAIFakeServer()
+    let port = try await server.start()
+    defer { server.stop() }
+    let url = URL(string: "ws://127.0.0.1:\(port)/ws")!
+    let talk = try OpenAILiveTalk(
+        key: "key", instructions: "Be the voice.", tools: [], url: url,
+        backoff: [.milliseconds(2), .milliseconds(2)], sessionLength: .seconds(60)
+    )
+    let stream = await talk.start()
+    let log = OAIEventLog()
+    let reader = oaiCollect(stream, into: log)
+    defer { reader.cancel() }
+    let reportPrefix = "[From the app, not the owner] "
+    @Sendable func reports(on connection: Int) -> [String] {
+        server.messages(on: connection).compactMap { message -> String? in
+            let item = oaiParse(message.text)?["item"] as? [String: Any]
+            guard item?["type"] as? String == "message" else { return nil }
+            return ((item?["content"] as? [[String: Any]])?.first?["text"] as? String)
+        }
+    }
+    @Sendable func creates(on connection: Int) -> Int {
+        server.messages(on: connection).filter { oaiParse($0.text)?["type"] as? String == "response.create" }.count
+    }
+
+    try await oaiReadyOn(server, log, connection: 0)
+    // Two calls are made on the first session and both answers go out on the wire.
+    server.send(#"{"type":"response.created","response":{"id":"r1"}}"#)
+    server.send(#"{"type":"response.done","response":{"id":"r1","status":"completed","output":[{"type":"function_call","id":"fc1","call_id":"call_a","name":"open_app","arguments":"{}"},{"type":"function_call","id":"fc2","call_id":"call_b","name":"quick_on_pc","arguments":"{}"}]}}"#)
+    _ = try await log.until { events in
+        events.contains(.call(id: "call_a", name: "open_app", arguments: [:]))
+            && events.contains(.call(id: "call_b", name: "quick_on_pc", arguments: [:]))
+            && events.contains(.turnDone)
+    }
+    await talk.answer(id: "call_a", name: "open_app", result: "Opened Notepad.", when: "WHEN_IDLE")
+    await talk.answer(id: "call_b", name: "quick_on_pc", result: "Scrolled.", when: "SILENT")
+    try await oaiPoll {
+        let sent = server.messages(on: 0).compactMap { oaiParse($0.text) }
+        let outputs = sent.filter { ($0["item"] as? [String: Any])?["type"] as? String == "function_call_output" }
+        return outputs.count == 2 && sent.contains { $0["type"] as? String == "response.create" }
+    }
+    // The connection drops before any response after those answers completes.
+    server.drop(0)
+    _ = try await log.until { $0.contains(.reconnecting) }
+    try await oaiReadyOn(server, log, connection: 1)
+    try await oaiPoll { reports(on: 1).count == 2 && creates(on: 1) == 1 }
+    try await Task.sleep(for: .milliseconds(25))
+    #expect(reports(on: 1) == [
+        reportPrefix + "open_app: Opened Notepad.",
+        reportPrefix + "quick_on_pc: Scrolled.",
+    ])
+    let sentOnOne = server.messages(on: 1).compactMap { oaiParse($0.text) }
+    #expect(!sentOnOne.contains { ($0["item"] as? [String: Any])?["type"] as? String == "function_call_output" })
+    #expect(creates(on: 1) == 1)
+    #expect(sentOnOne.last?["type"] as? String == "response.create")
+
+    server.drop(1)
+    _ = try await log.until { $0.filter { $0 == .reconnecting }.count == 2 }
+    try await oaiReadyOn(server, log, connection: 2)
+    try await oaiPoll { reports(on: 2).count == 2 && creates(on: 2) == 1 }
+    #expect(reports(on: 2) == reports(on: 1))
+    await talk.close()
+}
+
 @Test func openAIErrorsAreShortPlainSentences() async throws {
     #expect(try await oaiHTTPRefusal(401) == "OpenAI does not accept the key.")
+    #expect(try await oaiHTTPRefusal(402) == "Your OpenAI account has no credit left.")
     #expect(try await oaiHTTPRefusal(403) == "OpenAI does not accept the key.")
+    #expect(try await oaiHTTPRefusal(503) == "OpenAI has a problem right now. Try again in a minute.")
     #expect(try await oaiHTTPRefusal(404) == "OpenAI does not offer that model to this key.")
     #expect(try await oaiHTTPRefusal(429) == "OpenAI's limit is reached for the moment. Try again in a minute.")
 
@@ -1250,7 +1593,7 @@ private func oaiServerError(code: String?, type: String?, message: String, key: 
         "type": "response.function_call_arguments.done", "item_id": "fc1", "call_id": "call_1",
         "name": "quick_on_pc", "arguments": encoded,
     ])
-    guard case .functionCall(let call)? = try OpenAILiveWire.read(frame).first else {
+    guard case .functionCall(let call, _)? = try OpenAILiveWire.read(frame).first else {
         Issue.record("No call frame.")
         return
     }
@@ -1272,6 +1615,7 @@ private func oaiServerError(code: String?, type: String?, message: String, key: 
     defer { reader.cancel() }
 
     server.send(#"{"type":"response.created","response":{"id":"r1"}}"#)
+    server.send(#"{"type":"response.function_call_arguments.done","response_id":"r1","item_id":"fci","call_id":"call_i","name":"quick_on_pc","arguments":"{}"}"#)
     server.send(#"{"type":"response.output_audio_transcript.delta","item_id":"a1","delta":"Speaking"}"#)
     _ = try await log.until { $0.contains(.said("Speaking")) }
 
@@ -1340,6 +1684,23 @@ private func oaiServerError(code: String?, type: String?, message: String, key: 
     #expect(await log.failure == nil)
 }
 
+@Test func openAIInterruptDropsCallsEvenWhenCompletionCrossesIt() async throws {
+    let (server, talk, log, reader, _) = try await oaiReady()
+    defer { server.stop() }
+    defer { reader.cancel() }
+
+    server.send(#"{"type":"response.created","response":{"id":"r1"}}"#)
+    server.send(#"{"type":"response.function_call_arguments.done","response_id":"r1","call_id":"old","name":"do_on_pc","arguments":"{}"}"#)
+    server.send(#"{"type":"input_audio_buffer.speech_started","item_id":"u2"}"#)
+    server.send(#"{"type":"response.done","response":{"id":"r1","status":"completed","output":[{"type":"function_call","call_id":"old","name":"do_on_pc","arguments":"{}"}]}}"#)
+    server.send(#"{"type":"response.created","response":{"id":"r2"}}"#)
+    server.send(#"{"type":"response.done","response":{"id":"r2","status":"completed","output":[{"type":"function_call","call_id":"new","name":"task_status","arguments":"{}"}]}}"#)
+    _ = try await log.until { $0.filter { $0 == .turnDone }.count == 2 }
+    let calls = await log.events.filter { if case .call = $0 { true } else { false } }
+    #expect(calls == [.call(id: "new", name: "task_status", arguments: [:])])
+    try await oaiClose(talk, log, reader)
+}
+
 @Test func openAICancelledResponseDoesNotRunItsCalls() async throws {
     let (server, talk, log, reader, _) = try await oaiReady()
     defer { server.stop() }
@@ -1359,6 +1720,69 @@ private func oaiServerError(code: String?, type: String?, message: String, key: 
     try await Task.sleep(for: .milliseconds(25))
     let calls = await log.events.filter { if case .call = $0 { true } else { false } }
     #expect(calls.count == 1)
+
+    try await oaiClose(talk, log, reader)
+    #expect(await log.failure == nil)
+}
+
+@Test func openAIHeldCallIsDroppedUnlessItsResponseCompletes() async throws {
+    let (server, talk, log, reader, _) = try await oaiReady()
+    defer { server.stop() }
+    defer { reader.cancel() }
+    @Sendable func calls(_ events: [LiveEvent]) -> [String] {
+        events.compactMap { event in if case .call(let id, _, _) = event { return id } else { return nil } }
+    }
+
+    // Arguments finish, then the response is cancelled: the held call must never run.
+    server.send(#"{"type":"response.created","response":{"id":"r1"}}"#)
+    server.send(#"{"type":"response.function_call_arguments.done","response_id":"r1","item_id":"fc1","call_id":"call_1","name":"open_app","arguments":"{\"name\":\"Steam\"}"}"#)
+    try await Task.sleep(for: .milliseconds(25))
+    #expect(await calls(log.events).isEmpty)
+    server.send(#"{"type":"response.done","response":{"id":"r1","status":"cancelled","output":[{"type":"function_call","id":"fc1","call_id":"call_1","name":"open_app","arguments":"{\"name\":\"Steam\"}"}]}}"#)
+    _ = try await log.until { $0.contains(.turnDone) }
+    try await Task.sleep(for: .milliseconds(25))
+    #expect(await calls(log.events).isEmpty)
+
+    // An incomplete or failed response drops its held call too.
+    server.send(#"{"type":"response.created","response":{"id":"r2"}}"#)
+    server.send(#"{"type":"response.function_call_arguments.done","response_id":"r2","item_id":"fc2","call_id":"call_2","name":"open_app","arguments":"{\"name\":\"Steam\"}"}"#)
+    server.send(#"{"type":"response.done","response":{"id":"r2","status":"incomplete","output":[]}}"#)
+    _ = try await log.until { $0.filter { $0 == .turnDone }.count == 2 }
+    server.send(#"{"type":"response.created","response":{"id":"r3"}}"#)
+    server.send(#"{"type":"response.function_call_arguments.done","response_id":"r3","item_id":"fc3","call_id":"call_3","name":"open_app","arguments":"{\"name\":\"Steam\"}"}"#)
+    server.send(#"{"type":"response.done","response":{"id":"r3","status":"failed","output":[]}}"#)
+    _ = try await log.until { $0.filter { $0 == .turnDone }.count == 3 }
+    try await Task.sleep(for: .milliseconds(25))
+    #expect(await calls(log.events).isEmpty)
+
+    // A completed response runs held calls in order, once each, even when they also appear in its output.
+    server.send(#"{"type":"response.created","response":{"id":"r4"}}"#)
+    server.send(#"{"type":"response.function_call_arguments.done","response_id":"r4","item_id":"fc4","call_id":"call_4","name":"open_app","arguments":"{\"name\":\"Notepad\"}"}"#)
+    server.send(#"{"type":"response.function_call_arguments.done","response_id":"r4","item_id":"fc5","call_id":"call_5","name":"quick_on_pc","arguments":"{\"task\":\"scroll\"}"}"#)
+    server.send(#"{"type":"response.done","response":{"id":"r4","status":"completed","output":[{"type":"function_call","id":"fc4","call_id":"call_4","name":"open_app","arguments":"{\"name\":\"Notepad\"}"},{"type":"function_call","id":"fc6","call_id":"call_6","name":"stop_task","arguments":"{}"}]}}"#)
+    _ = try await log.until { $0.contains(.turnDone) && calls($0) == ["call_4", "call_5", "call_6"] }
+    try await Task.sleep(for: .milliseconds(25))
+    #expect(await calls(log.events) == ["call_4", "call_5", "call_6"])
+
+    try await oaiClose(talk, log, reader)
+    #expect(await log.failure == nil)
+}
+
+@Test func openAICorrectedTranscriptReachesTheOwnerWords() async throws {
+    let (server, talk, log, reader, _) = try await oaiReady()
+    defer { server.stop() }
+    defer { reader.cancel() }
+
+    server.send(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"u1","delta":"yes"}"#)
+    _ = try await log.until { $0.contains(.heard("yes")) }
+    server.send(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"u1","transcript":"no"}"#)
+    _ = try await log.until { $0.contains(.heard(" no")) }
+    let heard = await log.events.compactMap { event -> String? in
+        if case .heard(let text) = event { return text } else { return nil }
+    }
+    #expect(heard == ["yes", " no"])
+    // A refusal anywhere in the owner's words wins over the earlier yes.
+    #expect(SpokenAnswer.read(heard.joined(), asked: "Shall I delete the file?", money: false) == .no)
 
     try await oaiClose(talk, log, reader)
     #expect(await log.failure == nil)
@@ -1392,10 +1816,11 @@ private func oaiServerError(code: String?, type: String?, message: String, key: 
     server.send(#"{"type":"session.updated","session":{}}"#, to: 1)
     _ = try await log.until { $0.filter { $0 == .ready }.count == 2 }
 
-    // The first call of the new line is delivered and answered on it.
+    // The first call of the new line is answered on it and delivered once its response finishes.
     server.send(#"{"type":"response.created","response":{"id":"r1"}}"#, to: 1)
     server.send(#"{"type":"response.function_call_arguments.done","item_id":"fc1","call_id":"call_after","name":"open_app","arguments":"{\"name\":\"Steam\"}"}"#, to: 1)
-    _ = try await log.until { $0.contains(.call(id: "call_after", name: "open_app", arguments: ["name": "Steam"])) }
+    server.send(#"{"type":"response.output_audio_transcript.delta","item_id":"a1","delta":"On it"}"#, to: 1)
+    _ = try await log.until { $0.contains(.said("On it")) }
     await talk.answer(id: "call_after", name: "open_app", result: "Opened.", when: "WHEN_IDLE")
     try await oaiPoll {
         server.messages(on: 1).compactMap { oaiParse($0.text) }
@@ -1407,7 +1832,9 @@ private func oaiServerError(code: String?, type: String?, message: String, key: 
     // The call's own response is still running, so the request for the next one waits for response.done.
     #expect(sent.filter { $0["type"] as? String == "response.create" }.isEmpty)
     server.send(#"{"type":"response.done","response":{"id":"r1","status":"completed","output":[]}}"#, to: 1)
-    _ = try await log.until { $0.contains(.turnDone) }
+    _ = try await log.until {
+        $0.contains(.turnDone) && $0.contains(.call(id: "call_after", name: "open_app", arguments: ["name": "Steam"]))
+    }
     try await oaiPoll { server.messages(on: 1).compactMap { oaiParse($0.text) }.contains { $0["type"] as? String == "response.create" } }
 
     try await oaiClose(talk, log, reader)
@@ -1421,6 +1848,10 @@ private func oaiServerError(code: String?, type: String?, message: String, key: 
 
     let result = "He said \"hi\"\nनमस्ते 😀\t\\ " + String(repeating: "a/b ", count: 1300)
     #expect(result.count > 5000)
+    server.send(#"{"type":"response.done","response":{"id":"r0","status":"completed","output":[{"type":"function_call","id":"fc_big","call_id":"call_big","name":"quick_on_pc","arguments":"{}"}]}}"#)
+    _ = try await log.until { events in
+        events.contains(.call(id: "call_big", name: "quick_on_pc", arguments: [:])) && events.contains(.turnDone)
+    }
     await talk.answer(id: "call_big", name: "quick_on_pc", result: result, when: "WHEN_IDLE")
     try await oaiPoll {
         server.messages(on: 0).contains { oaiParse($0.text)?["item"].flatMap { ($0 as? [String: Any])?["call_id"] as? String } == "call_big" }
@@ -1434,4 +1865,10 @@ private func oaiServerError(code: String?, type: String?, message: String, key: 
 
     try await oaiClose(talk, log, reader)
     #expect(await log.failure == nil)
+}
+
+@Test func aFinalTranscriptIsOnlySentAgainWhenItsWordsDiffer() {
+    #expect(OpenAILiveTalk.remaining(final: "Yes, please.", accumulated: "yes please") == "")
+    #expect(OpenAILiveTalk.remaining(final: "No.", accumulated: "yes") == " No.")
+    #expect(OpenAILiveTalk.remaining(final: "yes please", accumulated: "yes") == " please")
 }

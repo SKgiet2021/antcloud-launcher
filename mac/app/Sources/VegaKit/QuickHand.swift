@@ -21,8 +21,10 @@ public struct QuickHand: Sendable {
     public init(pc: any PC, helper: (any Helper)?) { self.pc = pc; self.helper = helper }
 
     /// `on`: a short line for the bar before each step. `approve`: the owner's click on Go ahead.
-    public func run(_ plan: QuickPlan, on: @escaping @Sendable (String) async -> Void, approve: @escaping @Sendable (Step, String) async -> Bool) async throws -> QuickEnd {
-        let runner = Runner(hand: self, on: on, approve: approve)
+    public func run(_ plan: QuickPlan, on: @escaping @Sendable (String) async -> Void, approve: @escaping @Sendable (Step, String) async -> Bool,
+                    reply: (@Sendable (Step, String) async -> ApprovalReply)? = nil,
+                    carriedOut: (@Sendable () async -> Void)? = nil) async throws -> QuickEnd {
+        let runner = Runner(hand: self, on: on, approve: approve, reply: reply, carriedOut: carriedOut)
         return try await runner.run(plan)
     }
 
@@ -36,15 +38,31 @@ private final class Runner {
     let helper: (any Helper)?
     let on: @Sendable (String) async -> Void
     let approve: @Sendable (Step, String) async -> Bool
+    let reply: (@Sendable (Step, String) async -> ApprovalReply)?
+    let carriedOut: (@Sendable () async -> Void)?
     var trap = Trap()
     var typed = ""
+    var fieldText = ""
     var facts: [String] = []
     var sawScreen = false
     var canType = false
     var choseInPage = false
+    /// Where the last click went, for knowing where the keyboard focus is.
+    var lastClicked: CGPoint?
+    var lastClickedName: String?
+    var lastClickedWindow: String?
+    /// The front window title when the controls list hid it, such as for Antcloud's own programs.
+    var frontHint: String?
 
-    init(hand: QuickHand, on: @escaping @Sendable (String) async -> Void, approve: @escaping @Sendable (Step, String) async -> Bool) {
+    init(hand: QuickHand, on: @escaping @Sendable (String) async -> Void, approve: @escaping @Sendable (Step, String) async -> Bool,
+         reply: (@Sendable (Step, String) async -> ApprovalReply)? = nil, carriedOut: (@Sendable () async -> Void)? = nil) {
         self.hand = hand; self.pc = hand.pc; self.helper = hand.helper; self.on = on; self.approve = approve
+        self.reply = reply; self.carriedOut = carriedOut
+    }
+
+    private func ask(_ step: Step, _ why: String) async -> ApprovalReply {
+        if let reply { return await reply(step, why) }
+        return await approve(step, why) ? .yes : .no
     }
 
     func run(_ plan: QuickPlan) async throws -> QuickEnd {
@@ -54,7 +72,12 @@ private final class Runner {
             await on(Self.bar(act))
             let next = index + 1 < plan.steps.count ? plan.steps[index + 1] : nil
             do {
-                if let end = try await perform(act, next: next) { return end }
+                if let end = try await perform(act, next: next) {
+                    if case .refused = end { return end }
+                    await carriedOut?()
+                    return end
+                }
+                await carriedOut?()
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -88,11 +111,19 @@ private final class Runner {
         let sight = try await hand.lookAt(pc, helper)
         sawScreen = true
         trap.look(at: sight.words)
+        if let last = lastClickedWindow, last != (sight.controls?.window ?? "") {
+            fieldText = ""
+            lastClicked = nil
+            lastClickedName = nil
+            lastClickedWindow = nil
+        }
         return sight
     }
 
     private func scene(_ sight: Sight) -> Guard.Scene {
-        let made = Guard.Scene(words: sight.words, size: sight.size, typed: typed, trap: trap, controls: sight.controls)
+        let known = sight.controls?.window ?? ""
+        let field = lastClicked.flatMap { _ in lastClickedName.flatMap { $0.isEmpty ? nil : $0 } }
+        let made = Guard.Scene(words: sight.words, size: sight.size, typed: typed, fieldText: fieldText, trap: trap, controls: sight.controls, front: known.isEmpty ? frontHint : known, field: field)
         trap = made.trap
         return made
     }
@@ -122,9 +153,12 @@ private final class Runner {
             return Pass(end: .refused(why), fresh: nil)
         case .ask(let why):
             try Task.checkCancellation()
-            let yes = await approve(step, why)
+            let answered = await ask(step, why)
             try Task.checkCancellation()
-            guard yes else { return Pass(end: .refused("The owner said no."), fresh: nil) }
+            if case .otherWay(let words) = answered {
+                return Pass(end: .handOver(SpokenApproval.otherWayMessage(words)), fresh: nil)
+            }
+            guard answered.isYes else { return Pass(end: .refused("The owner said no."), fresh: nil) }
             // The screen may have moved while the owner decided.
             let fresh = try await freshLook()
             switch Guard.check(step, on: scene(fresh)) {
@@ -135,11 +169,23 @@ private final class Runner {
             case .ask(let again):
                 guard again != why else { return Pass(end: nil, fresh: fresh) }
                 try Task.checkCancellation()
-                let ok = await approve(step, again)
+                let answeredAgain = await ask(step, again)
                 try Task.checkCancellation()
-                guard ok else { return Pass(end: .refused("The owner said no."), fresh: nil) }
+                if case .otherWay(let words) = answeredAgain {
+                    return Pass(end: .handOver(SpokenApproval.otherWayMessage(words)), fresh: nil)
+                }
+                guard answeredAgain.isYes else { return Pass(end: .refused("The owner said no."), fresh: nil) }
                 let last = try await freshLook()
-                if case .never(let now) = Guard.check(step, on: scene(last)) { return Pass(end: .refused(now), fresh: nil) }
+                switch Guard.check(step, on: scene(last)) {
+                case .never(let now):
+                    return Pass(end: .refused(now), fresh: nil)
+                case .ask(let now):
+                    guard now == why || now == again else {
+                        return Pass(end: handed("The screen keeps asking something new, so I stopped."), fresh: nil)
+                    }
+                case .go:
+                    break
+                }
                 return Pass(end: nil, fresh: last)
             }
         }
@@ -237,6 +283,8 @@ private final class Runner {
             return handed("I don't know a website called \"\(spoken)\".")
         }
         let command = Command(act: "open_web", url: url)
+        let searchOnly: Bool
+        if let found = QuickNames.site(spoken, search: search), case .search = found { searchOnly = true } else { searchOnly = false }
         let step = Step(say: Self.siteSay(spoken, search), move: .command(command), risk: nil, note: nil)
         let sight = try await sightForHelper()
         let pass = try await guardStep(step, sight: sight)
@@ -254,7 +302,13 @@ private final class Runner {
         guard try await waitFrontChange(from: before) else {
             return handed("The browser did not open \"\(spoken)\" in time.")
         }
-        if let search, !search.isEmpty {
+        if searchOnly {
+            if let search, !search.isEmpty {
+                facts.append("Searched the web for \"\(Self.clip(search, 60))\" on \(spoken)")
+            } else {
+                facts.append("I don't know the address of \(spoken), so I searched the web for it")
+            }
+        } else if let search, !search.isEmpty {
             facts.append("\(spoken) is open with a search for \"\(Self.clip(search, 60))\"")
         } else {
             facts.append("\(spoken) is open")
@@ -386,10 +440,10 @@ private final class Runner {
         let flat = Self.clean(title)
         if flat == "program manager" { return .refused("Program Manager is Windows' desktop, so I won't close it.") }
         if flat.contains("taskbar") { return .refused("The taskbar belongs to Windows, so I won't close it.") }
-        if Self.isBrowser(title), !Self.titleFits(title, spoken), !QuickNames.isProgram(spoken, window: title) {
+        if AgentHand.isBrowser(title), !Self.titleFits(title, spoken), !QuickNames.isProgram(spoken, window: title) {
             return handed("\"\(spoken)\" is a page in a browser, not a window of its own.")
         }
-        let isGame = !AgentHand.isBrowser(title) && lists.games.contains { Self.fits(title, $0) }
+        let isGame = AgentHand.isGame(title, lists.games)
         guard let altF4 = KeyPress("alt+f4") else { return handed("I cannot press Alt+F4 here.") }
         let showCommand = Command(act: "show_window", name: title)
         let showStep = Step(say: "Show \(title)", move: .command(showCommand), risk: nil, note: nil)
@@ -416,17 +470,23 @@ private final class Runner {
         if isGame { askedWhys.insert(gameWhy, at: 0) }
         if !askedWhys.isEmpty {
             try Task.checkCancellation()
-            let yes = await approve(closeStep, askedWhys.joined(separator: " "))
+            let answered = await ask(closeStep, askedWhys.joined(separator: " "))
             try Task.checkCancellation()
-            guard yes else { return .refused("The owner said no.") }
+            if case .otherWay(let words) = answered {
+                return .handOver(SpokenApproval.otherWayMessage(words))
+            }
+            guard answered.isYes else { return .refused("The owner said no.") }
             let fresh = try await freshLook()
             let again = verdicts(scene(fresh))
             if let why = again.never { return .refused(why) }
             if let other = again.asks.first(where: { !askedWhys.contains($0.1) }) {
                 try Task.checkCancellation()
-                let ok = await approve(closeStep, other.1)
+                let ok = await ask(closeStep, other.1)
                 try Task.checkCancellation()
-                guard ok else { return .refused("The owner said no.") }
+                if case .otherWay(let words) = ok {
+                    return .handOver(SpokenApproval.otherWayMessage(words))
+                }
+                guard ok.isYes else { return .refused("The owner said no.") }
                 let last = try await freshLook()
                 let final = verdicts(scene(last))
                 if let why = final.never { return .refused(why) }
@@ -528,8 +588,9 @@ private final class Runner {
 
     private func typeText(_ words: String, enter: Bool) async throws -> QuickEnd? {
         let sight = try await freshLook()
+        if let refusal = await captchaKeysRefusal(sight) { return refusal }
         if let refusal = passwordRefusal(sight) { return refusal }
-        if let title = sight.controls?.window, Self.isBrowser(title), !choseInPage {
+        if let title = sight.controls?.window, AgentHand.isBrowser(title), !choseInPage {
             return handed("No text field is chosen in the browser yet.")
         }
         guard canType || Self.hasTextPlace(sight.controls) else {
@@ -545,8 +606,9 @@ private final class Runner {
         var before = sight
         if let fresh = pass.fresh {
             before = fresh
+            if let refusal = await captchaKeysRefusal(fresh) { return refusal }
             if let refusal = passwordRefusal(fresh) { return refusal }
-            if let title = fresh.controls?.window, Self.isBrowser(title), !choseInPage {
+            if let title = fresh.controls?.window, AgentHand.isBrowser(title), !choseInPage {
                 return handed("No text field is chosen in the browser yet.")
             }
             guard canType || Self.hasTextPlace(fresh.controls) else {
@@ -559,8 +621,13 @@ private final class Runner {
             try Task.checkCancellation()
             try await pc.press(enterKey)
             typed = ""
+            fieldText = ""
+            lastClicked = nil
+            lastClickedName = nil
+            lastClickedWindow = nil
         } else {
             typed += words
+            fieldText += words
         }
         guard try await waitShown(words, before: before, enter: enter) else {
             return handed("I typed the text, but it is not on the screen.")
@@ -587,26 +654,57 @@ private final class Runner {
 
     private func passwordRefusal(_ sight: Sight) -> QuickEnd? {
         guard let list = sight.controls else { return nil }
-        let hit = list.all.contains { control in
-            let kind = control.kind.lowercased(), name = control.name.lowercased()
-            let typable = kind.contains("edit") || kind.contains("password") || kind.contains("document")
-            let says = kind.contains("password") || kind.contains("passwort") || name.contains("password") || name.contains("passwort")
-            return typable && says
+        for control in list.all where AgentHand.typableKind(control.kind) {
+            if let secret = AgentOwner.secret(control.kind, control.name) {
+                return .refused(AgentOwner.message(for: secret))
+            }
         }
-        return hit ? .refused("Passwords are for the owner to type.") : nil
+        return nil
+    }
+
+    /// Typing or Enter on a captcha page is left to the owner, except in a game.
+    private func captchaKeysRefusal(_ sight: Sight) async -> QuickEnd? {
+        guard AgentOwner.hasCaptcha(in: sight) else { return nil }
+        guard await !isGame(sight) else { return nil }
+        return .refused(AgentOwner.captchaKeysMessage)
+    }
+
+    /// A click on a captcha part is left to the owner, except in a game.
+    private func captchaClickRefusal(_ spot: QuickSpot, in sight: Sight) async -> QuickEnd? {
+        guard let why = AgentOwner.captchaClickRefusal(at: spot.point, name: spot.name, in: sight) else { return nil }
+        guard await !isGame(sight) else { return nil }
+        return .refused(why)
     }
 
     // MARK: Press, scroll, click
 
+    private func keyRefusal(_ keys: KeyPress, in sight: Sight) async -> QuickEnd? {
+        let captchaKeys = (keys.key == "enter" || keys.key == "space") && AgentOwner.hasCaptcha(in: sight)
+        let secretKeys = AgentOwner.secretField(in: sight) != nil
+        if captchaKeys || secretKeys, await !isGame(sight) {
+            if captchaKeys { return .refused(AgentOwner.captchaKeysMessage) }
+            if let why = AgentOwner.keyRefusalPlain(keys, in: sight, clicked: lastClicked) {
+                return .refused(why)
+            }
+        }
+        return nil
+    }
+
     private func pressKeys(_ keys: KeyPress) async throws -> QuickEnd? {
         let sight = try await freshLook()
+        if sight.controls?.window.isEmpty ?? true {
+            frontHint = try? await frontTitle(sight)
+        }
         let pretty = Self.pretty(keys)
+        if let refusal = await keyRefusal(keys, in: sight) { return refusal }
         let step = Step(say: "Press \(pretty)", move: .press(keys), risk: nil, note: nil)
         let pass = try await guardStep(step, sight: sight)
         if let end = pass.end { return end }
+        if let fresh = pass.fresh, let refusal = await keyRefusal(keys, in: fresh) { return refusal }
         let before = pass.fresh ?? sight
         try Task.checkCancellation()
         try await pc.press(keys)
+        if AgentOwner.clearsFocus(keys) { fieldText = ""; lastClicked = nil; lastClickedName = nil; lastClickedWindow = nil }
         canType = true
         choseInPage = true
         if keys.key == "enter" { typed = "" }
@@ -634,7 +732,7 @@ private final class Runner {
         if try await waitDifference(from: before, limit: min(2.0, hand.patience)) != nil {
             facts.append("the page is scrolled \(down ? "down" : "up")")
         } else {
-            facts.append("it is at the end")
+            facts.append("nothing moved, it may be at the end already")
         }
         return nil
     }
@@ -685,6 +783,7 @@ private final class Runner {
         case .end(let end): return end
         case .spot(let found): spot = found
         }
+        if let refusal = await captchaClickRefusal(spot, in: sight) { return refusal }
         let pass = try await guardStep(clickStep(words, double: double, spot: spot), sight: sight)
         if let end = pass.end { return end }
         var before = sight
@@ -695,9 +794,14 @@ private final class Runner {
             case .end: return handed("\"\(words)\" is no longer on the screen.")
             case .spot(let found): target = found
             }
+            if let refusal = await captchaClickRefusal(target, in: fresh) { return refusal }
         }
         try Task.checkCancellation()
         try await pc.click(target.point, button: .left, count: double ? 2 : 1, hold: 0)
+        lastClicked = target.point
+        fieldText = ""
+        lastClickedName = target.name
+        lastClickedWindow = before.controls?.window ?? ""
         canType = true
         choseInPage = true
         guard let change = try await waitDifference(from: before, limit: min(2.0, hand.patience)) else {
@@ -705,6 +809,12 @@ private final class Runner {
         }
         facts.append("\"\(target.name)\" was clicked and \(Self.clip(change, 80))")
         return nil
+    }
+
+    private func isGame(_ sight: Sight) async -> Bool {
+        guard let helper, let title = sight.controls?.window, !title.isEmpty, !AgentHand.isBrowser(title),
+              let lists = try? await helper.lists(), !lists.games.isEmpty else { return false }
+        return AgentHand.isGame(title, lists.games)
     }
 
     private func waitDifference(from before: Sight, limit: Double) async throws -> String? {
@@ -836,13 +946,11 @@ private final class Runner {
         return String(title[cut...]).trimmingCharacters(in: .whitespaces)
     }
 
-    private static func isBrowser(_ title: String) -> Bool {
-        let pattern = #"(?i)\b(chrome|edge|firefox|brave|opera|vivaldi)\b"#
-        return program(of: title).range(of: pattern, options: .regularExpression) != nil
-    }
-
     private static func titleFits(_ title: String, _ name: String) -> Bool {
-        fits(isBrowser(title) ? program(of: title) : title, name)
+        if AgentHand.belongs(title, to: name) { return true }
+        // Some Windows versions title Explorer's window with the folder alone.
+        if AgentHand.same(name, "File Explorer"), AgentHand.explorerTitles.contains(AgentHand.clean(title)) { return true }
+        return fits(AgentHand.isBrowser(title) ? program(of: title) : title, name)
     }
 
     private static func asksToSave(_ words: [Word]) -> Bool {

@@ -218,7 +218,14 @@ class ComputerManager : public QObject
     friend class DelayedFlushThread;
 
 public:
-    explicit ComputerManager(StreamingPreferences* prefs);
+    enum PairResult {
+        PairSucceeded,
+        PairWrongPin,
+        PairFailed,
+        PairAlreadyInProgress,
+    };
+
+    explicit ComputerManager(StreamingPreferences* prefs, bool fetchApps = false);
 
     virtual ~ComputerManager();
 
@@ -249,6 +256,7 @@ signals:
     void computerStateChanged(NvComputer* computer);
 
     void pairingCompleted(NvComputer* computer, QString error);
+    void pairingFinished(NvComputer* computer, QString error, int result);
 
     void computerAddCompleted(QVariant success, QVariant detectedPortBlocking);
 
@@ -271,6 +279,7 @@ private:
     void startPollingComputer(NvComputer* computer);
 
     StreamingPreferences* m_Prefs;
+    const bool m_FetchApps;
     int m_PollingRef;
     QReadWriteLock m_Lock;
     QMap<QString, NvComputer*> m_KnownHosts;

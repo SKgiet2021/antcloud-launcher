@@ -81,6 +81,13 @@ describe("a start that takes too long", () => {
     expect(box.textContent).toContain("then you can start it again");
   });
 
+  it("says one second at most on the cooldown page", async () => {
+    phase("Cooldown", { cooldownSecLeft: 1 });
+    await show(<CooldownScreen />);
+    expect(box.textContent).toContain("1second at most");
+    expect(box.textContent).not.toContain("seconds at most");
+  });
+
   it("forgets the wish when the PC could not be stopped", async () => {
     mocks.stop.mockRejectedValue(new Error("no answer"));
     await requestStartOver();

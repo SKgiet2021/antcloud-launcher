@@ -5,6 +5,7 @@
 #include "streaming/macrecorder.h"
 #include "streaming/macreplay.h"
 #endif
+#include "backend/seconddisplay.h"
 #include "streaming/session.h"
 
 #include <h264_stream.h>
@@ -1882,7 +1883,7 @@ void FFmpegVideoDecoder::decoderThreadProc()
                     m_ActiveWndVideoStats.decodedFrames++;
 
 #ifdef Q_OS_DARWIN
-                    {
+                    if (!SecondDisplay::isEnabled()) {
                         const int colorspace = m_FrontendRenderer->getFrameColorspace(frame);
                         const MacRecorder::ColorSpace pictureColors =
                                                  colorspace == COLORSPACE_REC_2020 ? MacRecorder::ColorSpace::Rec2020 :
@@ -2102,7 +2103,9 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
     m_FrameInfoQueue.enqueue(*du);
 
 #ifdef Q_OS_DARWIN
-    MacReplay::submitVideo(du, m_VideoFormat);
+    if (!SecondDisplay::isEnabled()) {
+        MacReplay::submitVideo(du, m_VideoFormat);
+    }
 #endif
 
     m_FramesIn++;

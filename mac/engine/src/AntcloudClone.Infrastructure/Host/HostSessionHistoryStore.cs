@@ -8,6 +8,7 @@ public sealed class HostSessionHistoryStore
     private readonly string _path;
     private readonly object _gate = new();
     private List<UiSessionRecord> _records;
+    private bool _savePending;
 
     public HostSessionHistoryStore(string? path = null)
     {
@@ -30,6 +31,12 @@ public sealed class HostSessionHistoryStore
                 return;
             }
 
+            // Keep the previous checkpoint until its history entry is safe.
+            if (_savePending && !Save())
+            {
+                return;
+            }
+
             WriteFile(RunningPath, record);
         }
     }
@@ -44,12 +51,18 @@ public sealed class HostSessionHistoryStore
             }
 
             var record = JsonSerializer.Deserialize<UiSessionRecord>(File.ReadAllText(RunningPath), HostJson.Options);
-            if (record is not null && !_records.Any(done => done.Id == record.Id))
+            if (record is null)
             {
-                Add(record);
+                return;
             }
 
-            File.Delete(RunningPath);
+            if (_records.Any(done => done.Id == record.Id))
+            {
+                File.Delete(RunningPath);
+                return;
+            }
+
+            Add(record);
         }
         catch
         {
@@ -76,8 +89,10 @@ public sealed class HostSessionHistoryStore
                 _records = _records.Take(50).ToList();
             }
 
-            Save();
-            try { File.Delete(RunningPath); } catch { }
+            if (Save())
+            {
+                try { File.Delete(RunningPath); } catch { }
+            }
         }
     }
 
@@ -117,9 +132,39 @@ public sealed class HostSessionHistoryStore
         }
     }
 
-    private void Save() => WriteFile(_path, _records);
+    /// <summary>Tries again for a save the disk refused, such as on the way out.</summary>
+    public void Flush()
+    {
+        lock (_gate)
+        {
+            if (!_savePending || !Save())
+            {
+                return;
+            }
 
-    private static void WriteFile(string path, object value)
+            try
+            {
+                if (File.Exists(RunningPath) &&
+                    JsonSerializer.Deserialize<UiSessionRecord>(File.ReadAllText(RunningPath), HostJson.Options) is { } record &&
+                    _records.Any(done => done.Id == record.Id))
+                {
+                    File.Delete(RunningPath);
+                }
+            }
+            catch
+            {
+                // Best effort; the next start deals with the checkpoint.
+            }
+        }
+    }
+
+    private bool Save()
+    {
+        _savePending = !WriteFile(_path, _records);
+        return !_savePending;
+    }
+
+    private static bool WriteFile(string path, object value)
     {
         var tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
@@ -134,11 +179,13 @@ public sealed class HostSessionHistoryStore
             // not leave half a history behind.
             File.WriteAllText(tempPath, JsonSerializer.Serialize(value, HostJson.Options));
             File.Move(tempPath, path, overwrite: true);
+            return true;
         }
         catch
         {
             // Ignore persistence failures.
             try { File.Delete(tempPath); } catch { }
+            return false;
         }
     }
 
@@ -148,6 +195,7 @@ public sealed class HostSessionHistoryStore
         Start = value.Start,
         Minutes = value.Minutes,
         Held = value.Held,
+        HeldSpans = value.HeldSpans?.ToArray(),
         Ended = value.Ended,
         Kind = value.Kind,
         BytesDown = value.BytesDown,

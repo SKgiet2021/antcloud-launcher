@@ -74,6 +74,73 @@ function ownBitrate(kbps: number): number {
   return Math.min(100000, Math.max(1000, Math.round(kbps / 500) * 500));
 }
 
+type SaveUpdate = { wanted: GameSettings | null; saved: GameSettings; saving: boolean };
+type SaveListener = (update: SaveUpdate) => void;
+
+interface PendingSave {
+  wanted: GameSettings;
+  saved: GameSettings;
+}
+
+/** One save chain per game, so a reopened dialog joins it instead of racing it. */
+const pendingSaves = new Map<string, PendingSave>();
+const saveListeners = new Map<string, Set<SaveListener>>();
+
+function subscribeSave(gameId: string, listener: SaveListener): () => void {
+  let set = saveListeners.get(gameId);
+  if (!set) {
+    set = new Set();
+    saveListeners.set(gameId, set);
+  }
+  set.add(listener);
+  return () => {
+    set.delete(listener);
+    if (set.size === 0 && saveListeners.get(gameId) === set) saveListeners.delete(gameId);
+  };
+}
+
+function tell(gameId: string, update: SaveUpdate) {
+  saveListeners.get(gameId)?.forEach((listener) => listener(update));
+}
+
+async function runSave(game: Game, entry: PendingSave, onSave: (game: Game, settings: GameSettings) => Promise<boolean>) {
+  try {
+    let sent: GameSettings;
+    do {
+      sent = entry.wanted;
+      let ok = false;
+      try {
+        ok = await onSave(game, sent);
+      } catch {
+        ok = false;
+      }
+      if (!ok) break;
+      entry.saved = sent;
+    } while (entry.wanted !== sent);
+  } finally {
+    const saved = entry.saved;
+    if (pendingSaves.get(game.id) === entry) pendingSaves.delete(game.id);
+    tell(game.id, { wanted: null, saved, saving: false });
+  }
+}
+
+function queueSave(
+  game: Game,
+  next: GameSettings,
+  saved: GameSettings,
+  onSave: (game: Game, settings: GameSettings) => Promise<boolean>,
+) {
+  const existing = pendingSaves.get(game.id);
+  if (existing) {
+    existing.wanted = next;
+    tell(game.id, { wanted: next, saved: existing.saved, saving: true });
+    return;
+  }
+  const entry: PendingSave = { wanted: next, saved };
+  pendingSaves.set(game.id, entry);
+  void runSave(game, entry, onSave);
+}
+
 export function GameSettingsDialog({
   game,
   active,
@@ -88,9 +155,10 @@ export function GameSettingsDialog({
 }) {
   const n = useNova();
   const mac = usePlatform();
-  const [draft, setDraft] = useState<GameSettings>(game.settings);
-  const [saving, setSaving] = useState(false);
-  const savedRef = useRef<GameSettings>(game.settings);
+  const [draft, setDraft] = useState<GameSettings>(() => pendingSaves.get(game.id)?.wanted ?? game.settings);
+  const [saving, setSaving] = useState(() => pendingSaves.has(game.id));
+  const savedRef = useRef<GameSettings>(pendingSaves.get(game.id)?.saved ?? game.settings);
+  const alive = useRef(true);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const live = active && n.snapshot.state === "Streaming";
@@ -103,9 +171,24 @@ export function GameSettingsDialog({
       ) ?? [],
     );
 
-  const close = useCallback(() => {
-    if (!saving) onClose();
-  }, [onClose, saving]);
+  const close = useCallback(() => onClose(), [onClose]);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const listen: SaveListener = (update) => {
+      if (!alive.current) return;
+      savedRef.current = update.saved;
+      setSaving(update.saving);
+      setDraft(update.wanted ?? update.saved);
+    };
+    return subscribeSave(game.id, listen);
+  }, [game.id]);
 
   useEffect(() => {
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -120,7 +203,7 @@ export function GameSettingsDialog({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        if (!saving) onClose();
+        onClose();
         return;
       }
       if (event.key !== "Tab") return;
@@ -138,25 +221,13 @@ export function GameSettingsDialog({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, saving]);
+  }, [onClose]);
 
-  const change = async (patch: Partial<GameSettings>) => {
-    if (saving) return;
-    const next = { ...draft, ...patch };
+  const change = (patch: Partial<GameSettings>) => {
+    const next = { ...(pendingSaves.get(game.id)?.wanted ?? draft), ...patch };
     setDraft(next);
     setSaving(true);
-    let ok = false;
-    try {
-      ok = await onSave(game, next);
-    } catch {
-      ok = false;
-    }
-    setSaving(false);
-    if (ok) {
-      savedRef.current = next;
-    } else {
-      setDraft(savedRef.current);
-    }
+    queueSave(game, next, savedRef.current, onSave);
   };
 
   const fpsOptions = [
@@ -193,7 +264,6 @@ export function GameSettingsDialog({
           <Row lab="Resolution">
             <Pick
               ariaLabel="Resolution"
-              disabled={saving}
               value={draft.resolution ?? sameResolution}
               options={[
                 { v: sameResolution, lab: "Usual" },
@@ -210,7 +280,6 @@ export function GameSettingsDialog({
           >
             <Pick
               ariaLabel="Frame rate"
-              disabled={saving}
               value={fpsValue}
               options={fpsOptions}
               onChange={(v) => void change({ fps: v === sameFps ? null : Number(v) })}
@@ -220,7 +289,6 @@ export function GameSettingsDialog({
             <div className="game-settings-quality">
               <Pick
                 ariaLabel="Quality"
-                disabled={saving}
                 value={bitrate === null ? sameQuality : "own"}
                 options={[
                   { v: sameQuality, lab: "Usual" },
@@ -243,7 +311,6 @@ export function GameSettingsDialog({
                     max={100000}
                     step={500}
                     value={bitrate}
-                    disabled={saving}
                     onChange={(e) => void change({ bitrateKbps: Number(e.target.value) })}
                     aria-label="Quality in kilobits per second"
                   />
@@ -260,7 +327,6 @@ export function GameSettingsDialog({
           >
             <Pick
               ariaLabel="Mouse"
-              disabled={saving}
               value={draft.mouse ?? sameMouse}
               options={[
                 { v: sameMouse, lab: "Usual" },
@@ -282,7 +348,7 @@ export function GameSettingsDialog({
         </div>
 
         <div className="game-settings-actions">
-          <Btn variant="primary" disabled={saving} onClick={close}>
+          <Btn variant="primary" onClick={close}>
             Done
           </Btn>
         </div>

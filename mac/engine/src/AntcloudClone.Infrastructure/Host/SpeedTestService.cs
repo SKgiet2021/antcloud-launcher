@@ -52,6 +52,7 @@ public sealed class SpeedTestService
     private readonly TimeSpan _runDeadline;
     private readonly object _gate = new();
     private CancellationTokenSource? _running;
+    private bool _cancelledByOwner;
     private UiSpeedTestResult? _last;
 
     public SpeedTestService(
@@ -112,6 +113,7 @@ public sealed class SpeedTestService
         }
 
         CancellationTokenSource cts;
+        CancellationTokenSource deadline;
         lock (_gate)
         {
             if (_running is not null)
@@ -119,9 +121,10 @@ public sealed class SpeedTestService
                 throw new InvalidOperationException("A speed test is already running.");
             }
 
-            cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            _cancelledByOwner = false;
+            deadline = new CancellationTokenSource(_runDeadline);
+            cts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
             _running = cts;
-            cts.CancelAfter(_runDeadline);
         }
 
         try
@@ -228,6 +231,10 @@ public sealed class SpeedTestService
             cts.Token.ThrowIfCancellationRequested();
             return Store(result, cts.Token);
         }
+        catch (OperationCanceledException ex) when (IsDeadlineTimeout(ct, deadline))
+        {
+            throw new TimeoutException("The speed test took too long. Check the connection and try again.", ex);
+        }
         finally
         {
             lock (_gate)
@@ -239,6 +246,20 @@ public sealed class SpeedTestService
             }
 
             cts.Dispose();
+            deadline.Dispose();
+        }
+    }
+
+    private bool IsDeadlineTimeout(CancellationToken caller, CancellationTokenSource deadline)
+    {
+        if (!deadline.IsCancellationRequested || caller.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            return !_cancelledByOwner;
         }
     }
 
@@ -246,7 +267,11 @@ public sealed class SpeedTestService
     {
         lock (_gate)
         {
-            _running?.Cancel();
+            if (_running is not null)
+            {
+                _cancelledByOwner = true;
+                _running.Cancel();
+            }
         }
     }
 

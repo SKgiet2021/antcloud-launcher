@@ -108,10 +108,14 @@ public final class VegaDesk {
             guard let service = settings.service(request.service) else {
                 throw VegaFailure("That service isn't there any more.")
             }
-            let key = try await usableKey(for: service)
+            let keys = self.keys, tester = self.tester
+            let readLimit = keyLimit()
             let found: [ModelInfo]
             do {
-                found = try await VegaDesk.limited(limitForModels(service)) { [tester] in
+                let key = try await VegaDesk.limited(readLimit, timedOut: { VegaFailure(VegaKeys.didNotAnswer) }) {
+                    try await VegaDesk.savedKey(for: service, keys: keys)
+                }
+                found = try await VegaDesk.limited(limitForModels(service)) {
                     try await tester.models(service: service, key: key)
                 }
             } catch let failure as VegaFailure {
@@ -128,24 +132,36 @@ public final class VegaDesk {
                 let message: String
                 switch request.job {
                 case .search:
-                    guard let key = try await keys.key(id: VegaDesk.searchID, address: VegaDesk.searchAddress) else {
-                        throw VegaFailure("Add a key for this service first.")
+                    let keys = self.keys, tester = self.tester
+                    let id = VegaDesk.searchID, address = VegaDesk.searchAddress
+                    let readLimit = keyLimit()
+                    let key = try await VegaDesk.limited(readLimit, timedOut: { VegaFailure(VegaKeys.didNotAnswer) }) {
+                        guard let key = try await keys.key(id: id, address: address) else {
+                            throw VegaFailure("Add a key for this service first.")
+                        }
+                        return key
                     }
-                    message = try await VegaDesk.limited(limitForSearch()) { [tester] in
+                    message = try await VegaDesk.limited(limitForSearch()) {
                         try await tester.testSearch(key: key)
                     }
                 case .job(let job):
-                    let pick = settings.pick(for: job)
+                    // One snapshot for the choice, the key's service and the test itself, so a change
+                    // made while the key is read can never send this key to another service.
+                    let current = settings
+                    let pick = current.pick(for: job)
                     guard !pick.service.isEmpty else { throw VegaFailure("Choose a model for this job first.") }
-                    guard let service = settings.service(pick.service) else {
+                    guard let service = current.service(pick.service) else {
                         throw VegaFailure("That service isn't there any more.")
                     }
                     if job != .live && pick.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         throw VegaFailure("Choose a model for this job first.")
                     }
-                    let key = try await usableKey(for: service)
-                    let current = settings
-                    message = try await VegaDesk.limited(limitForTest(service)) { [tester] in
+                    let keys = self.keys, tester = self.tester
+                    let readLimit = keyLimit()
+                    let key = try await VegaDesk.limited(readLimit, timedOut: { VegaFailure(VegaKeys.didNotAnswer) }) {
+                        try await VegaDesk.savedKey(for: service, keys: keys)
+                    }
+                    message = try await VegaDesk.limited(limitForTest(service)) {
                         try await tester.test(job: job, settings: current, key: key)
                     }
                 }
@@ -244,16 +260,25 @@ public final class VegaDesk {
 
     private func removeService(_ id: String) async throws -> Data {
         guard let service = settings.service(id) else { throw VegaFailure("That service isn't there any more.") }
+        // The key goes first, so a Keychain error leaves the service and its settings as they were.
+        let key = try? await keys.key(id: service.id, address: service.address)
+        try await keys.remove(id: service.id, address: service.address)
+        // Look at the settings again after the wait, then write without waiting in between.
+        guard settings.service(id) != nil else { throw VegaFailure("That service isn't there any more.") }
         var next = settings
         next.services.removeAll { $0.id == id }
         if next.brain.service == id { next.brain = ModelPick() }
         if next.hearing.pick.service == id { next.hearing.pick = ModelPick() }
         if next.speaking.pick.service == id { next.speaking.pick = ModelPick() }
         if next.live.pick.service == id { next.live.pick = ModelPick() }
-        try write(next)
+        do {
+            try write(next)
+        } catch {
+            if let key { try? await keys.save(key, id: service.id, address: service.address) }
+            throw error
+        }
         settings = next
         onChange(next)
-        try await keys.remove(id: service.id, address: service.address)
         return try await stateData()
     }
 
@@ -295,7 +320,7 @@ public final class VegaDesk {
         var needed: [String: Bool] = [:]
         var live: [String: String] = [:]
         for service in current.services {
-            needed[service.id] = needsKey(service)
+            needed[service.id] = VegaDesk.needsKey(service)
             saved[service.id] = await keys.has(id: service.id, address: service.address)
             if let kind = service.liveKind { live[service.id] = kind.rawValue }
         }
@@ -313,7 +338,7 @@ public final class VegaDesk {
     }
 
     /// Whether this service's address wants a key. A model on this Mac does not.
-    private func needsKey(_ service: VegaService) -> Bool {
+    private nonisolated static func needsKey(_ service: VegaService) -> Bool {
         guard let address = ServiceAddress(service.address) else { return true }
         return !address.isLocal
     }
@@ -321,7 +346,7 @@ public final class VegaDesk {
     // MARK: Keys for a call
 
     /// The key the tester should use: "" when the service needs none.
-    private func usableKey(for service: VegaService) async throws -> String {
+    private nonisolated static func savedKey(for service: VegaService, keys: VegaKeys) async throws -> String {
         if needsKey(service) {
             guard let saved = try await keys.key(id: service.id, address: service.address) else {
                 throw VegaFailure("Add a key for this service first.")
@@ -329,6 +354,15 @@ public final class VegaDesk {
             return saved
         }
         return (try? await keys.key(id: service.id, address: service.address)) ?? ""
+    }
+
+    private nonisolated static let slowMessage = "It took too long. Check your internet and try again."
+
+    /// VegaKeys may wait 90 seconds for the owner to answer the keychain question, and a little more.
+    private static let keyReadLimit: TimeInterval = 95
+
+    private func keyLimit() -> TimeInterval {
+        timeout ?? VegaDesk.keyReadLimit
     }
 
     private func limitForTest(_ service: VegaService) -> TimeInterval {
@@ -577,6 +611,7 @@ public final class VegaDesk {
     /// Cancelling the caller stops the work and the timer at once.
     private nonisolated static func limited<T: Sendable>(
         _ seconds: TimeInterval,
+        timedOut: @escaping @Sendable () -> VegaFailure = { VegaFailure("It took too long. Check your internet and try again.") },
         _ work: @escaping @Sendable () async throws -> T
     ) async throws -> T {
         let state = VegaTimeout<T>()
@@ -586,7 +621,7 @@ public final class VegaDesk {
                 let timer = Task.detached {
                     try? await Task.sleep(for: .seconds(max(0.001, seconds)))
                     if Task.isCancelled { return }
-                    state.stop(with: VegaFailure("It took too long. Check your internet and try again."))
+                    state.stop(with: timedOut())
                 }
                 state.setTimer(timer)
                 let worker = Task.detached {

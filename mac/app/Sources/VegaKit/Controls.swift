@@ -21,9 +21,11 @@ public struct Control: Sendable, Equatable {
 public struct ControlList: Sendable, Equatable {
     public let window: String
     public let all: [Control]
+    /// The buttons and icons of the taskbar, which belong to no window in front.
+    public let taskbar: [Control]
 
-    public init(window: String, all: [Control]) {
-        self.window = window; self.all = all
+    public init(window: String, all: [Control], taskbar: [Control] = []) {
+        self.window = window; self.all = all; self.taskbar = taskbar
     }
 
     /// Reads the helper's answer loosely: bad controls are skipped, only an unusable whole answer throws.
@@ -32,13 +34,19 @@ public struct ControlList: Sendable, Equatable {
               let raw = root["controls"] as? [Any] else {
             throw PilotError.cant("The helper sent no list of controls.")
         }
-        var controls: [Control] = []
+        let controls = Self.list(raw, most: 300)
+        let taskbar = (root["taskbar"] as? [Any]).map { Self.list($0, most: 60) } ?? []
+        return ControlList(window: line(root["window"] as? String ?? ""), all: controls, taskbar: taskbar)
+    }
+
+    private static func list(_ raw: [Any], most: Int) -> [Control] {
+        var out: [Control] = []
         for item in raw {
-            guard controls.count < 300 else { break }
+            guard out.count < most else { break }
             guard let item = item as? [String: Any], let control = Control(item) else { continue }
-            controls.append(control)
+            out.append(control)
         }
-        return ControlList(window: line(root["window"] as? String ?? ""), all: controls)
+        return out
     }
 }
 

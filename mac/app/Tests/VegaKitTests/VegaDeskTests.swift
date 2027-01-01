@@ -117,6 +117,46 @@ private struct ForgetTrouble: LocalizedError {
     var errorDescription: String? { "The notes of past tasks could not be forgotten." }
 }
 
+/// Holds one Keychain read until the test lets it go.
+private actor KeyReadGate {
+    private var armed = false
+    private var reached = false
+    private var released = false
+    private var reachedWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+    func arm() {
+        armed = true
+        reached = false
+        released = false
+    }
+
+    func hold() async {
+        guard armed else { return }
+        armed = false
+        reached = true
+        reachedWaiter?.resume()
+        reachedWaiter = nil
+        guard !released else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            releaseWaiter = continuation
+        }
+    }
+
+    func waitUntilHeld() async {
+        guard !reached else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            reachedWaiter = continuation
+        }
+    }
+
+    func release() {
+        released = true
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+}
+
 private struct SetPatchBody: Encodable {
     var enabled: Bool? = nil
     var brain: ModelPick? = nil
@@ -681,6 +721,76 @@ struct VegaDeskTests {
         #expect(store.stored(account: account, service: name) == nil)
     }
 
+    @Test func removeServiceRemovesTheKeyFirstAndStopsOnAKeychainError() async throws {
+        let folder = vegaTempFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = VegaKeychainDouble(), name = service()
+        let desk = makeDesk(file: folder.appendingPathComponent("vega.json"), store: store, tester: VegaFakeTester(), service: name)
+        let added = try await add(desk, name: "OpenAI", address: "https://api.openai.com/v1", key: "sk-first-12345678")
+        let id = try #require(added.added)
+
+        store.failureStatus = 1
+        let failed = await failure(desk, "vega.removeService", encodeBody(ServiceBody(service: id)))
+        #expect(failed?.message == "The key could not be removed from the Keychain.")
+        #expect(desk.settings.services.map(\.id) == [id])
+        #expect(store.stored(account: "\(id)@api.openai.com", service: name) == "sk-first-12345678")
+
+        store.failureStatus = nil
+        let kept = try await state(desk)
+        #expect(kept.settings.services.map(\.id) == [id])
+        #expect(kept.keys[id] == true)
+        _ = try await ok(desk, "vega.removeService", encodeBody(ServiceBody(service: id)))
+        let gone = try await state(desk)
+        #expect(gone.settings.services.isEmpty)
+        #expect(store.stored(account: "\(id)@api.openai.com", service: name) == nil)
+    }
+
+    @Test func removeServiceKeepsTheKeyWhenTheSettingsCannotBeSaved() async throws {
+        let folder = vegaTempFolder()
+        let file = folder.appendingPathComponent("vega.json")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let store = VegaKeychainDouble(), name = service()
+        let desk = makeDesk(file: file, store: store, tester: VegaFakeTester(), service: name)
+        let added = try await add(desk, name: "OpenAI", address: "https://api.openai.com/v1", key: "sk-first-12345678")
+        let id = try #require(added.added)
+        // A folder where the file should be: nothing can be written there.
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file.appendingPathComponent("x"), withIntermediateDirectories: true)
+        #expect(await failure(desk, "vega.removeService", encodeBody(ServiceBody(service: id))) != nil)
+        #expect(desk.settings.services.map(\.id) == [id])
+        #expect(store.stored(account: "\(id)@api.openai.com", service: name) == "sk-first-12345678")
+    }
+
+    @Test func removeServiceLooksAtTheSettingsAgainAfterTheKeyWait() async throws {
+        let folder = vegaTempFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = VegaKeychainDouble(), name = service()
+        let gate = KeyReadGate()
+        let keys = VegaKeys(service: name, runner: { arguments, input in
+            if arguments.first == "delete-generic-password" { await gate.hold() }
+            return try await store.run(arguments, input)
+        })
+        let desk = VegaDesk(file: folder.appendingPathComponent("vega.json"), keys: keys, tester: VegaFakeTester())
+        let added = try await add(desk, name: "OpenAI", address: "https://api.openai.com/v1", key: "sk-first-12345678")
+        let id = try #require(added.added)
+        await gate.arm()
+        let first = Task { await desk.handle(method: "vega.removeService", payload: encodeBody(ServiceBody(service: id))) }
+        await gate.waitUntilHeld()
+        // A second remove gets through while the first waits for the Keychain.
+        _ = try await ok(desk, "vega.removeService", encodeBody(ServiceBody(service: id)))
+        await gate.release()
+        switch await first.value {
+        case .success(_):
+            Issue.record("The second remove should have found the service gone.")
+        case .failure(let failure):
+            #expect(failure.message == "That service isn't there any more.")
+        }
+        #expect(try await state(desk).settings.services.isEmpty)
+    }
+
     @Test func removeServiceEmptiesPicksAndRemovesTheKey() async throws {
         let folder = vegaTempFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -983,6 +1093,57 @@ struct VegaDeskTests {
         #expect(askedModels.key == secret)
     }
 
+    @Test func testKeepsOneSettingsSnapshotWhileTheKeyIsRead() async throws {
+        let folder = vegaTempFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = VegaKeychainDouble(), name = service()
+        let gate = KeyReadGate()
+        let keys = VegaKeys(service: name, runner: { arguments, input in
+            if arguments.first == "find-generic-password" { await gate.hold() }
+            return try await store.run(arguments, input)
+        })
+        let tester = VegaFakeTester()
+        let desk = VegaDesk(file: folder.appendingPathComponent("vega.json"), keys: keys, tester: tester)
+
+        let first = try await add(desk, name: "First", address: "https://api.openai.com/v1", key: "sk-first-service-1111")
+        let second = try await add(desk, name: "Second", address: "https://api.anthropic.com/v1", key: "sk-second-service-2222")
+        let firstID = try #require(first.added)
+        let secondID = try #require(second.added)
+
+        func patch(service: String) -> SetPatchBody {
+            var patch = SetPatchBody()
+            patch.brain = ModelPick(service: service, model: "gpt-4o")
+            patch.hearing = HearingChoice(how: .service, pick: ModelPick(service: service, model: "whisper-1"))
+            patch.speaking = SpeakingChoice(how: .service, pick: ModelPick(service: service, model: "tts-1"), speaker: "nova")
+            patch.live = LiveChoice(on: true, pick: ModelPick(service: service, model: "gpt-realtime-2.1"))
+            return patch
+        }
+
+        // Changing the choice while the key is read must test the old choice with the old key.
+        for job in VegaJob.allCases {
+            _ = try await set(desk, patch(service: firstID))
+            await gate.arm()
+            let run = Task { await desk.handle(method: "vega.test", payload: encodeBody(JobBody(job: job.rawValue))) }
+            await gate.waitUntilHeld()
+            _ = try await set(desk, patch(service: secondID))
+            await gate.release()
+            let result = await run.value
+            switch result {
+            case .success(let data):
+                let reply = try JSONDecoder().decode(DeskTestReply.self, from: data)
+                #expect(reply.ok)
+            case .failure(let failure):
+                Issue.record("Test failed: \(failure.message)")
+            }
+            let asked = try #require(tester.tested.last)
+            #expect(asked.job == job)
+            #expect(asked.settings.pick(for: job).service == firstID)
+            #expect(asked.settings.brain.service == firstID)
+            #expect(asked.key == "sk-first-service-1111")
+            #expect(asked.settings.services.first { $0.id == firstID }?.address == "https://api.openai.com/v1")
+        }
+    }
+
     @Test func testNeedsAChosenModel() async throws {
         let folder = vegaTempFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -1044,6 +1205,91 @@ struct VegaDeskTests {
 
         let timedOut = await failure(desk, "vega.models", encodeBody(ServiceBody(service: id)))
         #expect(timedOut?.message.contains("took too long") == true)
+    }
+
+    @Test func keyReadIsInsideTheTimeLimit() async throws {
+        final class SlowReads: @unchecked Sendable {
+            private let lock = NSLock()
+            private var on = false
+            var enabled: Bool {
+                get { lock.withLock { on } }
+                set { lock.withLock { on = newValue } }
+            }
+        }
+        let folder = vegaTempFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = VegaKeychainDouble(), name = service()
+        let slow = SlowReads()
+        let keys = VegaKeys(service: name, runner: { arguments, input in
+            if slow.enabled, arguments.first == "find-generic-password" {
+                try await Task.sleep(for: .milliseconds(400))
+            }
+            return try await store.run(arguments, input)
+        })
+        let tester = VegaFakeTester()
+        let desk = VegaDesk(file: folder.appendingPathComponent("vega.json"), keys: keys, tester: tester, timeout: 0.05)
+        let added = try await add(desk, name: "OpenAI", address: "https://api.openai.com/v1", key: "sk-slow-key-123456")
+        let id = try #require(added.added)
+        var patch = SetPatchBody()
+        patch.brain = ModelPick(service: id, model: "gpt-4o")
+        patch.hearing = HearingChoice(how: .service, pick: ModelPick(service: id, model: "whisper-1"))
+        patch.speaking = SpeakingChoice(how: .service, pick: ModelPick(service: id, model: "tts-1"), speaker: "nova")
+        patch.live = LiveChoice(on: true, pick: ModelPick(service: id, model: "gpt-realtime-2.1"))
+        _ = try await set(desk, patch)
+        _ = try await setKey(desk, service: "search", key: "tf-slow-key-123456")
+        slow.enabled = true
+
+        let message = "The Mac's keychain did not answer. Try again."
+        for job in VegaJob.allCases {
+            let reply = try JSONDecoder().decode(DeskTestReply.self, from: try await ok(desk, "vega.test", encodeBody(JobBody(job: job.rawValue))))
+            #expect(!reply.ok)
+            #expect(reply.message == message)
+        }
+        let search = try JSONDecoder().decode(DeskTestReply.self, from: try await ok(desk, "vega.test", encodeBody(JobBody(job: "search"))))
+        #expect(!search.ok)
+        #expect(search.message == message)
+        let models = await failure(desk, "vega.models", encodeBody(ServiceBody(service: id)))
+        #expect(models?.message == message)
+        #expect(tester.tested.isEmpty && tester.modelAsks.isEmpty && tester.searchAsks.isEmpty)
+    }
+
+    @Test func keyReadAndServiceCallHaveTheirOwnTimeLimits() async throws {
+        final class Slow: @unchecked Sendable {
+            private let lock = NSLock()
+            private var on = false
+            var enabled: Bool {
+                get { lock.withLock { on } }
+                set { lock.withLock { on = newValue } }
+            }
+        }
+        let folder = vegaTempFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = VegaKeychainDouble(), name = service()
+        let slow = Slow()
+        let keys = VegaKeys(service: name, runner: { arguments, input in
+            if slow.enabled, arguments.first == "find-generic-password" {
+                try await Task.sleep(for: .milliseconds(180))
+            }
+            return try await store.run(arguments, input)
+        })
+        let tester = VegaFakeTester()
+        tester.setDelay(0.18)
+        let desk = VegaDesk(file: folder.appendingPathComponent("vega.json"), keys: keys, tester: tester, timeout: 0.3)
+        let added = try await add(desk, name: "OpenAI", address: "https://api.openai.com/v1", key: "sk-own-limits-123456")
+        let id = try #require(added.added)
+        var patch = SetPatchBody()
+        patch.brain = ModelPick(service: id, model: "gpt-4o")
+        _ = try await set(desk, patch)
+        _ = try await setKey(desk, service: "search", key: "tf-own-limits-123456")
+        slow.enabled = true
+
+        // Each part takes 0.18s of its own 0.3s limit: together they pass the old shared limit and still work.
+        let tested = try JSONDecoder().decode(DeskTestReply.self, from: try await ok(desk, "vega.test", encodeBody(JobBody(job: "brain"))))
+        #expect(tested.ok, "\(tested.message)")
+        let search = try JSONDecoder().decode(DeskTestReply.self, from: try await ok(desk, "vega.test", encodeBody(JobBody(job: "search"))))
+        #expect(search.ok, "\(search.message)")
+        let models = try JSONDecoder().decode(DeskModelsReply.self, from: try await ok(desk, "vega.models", encodeBody(ServiceBody(service: id))))
+        #expect(models.models.count == 1)
     }
 
     @Test func cancellingTheCallerStopsTheWorkAtOnce() async throws {

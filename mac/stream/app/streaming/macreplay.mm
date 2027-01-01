@@ -603,10 +603,11 @@ bool isStalePart(NSString* folder, NSString* name)
 - (void)finishWithTimeoutMs:(int)timeoutMs;
 - (void)resetState;
 - (void)removeStalePartsInFolder:(NSString*)folder;
-- (void)endAttempt;
+- (BOOL)endAttempt:(dispatch_group_t)done;
 - (std::unique_ptr<ReplayDiscarded>)startOver;
 - (void)writeSnapshot:(std::shared_ptr<ReplaySnapshot>)snapshot chosen:(int)chosen
-                   part:(NSString*)partPath folder:(NSString*)folder stem:(NSString*)stem;
+                   part:(NSString*)partPath folder:(NSString*)folder stem:(NSString*)stem
+                   done:(dispatch_group_t)done;
 @end
 
 @implementation AntcloudReplay
@@ -972,6 +973,7 @@ bool isStalePart(NSString* folder, NSString* name)
     }
 
     ReplaySnapshot snapshot;
+    dispatch_group_t done = nil;
     int chosen = 60;
     std::unique_ptr<ReplayDiscarded> dropped;
     bool alreadySaving = false;
@@ -1003,7 +1005,8 @@ bool isStalePart(NSString* folder, NSString* name)
                 _needRearm.store(true);
                 _schedule.stop();
                 dropped = [self startOver];
-                dispatch_group_enter(_done);
+                done = _done;
+                dispatch_group_enter(done);
             }
         }
     }
@@ -1029,20 +1032,25 @@ bool isStalePart(NSString* folder, NSString* name)
 
     auto snapshotPtr = std::make_shared<ReplaySnapshot>(std::move(snapshot));
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self writeSnapshot:snapshotPtr chosen:chosen part:partPath folder:folderPath stem:stem];
+        [self writeSnapshot:snapshotPtr chosen:chosen part:partPath folder:folderPath stem:stem done:done];
     });
 }
 
-- (void)endAttempt
+- (BOOL)endAttempt:(dispatch_group_t)done
 {
     std::lock_guard<std::mutex> lock(_lock);
+    if (done != _done) {
+        return NO;
+    }
     _saving.store(false);
     _capturing.store(false);
     _needRearm.store(_enabled.load() && !_finishing.load());
+    return YES;
 }
 
 - (void)writeSnapshot:(std::shared_ptr<ReplaySnapshot>)snapshot chosen:(int)chosen
                    part:(NSString*)partPath folder:(NSString*)folder stem:(NSString*)stem
+                   done:(dispatch_group_t)done
 {
     ReplayWriteResult result = WriteFailed;
     try {
@@ -1066,16 +1074,20 @@ bool isStalePart(NSString* folder, NSString* name)
         note = @"Replay not saved.";
     }
 
-    [self endAttempt];
-    dispatch_group_leave(_done);
-    showNote(note);
+    const BOOL current = [self endAttempt:done];
+    dispatch_group_leave(done);
+    if (current) {
+        showNote(note);
+    }
 }
 
 - (void)finishWithTimeoutMs:(int)timeoutMs
 {
     std::unique_ptr<ReplayDiscarded> dropped;
+    dispatch_group_t done;
     {
         std::lock_guard<std::mutex> lock(_lock);
+        done = _done;
         _finishing.store(true);
         _capturing.store(false);
         _wantsTick.store(false);
@@ -1088,7 +1100,7 @@ bool isStalePart(NSString* folder, NSString* name)
         return;
     }
     const dispatch_time_t limit = dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(timeoutMs) * NSEC_PER_MSEC);
-    dispatch_group_wait(_done, limit);
+    dispatch_group_wait(done, limit);
 }
 
 - (void)resetState
@@ -1097,6 +1109,10 @@ bool isStalePart(NSString* folder, NSString* name)
     {
         std::lock_guard<std::mutex> lock(_lock);
         _capturing.store(false);
+        // A timed-out writer keeps its own group and cannot rearm the next stream.
+        if (_saving.exchange(false)) {
+            _done = dispatch_group_create();
+        }
         _finishing.store(false);
         _needRearm.store(false);
         _wantsTick.store(false);

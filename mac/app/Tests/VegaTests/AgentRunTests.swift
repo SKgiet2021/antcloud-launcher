@@ -35,6 +35,12 @@ struct AgentRunTests {
         #expect(!reply.over)
     }
 
+    @Test func aStepReplyCarriesEachActionsChange() {
+        let reply = AgentRun.actReply(say: "Filled and tabbed.", list: "", jpeg: nil, end: .did, changed: true,
+                                      act: .fill("hello", mark: 3), then: [.press(KeyPress("tab")!)], actionChanges: [true, false])
+        #expect(reply.actionChanges == [true, false])
+    }
+
     @Test func aStepThatDidNotCarryOutOrChangedNothingIsStuck() {
         let cant = AgentRun.actReply(say: "There is no such button.", list: "", jpeg: nil, end: .cant, changed: true, act: .click(mark: 3, double: false, right: false))
         #expect(cant.stuck)

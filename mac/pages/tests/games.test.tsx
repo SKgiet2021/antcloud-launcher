@@ -305,6 +305,119 @@ describe("per-game settings", () => {
     expect(checked("Resolution")).toBe("Usual");
   });
 
+  function deferredSettings(
+    results: () => { games: GamesStatus; mouseNow: null } | Error = () => ({
+      games: list([game(1)]),
+      mouseNow: null,
+    }),
+  ) {
+    const sent: GameSettings[] = [];
+    const gates: Array<() => void> = [];
+    const baseInvoke = bridge.invoke.bind(bridge);
+    bridge.invoke = (async (method: string, payload?: unknown) => {
+      if (method !== "games.setSettings") return baseInvoke(method, payload);
+      sent.push((payload as { settings: GameSettings }).settings);
+      await new Promise<void>((resolve) => gates.push(resolve));
+      const outcome = results();
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    }) as unknown as FakeBridge["invoke"];
+    const release = (index: number) =>
+      act(async () => {
+        gates[index]();
+        await new Promise((r) => setTimeout(r, 10));
+      });
+    return { sent, release };
+  }
+
+  it("sends drag changes one after another, keeps the newest and never locks the controls", async () => {
+    await openSetup(list([game(1)]));
+    const { sent, release } = deferredSettings();
+
+    await click(radio("Quality", "My own"));
+    expect(sent).toHaveLength(1);
+    expect(sent[0].bitrateKbps).toBe(20000);
+    expect(radio("Quality", "Usual")!.disabled).toBe(false);
+    expect(radio("Resolution", "720p")!.disabled).toBe(false);
+
+    const slider = () => document.body.querySelector<HTMLInputElement>('input[type="range"]')!;
+    const drag = async (value: string) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider(), value);
+        slider().dispatchEvent(new Event("input", { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 10));
+      });
+    };
+    await drag("30500");
+    expect(slider().value).toBe("30500");
+    expect(slider().disabled).toBe(false);
+    await drag("40000");
+    expect(slider().value).toBe("40000");
+    expect(sent).toHaveLength(1);
+
+    await release(0);
+    expect(sent).toHaveLength(2);
+    expect(sent[1].bitrateKbps).toBe(40000);
+    await release(1);
+    expect(sent).toHaveLength(2);
+  });
+
+  it("after a failed save shows the last settings really saved and drops the rest", async () => {
+    await openSetup(list([game(1)]));
+    let failNext = false;
+    const { sent, release } = deferredSettings(() =>
+      failNext ? new Error("no") : { games: list([game(1)]), mouseNow: null },
+    );
+
+    await click(radio("Resolution", "720p"));
+    await click(radio("Frame rate", "90"));
+    expect(sent).toHaveLength(1);
+
+    await release(0);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toMatchObject({ resolution: "P720", fps: 90 });
+
+    failNext = true;
+    await click(radio("Resolution", "4K"));
+    expect(sent).toHaveLength(2);
+    await release(1);
+
+    expect(sent).toHaveLength(2);
+    expect(mocks.error).toHaveBeenCalledTimes(1);
+    expect(mocks.error).toHaveBeenCalledWith("Could not save your changes", "Try again.");
+    expect(checked("Resolution")).toBe("720p");
+    expect(checked("Frame rate")).toBe("Usual");
+  });
+
+  it("closes at once while saving and still sends the last wanted settings", async () => {
+    await openSetup(list([game(1)]));
+    const { sent, release } = deferredSettings();
+
+    await click(radio("Mouse", "Locked"));
+    await click(radio("Mouse", "Free"));
+    expect(sent).toHaveLength(1);
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(dialog()).toBeNull();
+    await release(0);
+    expect(sent).toHaveLength(2);
+    expect(sent[1].mouse).toBe("free");
+    await release(1);
+    expect(sent).toHaveLength(2);
+  });
+
+  it("Done closes at once while saving too", async () => {
+    await openSetup(list([game(1)]));
+    const { sent, release } = deferredSettings();
+
+    await click(radio("Resolution", "720p"));
+    expect(sent).toHaveLength(1);
+    const done = [...dialog()!.querySelectorAll("button")].find((b) => b.textContent === "Done")!;
+    expect(done.disabled).toBe(false);
+    await act(async () => done.click());
+    expect(dialog()).toBeNull();
+    await release(0);
+  });
+
   it("keeps a saved mouse choice and says when the running stream did not take it now", async () => {
     mocks.state.value = "Streaming";
     await openSetup(list([game(1)], { active: { id: "steam:1", name: "Game 1" } }));
@@ -355,6 +468,64 @@ describe("per-game settings", () => {
     await click([...dialog()!.querySelectorAll("button")].find((b) => b.textContent === "Done"));
     expect(dialog()).toBeNull();
     expect(document.activeElement).toBe(setupButton(container, 1));
+  });
+
+  it("a reopened dialog starts from what is still wanted and joins the same save chain", async () => {
+    await openSetup(list([game(1)]));
+    const { sent, release } = deferredSettings();
+
+    await click(radio("Resolution", "720p"));
+    expect(sent).toHaveLength(1);
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(dialog()).toBeNull();
+
+    const button = setupButton(container, 1);
+    button.focus();
+    await click(button);
+    expect(dialog()).not.toBeNull();
+    expect(checked("Resolution")).toBe("720p");
+
+    await click(radio("Mouse", "Locked"));
+    expect(sent).toHaveLength(1);
+    await release(0);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual({ resolution: "P720", fps: null, bitrateKbps: null, mouse: "locked" });
+    await release(1);
+    expect(sent).toHaveLength(2);
+  });
+
+  it("keeps the pending saves of two games apart", async () => {
+    await openSetup(list([game(1), game(2)]));
+    const { sent, release } = deferredSettings();
+
+    await click(radio("Resolution", "720p"));
+    expect(sent).toHaveLength(1);
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    const button = setupButton(container, 2);
+    button.focus();
+    await click(button);
+    await click(radio("Mouse", "Free"));
+
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual({ resolution: null, fps: null, bitrateKbps: null, mouse: "free" });
+    await release(0);
+    expect(sent).toHaveLength(2);
+    await release(1);
+    expect(sent).toHaveLength(2);
+  });
+
+  it("tells the owner when a save fails after the dialog was closed", async () => {
+    await openSetup(list([game(1)]));
+    const { sent, release } = deferredSettings(() => new Error("no"));
+
+    await click(radio("Resolution", "720p"));
+    expect(sent).toHaveLength(1);
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(dialog()).toBeNull();
+    await release(0);
+
+    expect(sent).toHaveLength(1);
+    expect(mocks.error).toHaveBeenCalledWith("Could not save your changes", "Try again.");
   });
 
   it("offers a frame rate above the cloud PC's limit as a disabled choice", async () => {

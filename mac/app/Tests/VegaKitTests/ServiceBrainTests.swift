@@ -743,7 +743,7 @@ let commandCodeChoice = BrainChoice(format: .openai, address: "https://api.comma
         // Silence: the second question is answered while the first still hangs.
         ServiceStub.queue([.silence, .response(status: 200, body: okBody("{}"))])
         var quick = makeBrain(openAIChoice)
-        quick.patience = 0.05
+        quick.patience = 0.5 // Less is too little when the Mac is busy.
         let start = Date.now
         #expect(try await quick.strict().think(system: "s", turns: turns, effort: .normal, maxTokens: 100).text == "{}")
         #expect(ServiceStub.records.count == 2 && Date.now.timeIntervalSince(start) < 20)

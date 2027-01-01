@@ -478,7 +478,7 @@ enum StreamKeys {
     ]
 
     static let named: [String: Int] = [
-        "enter": 0x0D, "escape": 0x1B, "tab": 0x09, "space": 0x20, "backspace": 0x08, "delete": 0x2E,
+        "enter": 0x0D, "escape": 0x1B, "tab": 0x09, "space": 0x20, "backspace": 0x08, "delete": 0x2E, "insert": 0x2D,
         "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27, "home": 0x24, "end": 0x23,
         "pageup": 0x21, "pagedown": 0x22, "win": 0x5B, "plus": 0xBB, "minus": 0xBD,
         "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74, "f6": 0x75,
@@ -530,16 +530,22 @@ public struct StreamLinePC: PC, Sendable {
         var pointer = CGPoint(x: 0.5, y: 0.5)
         /// False until Vega put the pointer somewhere herself, and after a relative move.
         var sure = false
+        /// The last real picture size the stream gave, for relative moves.
+        var frameSize: StreamLineSize?
 
         init(line: StreamLine) { self.line = line }
 
         func begin() async throws {
-            _ = try await line.begin()
+            remember(try await line.begin())
         }
 
         func ensureBegun() async throws {
             if await line.isFresh { return }
-            _ = try await line.begin()
+            remember(try await line.begin())
+        }
+
+        private func remember(_ size: StreamLineSize) {
+            if size.width > 0, size.height > 0 { frameSize = size }
         }
 
         func end() async throws {
@@ -547,6 +553,10 @@ public struct StreamLinePC: PC, Sendable {
         }
 
         func currentPointer() -> CGPoint { pointer }
+
+        func currentSize() -> CGSize? {
+            frameSize.map { CGSize(width: $0.width, height: $0.height) }
+        }
 
         func setPointer(_ point: CGPoint, sure: Bool = true) { pointer = point; self.sure = sure }
 
@@ -903,7 +913,12 @@ public struct StreamLinePC: PC, Sendable {
                 try await line.button(button, down: true)
             }
             let from = await state.currentPointer()
-            let nudge = HandMotion.nudge(from: from, dx: turn.dx, dy: turn.dy)
+            let nudge: CGPoint
+            if let size = await state.currentSize() {
+                nudge = HandMotion.nudge(from: from, dx: turn.dx, dy: turn.dy, size: size)
+            } else {
+                nudge = HandMotion.nudge(from: from, dx: turn.dx, dy: turn.dy)
+            }
             sign(.move(to: nudge))
             await state.setPointer(nudge, sure: false)
             let begin = clock.now
@@ -936,6 +951,23 @@ public struct StreamLinePC: PC, Sendable {
     public func type(_ text: String) async throws {
         try Task.checkCancellation()
         try await state.ensureBegun()
+        let line = self.line
+        try await Self.sendTypedLines(
+            text,
+            sendText: { try await line.text($0) },
+            sendKey: { vk, down in try await line.key(vk: vk, down: down) },
+            sign: { self.sign($0) }
+        )
+    }
+
+    /// Sends each line as text, then Enter as a key press, with time around the key.
+    static func sendTypedLines(
+        _ text: String,
+        sendText: @escaping @Sendable (String) async throws -> Void,
+        sendKey: @escaping @Sendable (Int, Bool) async throws -> Void,
+        sign: @escaping @Sendable (HandSign) -> Void
+    ) async throws {
+        try Task.checkCancellation()
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let parts = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -944,18 +976,48 @@ public struct StreamLinePC: PC, Sendable {
             if !part.isEmpty {
                 // Only the count leaves the line: what is typed may be a password.
                 sign(.typing(count: part.count))
-                try await line.text(part)
-                // Text and keys reach the PC on two separate ways, and the PC types the text letter by letter.
-                // A key sent too early would land in the middle of it.
-                try await pause(min(100 + 3 * part.count, 800))
+                try await sendText(part)
+                if index < parts.count - 1 {
+                    // Text reaches the PC as one key pair per letter on its own channel, and Enter
+                    // on another, so the two can arrive in either order. Wait before Enter long
+                    // enough for the letters to be typed, more for a longer line and a slower link.
+                    try await pauseMs(Self.beforeEnterMs(count: part.count))
+                } else {
+                    try await pauseMs(min(30 + 2 * part.count, 300))
+                }
             }
             if index < parts.count - 1 {
                 try Task.checkCancellation()
                 sign(.shortcut(HandSign.keyName("enter")))
-                try await tap(vk: StreamKeys.enter, modifiers: [])
-                try await pause(40)
+                // Clearly pressed and let go, then wait until Enter was handled before more text.
+                var down = false
+                do {
+                    try Task.checkCancellation()
+                    down = true
+                    try await sendKey(StreamKeys.enter, true)
+                    try await pauseMs(30)
+                    try await sendKey(StreamKeys.enter, false)
+                    down = false
+                    try await pauseMs(Self.afterEnterMs(count: part.count))
+                } catch {
+                    if down { await Task { try? await sendKey(StreamKeys.enter, false) }.value }
+                    throw error
+                }
             }
         }
+    }
+
+    /// The stream app does not report the stream's round trip time, so a fixed allowance covers it.
+    private static let connectionGapMs = 30
+
+    /// Time before Enter: at least common-c's 50 ms text pause, then the letters of the line.
+    static func beforeEnterMs(count: Int) -> Int {
+        min(500, 50 + connectionGapMs + 2 * count)
+    }
+
+    /// Time after Enter is released before the next text may be sent.
+    static func afterEnterMs(count: Int) -> Int {
+        min(250, 28 + connectionGapMs + count)
     }
 
     public func press(_ keys: KeyPress) async throws {
@@ -1024,7 +1086,7 @@ public struct StreamLinePC: PC, Sendable {
         try await pause(80)
     }
 
-    private func tap(vk: Int, modifiers: [Int]) async throws {
+    private func tap(vk: Int, modifiers: [Int], hold: Int = 9, after: Int = 9) async throws {
         var held: [Int] = []
         var main = false
         do {
@@ -1037,7 +1099,7 @@ public struct StreamLinePC: PC, Sendable {
             try Task.checkCancellation()
             main = true
             try await line.key(vk: vk, down: true)
-            try await pause(9)
+            try await pause(hold)
             try await line.key(vk: vk, down: false)
             main = false
             while let modifier = held.last {
@@ -1046,7 +1108,7 @@ public struct StreamLinePC: PC, Sendable {
                 try await line.key(vk: modifier, down: false)
                 held.removeLast()
             }
-            try await pause(9)
+            try await pause(after)
         } catch {
             var keys = held
             if main { keys.append(vk) }
@@ -1080,12 +1142,13 @@ public struct StreamLinePC: PC, Sendable {
     }
 
     private func pause(_ ms: Int) async throws {
-        var left = max(0, ms)
-        while left > 0 {
-            try Task.checkCancellation()
-            let slice = min(left, 20)
-            try await Task.sleep(for: .milliseconds(slice))
-            left -= slice
+        try await Self.pauseMs(ms)
+    }
+
+    private static func pauseMs(_ ms: Int) async throws {
+        try Task.checkCancellation()
+        if ms > 0 {
+            try await Task.sleep(for: .milliseconds(ms))
         }
         try Task.checkCancellation()
     }

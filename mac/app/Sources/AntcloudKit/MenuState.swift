@@ -16,8 +16,10 @@ public struct MenuState: Equatable, Sendable {
     public var signedIn = false
     public var canStart = false
     public var machineOn = false
+    public var sessionID: String?
     /// A start that has no PC yet. Nothing is lost by quitting then.
     public var waiting = false
+    public var startWaits = false
     public var streaming = false
     public var kept = false
     public var recording = Recording.idle
@@ -30,12 +32,18 @@ public struct MenuState: Equatable, Sendable {
         signedIn = payload["signedIn"]?.boolValue ?? false
         canStart = payload["canStart"]?.boolValue ?? false
         machineOn = payload["machineOn"]?.boolValue ?? false
+        sessionID = payload["sessionId"]?.stringValue
         waiting = payload["waiting"]?.boolValue ?? false
+        startWaits = payload["startWaits"]?.boolValue ?? false
         streaming = payload["streaming"]?.boolValue ?? false
         kept = payload["kept"]?.boolValue ?? false
         recording = payload["recording"]?.stringValue.flatMap(Recording.init(rawValue:)) ?? .idle
         microphone = payload["microphone"]?.boolValue ?? false
         mini = payload["mini"]?.boolValue ?? false
+    }
+
+    public func canTurnOff(_ id: String) -> Bool {
+        (machineOn || startWaits) && sessionID == id && !id.isEmpty
     }
 
     public func allows(_ command: MenuCommand) -> Bool {

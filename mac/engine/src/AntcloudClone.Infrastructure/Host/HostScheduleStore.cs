@@ -19,6 +19,8 @@ public sealed class ActiveUnusedSchedule
     public bool Extended { get; set; }
     /// <summary>The timer keeps the PC on itself: the service turns off a PC nobody connects to after about 90 seconds.</summary>
     public bool Held { get; set; }
+    public bool StopPending { get; set; }
+    public bool StopNoticeShown { get; set; }
 
     public ActiveUnusedSchedule Clone() => new()
     {
@@ -26,6 +28,8 @@ public sealed class ActiveUnusedSchedule
         UnusedMinutes = UnusedMinutes,
         WantedAt = WantedAt,
         Held = Held,
+        StopPending = StopPending,
+        StopNoticeShown = StopNoticeShown,
         ReadyAt = ReadyAt,
         WarnAt = WarnAt,
         OffAt = OffAt,
@@ -52,6 +56,8 @@ public sealed class ScheduleRuntime
 
 public sealed class HostScheduleDocument
 {
+    /// <summary>The account hash the schedule belongs to; null for a file saved before accounts.</summary>
+    public string? Owner { get; set; }
     public StartSchedule Config { get; set; } = new();
     public ScheduleRuntime Runtime { get; set; } = new();
 }
@@ -63,6 +69,8 @@ public sealed class HostScheduleStore
     private readonly object _gate = new();
     private StartSchedule _config;
     private ScheduleRuntime _runtime;
+    private string? _owner;
+    private bool _ownerUnsaved;
 
     public HostScheduleStore(string? path = null)
     {
@@ -70,6 +78,17 @@ public sealed class HostScheduleStore
         _config = new StartSchedule();
         _runtime = new ScheduleRuntime();
         Load();
+    }
+
+    internal string? Owner
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _owner;
+            }
+        }
     }
 
     public (StartSchedule Config, ScheduleRuntime Runtime) Snapshot()
@@ -92,13 +111,88 @@ public sealed class HostScheduleStore
         lock (_gate)
         {
             var nextRuntime = _runtime.Clone();
-            if (!TryWrite(normalized, nextRuntime, out var failure))
+            if (!TryWrite(normalized, nextRuntime, _owner, out var failure))
             {
                 throw new NovaBridgeException("scheduleNotSaved", failure);
             }
 
             _config = normalized.Clone();
             _runtime = nextRuntime;
+        }
+    }
+
+    /// <summary>Sets the schedule and makes this account its owner, keeping the runtime.</summary>
+    internal void SetConfigForOwner(StartSchedule config, string owner)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentException.ThrowIfNullOrWhiteSpace(owner);
+        if (!StartSchedulePolicy.TryNormalize(config, out var normalized, out var error))
+        {
+            throw new NovaBridgeException("scheduleInvalid", error);
+        }
+
+        lock (_gate)
+        {
+            var nextRuntime = _runtime.Clone();
+            if (!TryWrite(normalized, nextRuntime, owner, out var failure))
+            {
+                throw new NovaBridgeException("scheduleNotSaved", failure);
+            }
+
+            _config = normalized.Clone();
+            _runtime = nextRuntime;
+            _owner = owner;
+        }
+    }
+
+    /// <summary>A different account takes the file over: new schedule and owner, old runtime cleared, one save.</summary>
+    internal void ReplaceSchedule(StartSchedule config, string owner)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentException.ThrowIfNullOrWhiteSpace(owner);
+        if (!StartSchedulePolicy.TryNormalize(config, out var normalized, out var error))
+        {
+            throw new NovaBridgeException("scheduleInvalid", error);
+        }
+
+        lock (_gate)
+        {
+            var nextRuntime = new ScheduleRuntime();
+            if (!TryWrite(normalized, nextRuntime, owner, out var failure))
+            {
+                throw new NovaBridgeException("scheduleNotSaved", failure);
+            }
+
+            _config = normalized.Clone();
+            _runtime = nextRuntime;
+            _owner = owner;
+        }
+    }
+
+    /// <summary>True for a file without an owner, and again while a full disk kept it from being saved.</summary>
+    internal bool NeedsOwner(string account)
+    {
+        lock (_gate)
+        {
+            return _owner is null || (_ownerUnsaved && _owner == account);
+        }
+    }
+
+    /// <summary>Makes the signed-in account the owner of a file that has none yet. False when the write failed.</summary>
+    internal bool SetOwner(string owner)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(owner);
+        lock (_gate)
+        {
+            if (_owner is not null && _owner != owner)
+            {
+                return false;
+            }
+
+            var saved = TryWrite(_config, _runtime, owner, out _);
+            _owner = owner;
+            _ownerUnsaved = !saved;
+            return saved;
         }
     }
 
@@ -110,13 +204,28 @@ public sealed class HostScheduleStore
             var next = _runtime.Clone();
             next.HandledReadyAt = Add(next.HandledReadyAt, readyKey);
             next.ActiveUnused = claim.Clone();
-            if (!TryWrite(_config, next, out _))
+            if (!TryWrite(_config, next, _owner, out _))
             {
                 return false;
             }
 
             _runtime = next;
             return true;
+        }
+    }
+
+    // We lost the sign-in between saving the claim and asking for the PC.
+    internal void DeferClaim(string readyKey)
+    {
+        lock (_gate)
+        {
+            if (_runtime.ActiveUnused?.OccurrenceReadyAt != readyKey) return;
+            var next = _runtime.Clone();
+            next.ActiveUnused = null;
+            var rest = Keys(next.HandledReadyAt).Where(key => key != readyKey).ToArray();
+            next.HandledReadyAt = rest.Length == 0 ? null : string.Join(' ', rest);
+            TryWrite(_config, next, _owner, out _);
+            _runtime = next;
         }
     }
 
@@ -127,7 +236,7 @@ public sealed class HostScheduleStore
         {
             var next = _runtime.Clone();
             next.HandledReadyAt = Add(next.HandledReadyAt, readyKey);
-            var saved = TryWrite(_config, next, out _);
+            var saved = TryWrite(_config, next, _owner, out _);
             _runtime = next;
             return saved;
         }
@@ -148,7 +257,7 @@ public sealed class HostScheduleStore
         {
             var next = _runtime.Clone();
             next.SkippedReadyAt = Add(next.SkippedReadyAt, readyKey);
-            if (!TryWrite(_config, next, out var failure))
+            if (!TryWrite(_config, next, _owner, out var failure))
             {
                 throw new NovaBridgeException("scheduleNotSaved", failure);
             }
@@ -173,7 +282,7 @@ public sealed class HostScheduleStore
                 return;
             }
 
-            if (!TryWrite(_config, next, out var failure))
+            if (!TryWrite(_config, next, _owner, out var failure))
             {
                 throw new NovaBridgeException("scheduleNotSaved", failure);
             }
@@ -189,7 +298,7 @@ public sealed class HostScheduleStore
         {
             var next = _runtime.Clone();
             next.ActiveUnused = active?.Clone();
-            var saved = TryWrite(_config, next, out _);
+            var saved = TryWrite(_config, next, _owner, out _);
             _runtime = next;
             return saved;
         }
@@ -208,7 +317,7 @@ public sealed class HostScheduleStore
 
             var next = _runtime.Clone();
             next.ActiveUnused = active.Clone();
-            var saved = TryWrite(_config, next, out _);
+            var saved = TryWrite(_config, next, _owner, out _);
             _runtime = next;
             return saved;
         }
@@ -234,6 +343,7 @@ public sealed class HostScheduleStore
             {
                 _config = normalized;
                 _runtime = (document.Runtime ?? new ScheduleRuntime()).Clone();
+                _owner = string.IsNullOrWhiteSpace(document.Owner) ? null : document.Owner;
             }
         }
         catch (JsonException)
@@ -258,7 +368,7 @@ public sealed class HostScheduleStore
         }
     }
 
-    private bool TryWrite(StartSchedule config, ScheduleRuntime runtime, out string failure)
+    private bool TryWrite(StartSchedule config, ScheduleRuntime runtime, string? owner, out string failure)
     {
         failure = string.Empty;
         var directory = Path.GetDirectoryName(_path);
@@ -274,6 +384,7 @@ public sealed class HostScheduleStore
 
             var document = new HostScheduleDocument
             {
+                Owner = owner,
                 Config = config.Clone(),
                 Runtime = runtime.Clone()
             };

@@ -32,6 +32,8 @@ import VegaKit
     private var hand: CALayer?
     private var arrow: CAShapeLayer?
     private var guideLayer: CALayer?
+    /// Numbered notes over the picture while the owner is shown where to click.
+    var notes: TeachNotesView?
 
     /// Ripples, trails and chevrons that remove themselves; all go at once when the panel leaves.
     private var transient: [CALayer] = []
@@ -106,6 +108,25 @@ import VegaKit
         sync()
     }
 
+    /// Shows the numbered notes in the one overlay panel, following the picture.
+    func presentNotes(_ view: TeachNotesView) {
+        notes?.layersGone()
+        notes = view
+        watchPlace()
+        sync()
+        if let stage, let root = stage.layer {
+            view.stageChanged(root: root, size: stage.bounds.size, scale: scale, still: still)
+        }
+    }
+
+    /// Takes the numbered notes away at once.
+    func hideNotes() {
+        guard let old = notes else { return }
+        old.layersGone()
+        notes = nil
+        sync()
+    }
+
     // MARK: Following the stream window
 
     /// StreamPlace is observable: every change of the picture or the window places the panel anew.
@@ -167,7 +188,8 @@ import VegaKit
             silent { old.removeFromSuperlayer() }
             guideLayer = nil
         }
-        hand?.isHidden = showingGuide
+        // While the owner clicks, her own pointer would only be in the way.
+        hand?.isHidden = showingGuide || notes != nil
         guideLayer?.isHidden = !showingGuide
         if wakening || panel.isVisible != true {
             if let root = stage?.layer {
@@ -229,6 +251,7 @@ import VegaKit
                 root.opacity = 1
             }
         }
+        notes?.layersGone()
         panel?.orderOut(nil)
         // macOS ties a panel to the Space it was first shown in, so a reused one can stay away from another
         // display's full-screen stream. The next show makes a fresh panel, as the old pointer did.
@@ -297,6 +320,7 @@ import VegaKit
         guard size.width > 1, size.height > 1 else { return }
         buildPointer(scale: scale)
         if guide != nil { buildGuide(scale: scale) }
+        notes?.stageChanged(root: root, size: size, scale: scale, still: still)
     }
 
     private func buildPointer(scale: CGFloat) {

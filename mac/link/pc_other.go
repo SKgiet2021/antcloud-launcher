@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -11,7 +12,7 @@ import (
 
 var errPCWindows = errors.New("PC actions need Windows")
 
-func askPC(string, bool) bool { return false }
+func askPC(context.Context, string, bool) bool { return false }
 
 func hideControlsWindow(*exec.Cmd) {}
 
@@ -41,18 +42,33 @@ func pcDark(bool) error { return errPCWindows }
 
 func pcControls() (ControlView, error) { return ControlView{}, errPCWindows }
 
+type newsStub struct{}
+
+func (newsStub) scan() []newsSeen { return nil }
+
+func pcNewsSource() newsSource { return newsStub{} }
+
 func pcVersion() int { return 0 }
 
-func pcIsReparse(info os.FileInfo) bool { return info.Mode()&os.ModeSymlink != 0 }
+func pcIsReparse(_ string, info os.FileInfo) bool { return info.Mode()&os.ModeSymlink != 0 }
 
 func pcHidden(info os.FileInfo) bool { return strings.HasPrefix(info.Name(), ".") }
 
-func pcBinCount() (int, error) { return 0, errPCWindows }
+func pcBinInfo() (int, int64, error) { return 0, 0, errPCWindows }
 
-func pcEmptyBin() error { return errPCWindows }
+func pcBinCount() (int, error) {
+	count, _, err := pcBinInfo()
+	return count, err
+}
+
+func pcBinSnapshot(context.Context) (string, error) { return "", errPCWindows }
+
+func pcEmptyBin(context.Context, string) error { return errPCWindows }
 
 func pcRecycle(string) error { return errPCWindows }
 
 func pcMoveFile(string, string) error { return errPCWindows }
 
 func pcRenameFile(string, string) error { return errPCWindows }
+
+func pcFileByID(*pcShellJob, string, string, string) error { return errPCWindows }

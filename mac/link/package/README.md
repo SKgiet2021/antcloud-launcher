@@ -74,7 +74,7 @@ Startup folder and restart.
 ## Use
 
 - Cloud PC: in Windows PowerShell (no admin rights needed), run:
-  `irm https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-1/setup.ps1 | iex`
+  `irm https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-2/setup.ps1 | iex`
   It downloads `antcloud-link.exe` from the same release, checks its SHA-256,
   copies it to `%LOCALAPPDATA%\AntcloudLink\bin\antcloud-link.exe`, and adds
   the `Antcloud Link (host).lnk` shortcut to the Startup folder.
@@ -88,7 +88,7 @@ Startup folder and restart.
 - "Start without waiting" skips the wait for the stream, for this run only.
 - "Turn off" is remembered after a restart.
 - Update on the cloud PC: run the same line again. The sign-in stays.
-- Remove: `$env:ANTCLOUD_HELPER='remove'; irm https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-1/setup.ps1 | iex`.
+- Remove: `$env:ANTCLOUD_HELPER='remove'; irm https://github.com/SKgiet2021/antcloud-launcher/releases/download/helper-2/setup.ps1 | iex`.
   The program and shortcut are removed; the saved sign-in stays. With
   `'forget'` instead of `'remove'` the sign-in on that PC is deleted too, for
   example to use another account.

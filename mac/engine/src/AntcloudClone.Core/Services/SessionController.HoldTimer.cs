@@ -38,44 +38,45 @@ public sealed partial class SessionController
         }
 
         CancellationTokenSource? previous;
-        CancellationTokenSource? next = null;
-        long generation = 0;
-        var stopAt = default(DateTimeOffset);
         lock (_gate)
         {
             previous = ClearHoldTimerLocked();
             if (_snapshot.State == SessionState.KeepAlive &&
                 !_holdStopInProgress &&
                 !_holdShutdown &&
-                !_stopping &&
-                Volatile.Read(ref _connectInFlight) == 0 &&
-                Volatile.Read(ref _startInFlight) == 0)
+                !_stopping)
             {
-                generation = ++_holdStopGeneration;
-                stopAt = _clock.UtcNow + TimeSpan.FromMinutes(minutes);
-                next = new CancellationTokenSource();
-                _holdStopCts = next;
-                _holdStopAt = stopAt;
+                _holdStopAt = _clock.UtcNow + TimeSpan.FromMinutes(minutes);
                 _holdStopVmIp = _snapshot.VmIp;
+                ArmHoldTimerLocked();
             }
         }
 
         CancelQuietly(previous);
-        if (next is not null)
+    }
+
+    private void RestoreHoldTimer()
+    {
+        lock (_gate)
         {
-            var timerCts = next;
-            _ = Task.Run(() => RunHoldTimerAsync(timerCts, generation, stopAt));
+            ArmHoldTimerLocked();
         }
     }
 
-    /// <summary>The PC stays kept on after all, so it still has to go off when the user said.</summary>
-    private void RestoreHoldTimer(DateTimeOffset? stopAt)
+    private void ArmHoldTimerLocked()
     {
-        // A new time set meanwhile is the newer wish.
-        if (stopAt is { } at && HoldStopAt is null)
+        // A deadline passed while connecting is due as soon as we are held again.
+        if (_holdStopAt is not { } at || _holdStopCts is not null ||
+            _snapshot.State != SessionState.KeepAlive || _holdStopInProgress || _holdShutdown || _stopping ||
+            Volatile.Read(ref _connectInFlight) != 0 || Volatile.Read(ref _startInFlight) != 0)
         {
-            SetHoldTimer(Math.Clamp((int)Math.Ceiling((at - _clock.UtcNow).TotalMinutes), 1, MaxHoldTimerMinutes));
+            return;
         }
+
+        var generation = ++_holdStopGeneration;
+        var cts = new CancellationTokenSource();
+        _holdStopCts = cts;
+        _ = Task.Run(() => RunHoldTimerAsync(cts, generation, at));
     }
 
     private void CancelHoldTimer()
@@ -101,7 +102,7 @@ public sealed partial class SessionController
         CancelQuietly(cts);
     }
 
-    private bool TryCancelHoldTimerForActivity()
+    private bool TrySuspendHoldTimerForActivity()
     {
         CancellationTokenSource? cts;
         lock (_gate)
@@ -111,7 +112,10 @@ public sealed partial class SessionController
                 return false;
             }
 
-            cts = ClearHoldTimerLocked();
+            // Keep the deadline until the stream opens or the PC changes.
+            _holdStopGeneration++;
+            cts = _holdStopCts;
+            _holdStopCts = null;
         }
 
         CancelQuietly(cts);
@@ -122,7 +126,7 @@ public sealed partial class SessionController
         SessionSnapshot previous,
         SessionSnapshot current)
     {
-        if (_holdStopCts is null)
+        if (_holdStopAt is null)
         {
             return null;
         }
@@ -133,8 +137,8 @@ public sealed partial class SessionController
             _holdStopVmIp = current.VmIp;
         }
 
-        var stillHeld = previous.State == SessionState.KeepAlive &&
-                        current.State == SessionState.KeepAlive &&
+        var stillHeld = previous.State is SessionState.KeepAlive or SessionState.Connecting &&
+                        current.State is SessionState.KeepAlive or SessionState.Connecting &&
                         SameHoldVm(_holdStopVmIp, current.VmIp);
         return stillHeld ? null : ClearHoldTimerLocked();
     }
@@ -186,6 +190,16 @@ public sealed partial class SessionController
                     await _clock.DelayAsync(remaining, cts.Token).ConfigureAwait(false);
                 }
 
+                while (Busy?.Invoke() == true)
+                {
+                    if (generation != _holdStopGeneration)
+                    {
+                        return;
+                    }
+
+                    await _clock.DelayAsync(TimeSpan.FromSeconds(5), cts.Token).ConfigureAwait(false);
+                }
+
                 cts.Token.ThrowIfCancellationRequested();
             }
             catch (OperationCanceledException)
@@ -222,13 +236,18 @@ public sealed partial class SessionController
                     return;
                 }
 
+                // Activity may have claimed its slot just before taking the lock.
+                if (Volatile.Read(ref _connectInFlight) != 0 || Volatile.Read(ref _startInFlight) != 0)
+                {
+                    _holdStopCts = null;
+                    return;
+                }
+
                 vmIp = _holdStopVmIp;
                 ClearHoldTimerLocked();
                 if (!_holdShutdown &&
                     !_holdStopInProgress &&
                     !_stopping &&
-                    Volatile.Read(ref _connectInFlight) == 0 &&
-                    Volatile.Read(ref _startInFlight) == 0 &&
                     _snapshot.State == SessionState.KeepAlive &&
                     SameHoldVm(vmIp, _snapshot.VmIp))
                 {

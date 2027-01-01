@@ -137,6 +137,20 @@ afterEach(() => {
 });
 
 describe("launch flow", () => {
+  it("cancels a start still waiting for sign-in", async () => {
+    h.start.mockReturnValueOnce(new Promise(() => {}));
+    const el = await render();
+    await act(async () => buttonByText(el, "Cancel")!.click());
+    expect(h.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not stop anything before starting", async () => {
+    const el = await render({ remaining: 0 });
+    await act(async () => buttonByText(el, "Cancel")!.click());
+    expect(h.start).not.toHaveBeenCalled();
+    expect(h.stop).not.toHaveBeenCalled();
+  });
+
   it("host preflight lists only checks it can really do and starts exactly once", async () => {
     const el = await render();
     const text = el.textContent ?? "";
@@ -289,6 +303,25 @@ describe("launch flow", () => {
 
     await rerender({ snapshot: { state: "Starting", keepAliveEnabled: false }, cooldownSecLeft: 0 });
     expect(el.textContent).toContain("Almost done");
+  });
+
+  it("uses singular words when one second is left to wait", async () => {
+    await render({
+      snapshot: { state: "Starting", keepAliveEnabled: false },
+      cooldownSecLeft: 1,
+    });
+    expect(document.body.textContent).toContain("1second at most");
+
+    await rerender({
+      snapshot: { state: "Starting", keepAliveEnabled: false },
+      queuePosition: -1,
+      queueAttempt: 0,
+      queueNextAttemptAt: new Date(Date.now() + 1000).toISOString(),
+    });
+    expect(document.body.textContent).toContain("1second to the next check");
+
+    await rerender({ ...readyOverrides, demo: true, readySecLeft: 1 });
+    expect(document.body.textContent).toContain("1second left");
   });
 
   it("does not ask for a second look while the host is looking for a free PC", async () => {

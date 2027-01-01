@@ -35,6 +35,7 @@ public sealed partial record SessionSnapshot
 
 public sealed record StartSessionOptions
 {
+    public string? ScheduledAccountHash { get; init; }
     public StreamSettings Settings { get; init; } = StreamSettings.Default;
     public bool KeepAlive { get; init; }
 }

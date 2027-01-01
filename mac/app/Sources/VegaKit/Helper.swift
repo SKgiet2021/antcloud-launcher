@@ -16,10 +16,18 @@ public struct Command: Sendable, Equatable {
     public let place: String?
     public let folder: String?
     public let to: String?
+    /// The file's identity as find_file gave it, for a change that must hit the same file.
+    public let id: String?
+    /// What the Recycle Bin held when the owner was asked.
+    public let items: Int?
+    public let bytes: Int?
+    /// What the helper last saw in the Recycle Bin, sent back so it can refuse a different bin.
+    public let snapshot: String?
 
-    public init(act: String, name: String? = nil, page: String? = nil, url: String? = nil, percent: Int? = nil, on: Bool? = nil, place: String? = nil, folder: String? = nil, to: String? = nil) {
+    public init(act: String, name: String? = nil, page: String? = nil, url: String? = nil, percent: Int? = nil, on: Bool? = nil, place: String? = nil, folder: String? = nil, to: String? = nil,
+                id: String? = nil, items: Int? = nil, bytes: Int? = nil, snapshot: String? = nil) {
         self.act = act; self.name = name; self.page = page; self.url = url; self.percent = percent; self.on = on; self.place = place
-        self.folder = folder; self.to = to
+        self.folder = folder; self.to = to; self.id = id; self.items = items; self.bytes = bytes; self.snapshot = snapshot
     }
 
     /// nil when "do" is not a helper act. Throws in words the model can act on.
@@ -75,6 +83,10 @@ public struct Command: Sendable, Equatable {
         if let place { body["where"] = place }
         if let folder { body["folder"] = folder }
         if let to { body["to"] = to }
+        if let id { body["id"] = id }
+        if let items { body["items"] = items }
+        if let bytes { body["bytes"] = bytes }
+        if let snapshot { body["snapshot"] = snapshot }
         return body
     }
     public var body: Data { (try? JSONSerialization.data(withJSONObject: json)) ?? Data() }
@@ -232,7 +244,11 @@ public struct WindowState: Sendable, Codable, Equatable {
 public struct HelperFile: Sendable, Codable, Equatable {
     public let folder: String, name: String
     public let dir: Bool
-    public init(folder: String, name: String, dir: Bool = false) { self.folder = folder; self.name = name; self.dir = dir }
+    /// Opaque identity of the file from the helper, when it sends one.
+    public let id: String?
+    public init(folder: String, name: String, dir: Bool = false, id: String? = nil) {
+        self.folder = folder; self.name = name; self.dir = dir; self.id = id
+    }
 }
 
 /// What the helper answers for its file commands: find_file, the changes and the Recycle Bin.
@@ -241,17 +257,22 @@ public struct FileAnswer: Sendable, Equatable {
     public let files: [HelperFile]
     public let done: Bool?
     public let count: Int?
+    /// The total size of the items in the Recycle Bin, when the helper says.
+    public let bytes: Int?
+    /// What the helper sees in the Recycle Bin, when it says.
+    public let snapshot: String?
 
-    public init(say: String = "", files: [HelperFile] = [], done: Bool? = nil, count: Int? = nil) {
-        self.say = say; self.files = files; self.done = done; self.count = count
+    public init(say: String = "", files: [HelperFile] = [], done: Bool? = nil, count: Int? = nil, bytes: Int? = nil, snapshot: String? = nil) {
+        self.say = say; self.files = files; self.done = done; self.count = count; self.bytes = bytes; self.snapshot = snapshot
     }
 
     init?(json: [String: Any]?) {
         guard let json else { return nil }
-        say = (json["say"] as? String) ?? ""
+        say = (json["say"] as? String) ?? (json["error"] as? String) ?? ""
         files = (json["files"] as? [[String: Any]] ?? []).compactMap { entry in
             guard let name = entry["name"] as? String, !name.isEmpty else { return nil }
-            return HelperFile(folder: entry["folder"] as? String ?? "", name: name, dir: entry["dir"] as? Bool ?? false)
+            let id = (entry["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            return HelperFile(folder: entry["folder"] as? String ?? "", name: name, dir: entry["dir"] as? Bool ?? false, id: id)
         }
         if let flag = json["done"] as? Bool { done = flag }
         else if let words = (json["done"] as? String)?.lowercased() { done = ["true", "yes", "1"].contains(words) }
@@ -259,10 +280,14 @@ public struct FileAnswer: Sendable, Equatable {
         if let number = json["count"] as? NSNumber { count = number.intValue }
         else if let text = json["count"] as? String { count = Int(text) }
         else { count = nil }
+        if let number = json["bytes"] as? NSNumber { bytes = number.intValue }
+        else if let text = json["bytes"] as? String { bytes = Int(text) }
+        else { bytes = nil }
+        if let text = json["snapshot"] as? String, !text.isEmpty { snapshot = text } else { snapshot = nil }
     }
 }
 
-/// What the helper answers for filling a box, picking from a list or setting a tick.
+/// What the helper answers for a form action or a button press.
 public struct FormAnswer: Sendable, Equatable {
     public let say: String
     public let done: Bool?
@@ -277,11 +302,11 @@ public struct FormAnswer: Sendable, Equatable {
     }
 
     init?(json: [String: Any]?) {
-        guard let json, json["done"] != nil || json["match"] != nil || json["unsupported"] != nil || json["options"] != nil else { return nil }
-        say = (json["say"] as? String) ?? ""
+        guard let json, json["done"] != nil || json["match"] != nil || json["unsupported"] != nil || json["options"] != nil || json["error"] != nil else { return nil }
+        say = (json["say"] as? String) ?? (json["error"] as? String) ?? ""
         if let flag = json["done"] as? Bool { done = flag }
         else if let words = (json["done"] as? String)?.lowercased() { done = ["true", "yes", "1"].contains(words) }
-        else { done = nil }
+        else { done = json["error"] != nil ? false : nil }
         match = json["match"] as? Bool
         if let flag = json["unsupported"] as? Bool { unsupported = flag }
         else if let words = (json["unsupported"] as? String)?.lowercased() { unsupported = ["true", "yes", "1"].contains(words) }
@@ -291,7 +316,46 @@ public struct FormAnswer: Sendable, Equatable {
 }
 
 /// The helper on the PC: does small things at once, without looking or typing.
+/// A window that opened on the PC.
+public struct NewWindow: Sendable, Equatable {
+    public let title: String
+    /// The program it belongs to, like "notepad", or empty.
+    public let program: String
+    /// True for a small window that belongs to another one, like a question.
+    public let dialog: Bool
+    public let front: Bool
+    public init(title: String, program: String = "", dialog: Bool, front: Bool) {
+        self.title = title; self.program = program; self.dialog = dialog; self.front = front
+    }
+}
+
+public struct WindowNews: Sendable, Equatable {
+    /// Give it back to hear only what came after.
+    public let mark: Int
+    public let opened: [NewWindow]
+    public init(mark: Int, opened: [NewWindow]) { self.mark = mark; self.opened = opened }
+
+    /// Reads the helper's answer: bad items are skipped, titles are cleaned and cut to 120 characters.
+    init?(json data: Data) {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let markNumber = root["mark"] as? NSNumber else { return nil }
+        let value = markNumber.doubleValue
+        guard value.isFinite, value == value.rounded(), let mark = Int(exactly: value) else { return nil }
+        var opened: [NewWindow] = []
+        for item in root["opened"] as? [Any] ?? [] {
+            guard let item = item as? [String: Any], let rawTitle = item["title"] as? String else { continue }
+            let title = AgentEyes.cleanName(rawTitle, limit: 120)
+            guard !title.isEmpty else { continue }
+            let program = String((item["program"] as? String ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(80))
+            opened.append(NewWindow(title: title, program: program, dialog: item["dialog"] as? Bool ?? false, front: item["front"] as? Bool ?? false))
+        }
+        self.init(mark: mark, opened: opened)
+    }
+}
+
 public protocol Helper: Sendable {
+    /// Waits, up to about 20 seconds, until a window opens. `since` nil: only asks where to begin.
+    func windowNews(since: Int?) async throws -> WindowNews
     func lists() async throws -> HelperLists
     func run(_ command: Command) async throws -> String
     func controls() async throws -> ControlList?
@@ -299,9 +363,15 @@ public protocol Helper: Sendable {
     func fillField(x: Double, y: Double, window: String, text: String) async throws -> FormAnswer
     func pickOption(x: Double, y: Double, window: String, text: String) async throws -> FormAnswer
     func setTick(x: Double, y: Double, window: String, on: Bool) async throws -> FormAnswer
+    /// The same acts with the helper control's own name and kind, when the mark came from its list.
+    func fillField(x: Double, y: Double, window: String, text: String, name: String?, kind: String?) async throws -> FormAnswer
+    func pickOption(x: Double, y: Double, window: String, text: String, name: String?, kind: String?) async throws -> FormAnswer
+    func setTick(x: Double, y: Double, window: String, on: Bool, name: String?, kind: String?) async throws -> FormAnswer
+    func pressControl(x: Double, y: Double, window: String, name: String, kind: String) async throws -> FormAnswer
 }
 
 public extension Helper {
+    func windowNews(since: Int?) async throws -> WindowNews { throw PilotError.cant("This helper does not tell of new windows.") }
     func controls() async throws -> ControlList? { nil }
     func fileCommand(_ command: Command) async throws -> FileAnswer {
         throw PilotError.cant("This helper cannot work with files. Use the mouse and keyboard.")
@@ -315,6 +385,18 @@ public extension Helper {
     func setTick(x: Double, y: Double, window: String, on: Bool) async throws -> FormAnswer {
         throw PilotError.cant("This helper cannot set ticks. Use the mouse and keyboard.")
     }
+    func fillField(x: Double, y: Double, window: String, text: String, name: String?, kind: String?) async throws -> FormAnswer {
+        try await fillField(x: x, y: y, window: window, text: text)
+    }
+    func pickOption(x: Double, y: Double, window: String, text: String, name: String?, kind: String?) async throws -> FormAnswer {
+        try await pickOption(x: x, y: y, window: window, text: text)
+    }
+    func setTick(x: Double, y: Double, window: String, on: Bool, name: String?, kind: String?) async throws -> FormAnswer {
+        try await setTick(x: x, y: y, window: window, on: on)
+    }
+    func pressControl(x: Double, y: Double, window: String, name: String, kind: String) async throws -> FormAnswer {
+        FormAnswer(done: false, unsupported: true)
+    }
 }
 
 /// Talks to the helper service on 127.0.0.1, which Antcloud's own link leads to the PC.
@@ -322,9 +404,11 @@ public struct PCHelper: Helper {
     public enum State: Sendable, Equatable { case absent, unpaired, ready }
     static let down = "The helper on the PC does not answer. Use the mouse and keyboard."
     let key: String, base: URL, session: URLSession
+    private let newsSetup: URLSessionConfiguration?
     private let old = Old()
+    private let oldPress = Old()
 
-    /// Remembers that an older helper does not know the controls address, so it is asked only once.
+    /// Remember each missing feature separately for this connection.
     private final class Old: @unchecked Sendable {
         private let lock = NSLock()
         private var seen = false
@@ -336,7 +420,15 @@ public struct PCHelper: Helper {
         self.key = key; self.base = base
         let setup = URLSessionConfiguration.ephemeral
         setup.timeoutIntervalForRequest = 3
+        newsSetup = nil
         session = URLSession(configuration: setup, delegate: NoRedirects(), delegateQueue: nil)
+    }
+
+    /// For tests with a URL stub, so requests stay off the network.
+    init(key: String, base: URL, configuration: URLSessionConfiguration) {
+        self.key = key; self.base = base
+        self.newsSetup = configuration
+        session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
     }
 
     /// 32 random bytes as base64url without padding. Throws rather than crash without randomness.
@@ -416,6 +508,59 @@ public struct PCHelper: Helper {
         }
     }
 
+    /// Waits up to 20 s on the PC for a new window. Only for a helper that says it can ("news" in `can`).
+    public func windowNews(since: Int?) async throws -> WindowNews {
+        try Task.checkCancellation()
+        let lists: HelperLists
+        do {
+            lists = try await self.lists()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            // Only slow or away for a moment: asked again.
+            throw PilotError.cant(Self.down)
+        }
+        guard lists.can?.contains("news") == true else {
+            throw PilotError.cant("This helper does not tell of new windows.")
+        }
+        try Task.checkCancellation()
+        // The server waits up to 20 s, so use a separate session and task with its own 25 s limit.
+        let setup: URLSessionConfiguration
+        if let newsSetup {
+            setup = newsSetup.copy() as? URLSessionConfiguration ?? newsSetup
+        } else {
+            setup = URLSessionConfiguration.ephemeral
+        }
+        setup.timeoutIntervalForRequest = 25
+        setup.timeoutIntervalForResource = 30
+        let newsSession = URLSession(configuration: setup, delegate: NoRedirects(), delegateQueue: nil)
+        defer { newsSession.finishTasksAndInvalidate() }
+        let baseNews = base.appending(path: "pc/news")
+        let url = since.map { baseNews.appending(queryItems: [URLQueryItem(name: "since", value: String($0))]) } ?? baseNews
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 25
+        request.setValue("1", forHTTPHeaderField: "X-Antcloud-Link")
+        request.setValue(key, forHTTPHeaderField: "X-Antcloud-Key")
+        let data: Data
+        let code: Int
+        do {
+            let (answer, response) = try await newsSession.data(for: request)
+            data = answer
+            code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            throw PilotError.cant(Self.down)
+        }
+        try Task.checkCancellation()
+        guard code == 200, let news = WindowNews(json: data) else { throw PilotError.cant(Self.down) }
+        return news
+    }
+
     public func run(_ command: Command) async throws -> String {
         var request = request("pc/do", keyed: true, timeout: 25)
         request.httpMethod = "POST"
@@ -431,13 +576,14 @@ public struct PCHelper: Helper {
 
     public func fileCommand(_ command: Command) async throws -> FileAnswer {
         // Emptying a full bin takes Windows a while, and so does moving to another drive.
-        var request = request("pc/do", keyed: true, timeout: command.act == "empty_bin" ? 75 : 40)
+        // Sending to the Mac first copies the whole file on the PC.
+        var request = request("pc/do", keyed: true, timeout: command.act == "empty_bin" ? 75 : command.act == "send_to_mac" ? 300 : 40)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = command.body
         let got = try await send(request)
         let object = (try? JSONSerialization.jsonObject(with: got.0)) as? [String: Any]
-        let said = ((object?["say"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+        let said = Self.words(object)
         guard got.1 == 200 else {
             throw PilotError.cant(said ?? "The helper could not do that.")
         }
@@ -445,28 +591,86 @@ public struct PCHelper: Helper {
         return answer
     }
 
-    private func form(_ body: [String: Any]) async throws -> FormAnswer {
-        var request = request("pc/do", keyed: true, timeout: 25)
+    /// The helper's own sentence for a failure, from "say" or the newer "error".
+    private static func words(_ object: [String: Any]?) -> String? {
+        for key in ["say", "error"] {
+            if let text = (object?[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { return text }
+        }
+        return nil
+    }
+
+    private func postForm(_ body: [String: Any], timeout: Double) async throws -> (Data, Int) {
+        var request = request("pc/do", keyed: true, timeout: timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let got = try await send(request)
+        return try await send(request)
+    }
+
+    private func form(_ body: [String: Any]) async throws -> FormAnswer {
+        let got = try await postForm(body, timeout: 25)
         let object = (try? JSONSerialization.jsonObject(with: got.0)) as? [String: Any]
-        if let answer = FormAnswer(json: object) { return answer }
-        let said = ((object?["say"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-        throw PilotError.cant(said ?? (got.1 == 200 ? Self.down : "The helper could not do that."))
+        if got.1 == 200, let answer = FormAnswer(json: object) { return answer }
+        if got.1 != 200 {
+            if let answer = FormAnswer(json: object), answer.done != true { return answer }
+            let fallback = got.1 == 409 ? "The box there is another one now. Look again." : "The helper could not do that."
+            return FormAnswer(say: Self.words(object) ?? fallback, done: false)
+        }
+        let said = Self.words(object)
+        throw PilotError.cant(said ?? Self.down)
     }
 
     public func fillField(x: Double, y: Double, window: String, text: String) async throws -> FormAnswer {
-        try await form(["act": "fill_field", "x": x, "y": y, "window": window, "text": text])
+        try await fillField(x: x, y: y, window: window, text: text, name: nil, kind: nil)
+    }
+
+    public func fillField(x: Double, y: Double, window: String, text: String, name: String?, kind: String?) async throws -> FormAnswer {
+        var body: [String: Any] = ["act": "fill_field", "x": x, "y": y, "window": window, "text": text]
+        if let name { body["name"] = name }
+        if let kind { body["kind"] = kind }
+        return try await form(body)
     }
 
     public func pickOption(x: Double, y: Double, window: String, text: String) async throws -> FormAnswer {
-        try await form(["act": "pick_option", "x": x, "y": y, "window": window, "text": text])
+        try await pickOption(x: x, y: y, window: window, text: text, name: nil, kind: nil)
+    }
+
+    public func pickOption(x: Double, y: Double, window: String, text: String, name: String?, kind: String?) async throws -> FormAnswer {
+        var body: [String: Any] = ["act": "pick_option", "x": x, "y": y, "window": window, "text": text]
+        if let name { body["name"] = name }
+        if let kind { body["kind"] = kind }
+        return try await form(body)
     }
 
     public func setTick(x: Double, y: Double, window: String, on: Bool) async throws -> FormAnswer {
-        try await form(["act": "set_tick", "x": x, "y": y, "window": window, "on": on])
+        try await setTick(x: x, y: y, window: window, on: on, name: nil, kind: nil)
+    }
+
+    public func setTick(x: Double, y: Double, window: String, on: Bool, name: String?, kind: String?) async throws -> FormAnswer {
+        var body: [String: Any] = ["act": "set_tick", "x": x, "y": y, "window": window, "on": on]
+        if let name { body["name"] = name }
+        if let kind { body["kind"] = kind }
+        return try await form(body)
+    }
+
+    public func pressControl(x: Double, y: Double, window: String, name: String, kind: String) async throws -> FormAnswer {
+        let unsupported = FormAnswer(done: false, unsupported: true)
+        if oldPress.isOld { return unsupported }
+        let (data, status) = try await postForm(["act": "press_control", "x": x, "y": y, "window": window,
+                                                 "name": name, "kind": kind], timeout: 6)
+        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if status == 400 {
+            let said = Self.words(object) ?? String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if said == "I do not know that action." {
+                oldPress.mark()
+                return unsupported
+            }
+        }
+        // A missing answer cannot authorize a second press.
+        if let answer = FormAnswer(json: object), object?["done"] as? Bool != nil || answer.unsupported { return answer }
+        if status == 401 { return unsupported }
+        if status == 409 { throw PilotError.cant(Self.words(object) ?? "The box there is another one now. Look again.") }
+        throw PilotError.cant(Self.down)
     }
 
     /// The helper says "Opened" for every settings page, also for one that this Windows does not have.

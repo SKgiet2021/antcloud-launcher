@@ -69,6 +69,16 @@ describe("the saved sign-in on the sign-in page", () => {
     expect(mocks.importSaved).toHaveBeenCalledTimes(3);
   });
 
+  it("keeps trying while the engine is still starting", async () => {
+    mocks.importSaved.mockRejectedValue(new Error("offline"));
+    await show();
+    await pass(300);
+    expect(box.textContent).toContain("You are still signed in");
+    expect(box.textContent).not.toContain("offline");
+    await pass(5000);
+    expect(mocks.importSaved).toHaveBeenCalledTimes(2);
+  });
+
   it("asks once and explains when macOS did not allow the Keychain", async () => {
     mocks.importSaved.mockRejectedValue(new Error("Keychain access was not allowed (error -128)."));
     await show();

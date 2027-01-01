@@ -386,6 +386,8 @@ enum WaveMath {
     static let most = 23.0
     static let width = 2.5
     static let gap = 2.0
+    static let shortBars = 10
+    static var shortWidth: CGFloat { CGFloat(shortBars) * width + CGFloat(shortBars - 1) * gap }
     /// Whole waveform width in points.
     static var totalWidth: CGFloat { CGFloat(bars) * width + CGFloat(bars - 1) * gap }
 
@@ -417,9 +419,13 @@ struct WaveformView: View {
     var voice = false
     /// A muted microphone shows the calm line, whatever the meter says.
     var muted = false
+    /// Only the middle of the wave, where the newest sound is: the step beside it needs the room.
+    var short = false
 
     var body: some View {
-        let heights = WaveMath.heights(muted ? [] : level.history)
+        let all = WaveMath.heights(muted ? [] : level.history)
+        let cut = short ? (all.count - WaveMath.shortBars) / 2 : 0
+        let heights = Array(all[cut..<(all.count - cut)])
         HStack(alignment: .center, spacing: WaveMath.gap) {
             ForEach(heights.indices, id: \.self) { i in
                 Capsule()
@@ -427,7 +433,7 @@ struct WaveformView: View {
                     .frame(width: WaveMath.width, height: WaveMath.pointHeight(heights[i]))
             }
         }
-        .frame(width: WaveMath.totalWidth, height: 26)
+        .frame(width: short ? WaveMath.shortWidth : WaveMath.totalWidth, height: 26)
         .accessibilityHidden(true)
     }
 
@@ -1290,6 +1296,92 @@ struct NoiseButton: View {
                 mode?.stop()
                 mode = nil
             }
+    }
+}
+
+/// The live talk's mute control: an icon and a word, dark glass while the microphone is open and a warm filled pill while muted.
+struct MuteButton: View {
+    var muted: Bool
+    /// The shortcut is registered right now, so the help may name it.
+    var shortcut: Bool
+    /// Vega waits for an answer while muted: the button draws attention once.
+    var attention = false
+    var action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var still
+    @State private var drawn = false
+
+    var body: some View {
+        Button(MuteWords.title(muted: muted), systemImage: MuteWords.symbol(muted: muted), action: action)
+            .labelStyle(.titleAndIcon)
+            .buttonStyle(MuteButtonStyle(muted: muted, attention: attention && drawn))
+            .help(MuteWords.help(muted: muted, shortcut: shortcut))
+            .accessibilityLabel(MuteWords.label(muted: muted))
+            .task(id: attention) { await drawOnce() }
+    }
+
+    /// One draw of attention when the situation starts; Reduce Motion shows a still ring for a moment instead of a pulse.
+    private func drawOnce() async {
+        drawn = false
+        guard attention else { return }
+        drawn = true
+        try? await Task.sleep(for: .milliseconds(still ? 900 : 1100))
+        guard !Task.isCancelled else { return }
+        drawn = false
+    }
+}
+
+/// The mute button's face: a fixed-width pill so the word never shifts the row, at least 32 pt high to hit.
+struct MuteButtonStyle: ButtonStyle {
+    static let width: CGFloat = 88
+    static let height: CGFloat = 32
+    var muted: Bool
+    var attention: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        Face(configuration: configuration, muted: muted, attention: attention)
+    }
+
+    private struct Face: View {
+        let configuration: ButtonStyleConfiguration
+        let muted: Bool
+        let attention: Bool
+        @State private var hover = false
+        @Environment(\.accessibilityReduceMotion) private var still
+
+        var body: some View {
+            let pressed = configuration.isPressed
+            let up = hover && !pressed
+            configuration.label
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+                .foregroundStyle(muted ? AnyShapeStyle(Ink(0.02, 0.12, 0.12).color) : AnyShapeStyle(Color.white.opacity(pressed ? 0.82 : 1)))
+                .frame(width: MuteButtonStyle.width, height: MuteButtonStyle.height)
+                .background(fill(pressed: pressed, up: up), in: Capsule())
+                .overlay(Capsule().strokeBorder(rim(pressed: pressed, up: up), lineWidth: 1))
+                .overlay {
+                    if attention {
+                        Capsule().strokeBorder(BarPalette.amber.opacity(0.95), lineWidth: 2)
+                            .padding(1.5)
+                            .shadow(color: BarPalette.amber.opacity(0.75), radius: 5)
+                    }
+                }
+                .scaleEffect(pressed ? 0.96 : attention && !still ? 1.06 : up && !still ? 1.02 : 1)
+                .contentShape(Capsule())
+                .onHover { hover = $0 }
+                .animation(still ? .easeOut(duration: 0.08) : .spring(duration: 0.22, bounce: 0.22), value: pressed)
+                .animation(still ? nil : .spring(duration: 0.28, bounce: 0.3), value: attention)
+                .animation(.easeOut(duration: 0.14), value: hover)
+        }
+
+        private func fill(pressed: Bool, up: Bool) -> Color {
+            if muted { return BarPalette.amber.opacity(pressed ? 0.82 : 1) }
+            return Color.white.opacity(pressed ? 0.22 : up ? 0.16 : 0.09)
+        }
+
+        private func rim(pressed: Bool, up: Bool) -> Color {
+            if muted { return Color.white.opacity(pressed ? 0.55 : up ? 0.5 : 0.32) }
+            return Color.white.opacity(up ? 0.4 : 0.22)
+        }
     }
 }
 

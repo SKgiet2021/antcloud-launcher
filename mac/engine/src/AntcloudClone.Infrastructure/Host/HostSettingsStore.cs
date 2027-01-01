@@ -352,6 +352,9 @@ public sealed class HostSettingsStore
         InstantReplaySeconds = value.InstantReplaySeconds,
         LeaveAction = value.LeaveAction,
         ClipboardSync = value.ClipboardSync,
-        MicOn = value.MicOn
+        MicOn = value.MicOn,
+        FilesFromPc = value.FilesFromPc,
+        GpuShare = value.GpuShare,
+        AutoQuality = value.AutoQuality
     };
 }

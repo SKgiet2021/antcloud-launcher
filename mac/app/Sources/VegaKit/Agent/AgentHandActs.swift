@@ -10,9 +10,16 @@ extension AgentHand {
         let step = Step(say: "Press \(what)", move: .press(keys), risk: nil, note: nil)
         // Alt+F4 closes the window in front, so it is asked like closing it by name.
         var game = false, noGame = false
-        if keys.key == "f4", keys.modifiers == ["alt"], let front = Self.front(initial), let lists = try? await helper?.lists() {
+        let closing = keys.key == "f4" && keys.modifiers == ["alt"]
+        let protected = AgentOwner.secretField(in: initial) != nil
+        if closing || protected, let front = Self.front(initial), let lists = try? await helper?.lists() {
             game = Self.isGame(front, lists.games)
-            noGame = !game && times == 1
+            if closing {
+                noGame = !game && times == 1 && Self.question(in: initial) == nil
+            }
+        }
+        if !game, let refusal = AgentOwner.keyRefusal(keys, in: initial, clicked: lastClicked) {
+            return refused(refusal, view: initial)
         }
         let pass = try await guardStep(step, view: initial, closingGame: game, noGame: noGame)
         if let end = pass.end { return end }
@@ -35,33 +42,112 @@ extension AgentHand {
             }
             try Task.checkCancellation()
             try await pc.press(keys)
-            if keys.key == "enter" { typed = "" }
+            if keys.key == "enter" { (typed, fieldText) = ("", "") }
             try Task.checkCancellation()
         }
-        let settled = try await settle(before: before, slow: keys.modifiers.isEmpty && keys.key == "enter")
+        let slow = keys.modifiers.isEmpty && keys.key == "enter"
+        let settled = try await settle(before: before, slow: slow, quick: !slow)
         return did("Pressed \(what).", before: before, view: settled)
     }
 
     func hover(mark: AgentMark, number: Int, view: AgentView) async throws -> AgentResult {
         let label = mark.name.isEmpty ? "\(number)" : "\(number), \(mark.name)"
-        let step = Step(say: "Point at \(label)", move: .hover(mark.middle, on: AgentEyes.onWords(mark.name)), risk: nil, note: nil)
+        var point = Self.clickPoint(for: mark, in: view)
+        let step = Step(say: "Point at \(label)", move: .hover(point, on: AgentEyes.onWords(mark.name)), risk: nil, note: nil)
         let pass = try await guardStep(step, view: view)
         if let end = pass.end { return end }
         let before = pass.fresh ?? view
         if pass.fresh != nil, Self.sameMark(mark, in: before)?.box != mark.box { return missing(mark, in: before) }
+        if pass.fresh != nil { point = Self.clickPoint(for: mark, in: before) }
         try Task.checkCancellation()
-        try await pc.hover(mark.middle)
-        try await rest(timings.hover)
-        let after = try await takeLook()
+        try await pc.hover(point)
+        let after: AgentView
+        if before.source != nil, let peeked = try await settleByPeeks(before: before, slow: false, quick: true) {
+            after = peeked
+        } else {
+            try await rest(timings.hover)
+            after = try await takeLook()
+        }
         return did("Pointed at \(label).", before: before, view: after)
     }
 
-    func slide(mark: AgentMark, number: Int, percent: Double, view: AgentView) async throws -> AgentResult {
-        guard (0...100).contains(percent) else { return cant("Use a number from 0 to 100.", view: view) }
-        let video = ["video", "player"].contains(mark.kind)
-        guard video || Self.canSlide(mark, in: view) else { return cant("Number \(number) is not a slider.", view: view) }
+    static let seekForVolume = "That is the video's timeline, not the volume. Use the volume slider or the volume keys."
 
-        let pointed = try await hover(mark: mark, number: number, view: view)
+    /// `mark` is nil when no number was given: the slider is found by `point`, by `target`, or on a volume button.
+    func slide(mark markIn: AgentMark?, number: Int, percent: Double, view: AgentView,
+               target: String? = nil, point: AgentPoint? = nil, jobWords: String = "") async throws -> AgentResult {
+        guard (0...100).contains(percent) else { return cant("Use a number from 0 to 100.", view: view) }
+        let spoken = [target, jobWords, markIn?.name].compactMap { $0 }.joined(separator: " ")
+        let volumeWanted = Self.speaksVolume(spoken)
+        var start = markIn
+        if start == nil, let point {
+            let at = CGPoint(x: CGFloat(point.x) / 1000, y: CGFloat(point.y) / 1000)
+            start = view.marks.filter { $0.box.contains(at) }
+                .sorted { $0.box.width * $0.box.height < $1.box.width * $1.box.height }.first
+        }
+        if start == nil, let target, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let sliders = Self.sliderMarks(in: view)
+            var named = sliders.filter { Self.namesSlider(target, $0) }
+            if named.count > 1, volumeWanted {
+                let sound = named.filter { Self.speaksVolume($0.name) }
+                if sound.count == 1 { named = sound }
+            }
+            if named.count == 1 { start = named[0] }
+            else if named.count > 1 {
+                return cant("Several sliders match \"\(Self.clip(target, 40))\". Give the number of the one you mean.", view: view)
+            } else if sliders.count == 1, Self.sliderWords(target).allSatisfy({ Self.sliderFiller.contains($0) }) {
+                start = sliders[0]
+            }
+        }
+        if let mark = start {
+            let video = ["video", "player"].contains(mark.kind)
+            if video || Self.canSlide(mark, in: view) {
+                if volumeWanted, Self.isSeekBar(mark, in: view) { return cant(Self.seekForVolume, view: view) }
+                return try await slideSlider(mark, percent: percent, view: view, video: video)
+            }
+            if volumeWanted, Self.isSeekBar(mark, in: view) { return cant(Self.seekForVolume, view: view) }
+            if ["slider", "timeline", "seekbar"].contains(mark.kind) {
+                return cant("Number \(mark.number) is not a slider.", view: view)
+            }
+            if let bar = Self.sliderBeside(mark, in: view) {
+                if volumeWanted, Self.isSeekBar(bar, in: view) { return cant(Self.seekForVolume, view: view) }
+                return try await slideSlider(bar, percent: percent, view: view, video: false)
+            }
+            let mayReveal = mark.kind.lowercased().contains("button") || volumeWanted || Self.speaksVolume(mark.name)
+            if mayReveal {
+                let hovered = try await hover(mark: mark, number: mark.number, view: view)
+                guard hovered.end == .did, let shown = hovered.view else { return hovered }
+                guard Self.sameFront(view, shown) else { return unexpected(shown) }
+                if let prompt = Self.newQuestion(in: shown, after: view) { return cant(prompt, view: shown) }
+                let asksVolume = volumeWanted || Self.speaksVolume(mark.name)
+                if let bar = Self.sliderRevealed(afterHovering: mark, in: shown, from: view, volume: asksVolume) {
+                    if volumeWanted, Self.isSeekBar(bar, in: shown) { return cant(Self.seekForVolume, view: shown) }
+                    return try await slideBar(bar, percent: percent, revealed: shown, video: false)
+                }
+                if asksVolume { return cant("I couldn't find a volume slider.", view: shown) }
+            }
+            return cant("Number \(mark.number) is not a slider.", view: view)
+        }
+        // Nothing named a slider: a volume button may show one while the mouse rests on it.
+        if volumeWanted, let button = Self.volumeButton(in: view) {
+            let hovered = try await hover(mark: button, number: button.number, view: view)
+            guard hovered.end == .did, let shown = hovered.view else { return hovered }
+            guard Self.sameFront(view, shown) else { return unexpected(shown) }
+            if let prompt = Self.newQuestion(in: shown, after: view) { return cant(prompt, view: shown) }
+            if let bar = Self.sliderRevealed(afterHovering: button, in: shown, from: view, volume: true) {
+                return try await slideBar(bar, percent: percent, revealed: shown, video: false)
+            }
+            return cant("I couldn't find a volume slider.", view: shown)
+        }
+        if volumeWanted {
+            if Self.sliderMarks(in: view).contains(where: { Self.isSeekBar($0, in: view) }) { return cant(Self.seekForVolume, view: view) }
+            return cant("I couldn't find a volume slider.", view: view)
+        }
+        return cant("I can't tell which slider you mean. Give its number from the list, or its name.", view: view)
+    }
+
+    private func slideSlider(_ mark: AgentMark, percent: Double, view: AgentView, video: Bool) async throws -> AgentResult {
+        let pointed = try await hover(mark: mark, number: mark.number, view: view)
         guard pointed.end == .did, let revealed = pointed.view else { return pointed }
         guard Self.sameFront(view, revealed) else { return unexpected(revealed) }
         if let prompt = Self.newQuestion(in: revealed, after: view) { return cant(prompt, view: revealed) }
@@ -69,25 +155,154 @@ extension AgentHand {
         guard let bar = Self.barAfterHover(mark, video: video, in: revealed) else {
             return video ? cant("I couldn't find a timeline for this video.", view: revealed) : missing(mark, in: revealed)
         }
+        return try await slideBar(bar, percent: percent, revealed: revealed, video: video, mark: video ? mark : nil)
+    }
+
+    private func slideBar(_ bar: AgentMark, percent: Double, revealed: AgentView, video: Bool, mark: AgentMark? = nil) async throws -> AgentResult {
         let point = Self.sliderPoint(bar.box, percent: percent, size: revealed.sight.size)
         guard Self.clearPoint(point, for: bar, in: revealed) else { return cant("Something covers the slider.", view: revealed) }
+        // The slider may have been found by name only now: a puzzle's slider stays the owner's.
+        if let refusal = AgentOwner.captchaRefusal(for: .slide(mark: bar.number, percent: percent), marks: [bar.number: bar], in: revealed) {
+            return refused(refusal, view: revealed)
+        }
         let value = Self.number(percent) + "%"
         let step = Step(say: "Set \(bar.name) to \(value)", move: .click(point, .left, count: 1, on: AgentEyes.onWords(bar.name)), risk: nil, note: nil)
         let pass = try await guardStep(step, view: revealed)
         if let end = pass.end { return end }
         let before = pass.fresh ?? revealed
         if pass.fresh != nil {
-            if video, Self.sameMark(mark, in: before, from: revealed) == nil { return missing(mark, in: before) }
+            if video, let mark, Self.sameMark(mark, in: before, from: revealed) == nil { return missing(mark, in: before) }
             guard let now = Self.barAfterHover(bar, video: false, in: before), now.box == bar.box,
                   now.name == bar.name, Self.clearPoint(point, for: now, in: before) else { return missing(bar, in: before) }
         }
         try Task.checkCancellation()
         try await pc.click(point, button: .left, count: 1, hold: 0)
         let after = try await settle(before: before)
-        let done = did("Clicked the slider at \(value).", before: view, view: after)
+        let done = did("Clicked the slider at \(value).", before: before, view: after)
         // A thumb that moves a few pixels is a change, even when the pictures hardly differ.
         guard !done.changed else { return done }
         return AgentResult(end: .did, say: "Clicked the slider at \(value). Look in the picture whether it stands there.", view: after, changed: true)
+    }
+
+    // MARK: Finding the slider
+
+    static func speaksVolume(_ text: String) -> Bool {
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil).lowercased()
+        let volume: Set<String> = [
+            "volume", "volumes", "sound", "sounds", "audio", "loud", "louder", "loudness", "quiet", "quieter", "softer",
+            "mute", "muted", "unmute", "unmuted", "speaker", "speakers", "lautstarke", "laut", "leise", "ton", "stumm",
+        ]
+        return folded.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains { volume.contains(String($0)) }
+    }
+
+    static func isSeekBar(_ mark: AgentMark, in view: AgentView) -> Bool {
+        let kind = mark.kind.lowercased()
+        if kind == "timeline" || kind == "seekbar" || kind == "video" || kind == "player" { return true }
+        let name = mark.name.lowercased()
+        return name.range(of: #"(?i)\b(seek|seeking|timeline|playback|progress|scrub|scrubber|zeit|fortschritt)\b"#,
+                          options: .regularExpression) != nil
+    }
+
+    static func sliderMarks(in view: AgentView) -> [AgentMark] {
+        view.marks.filter { m in
+            let k = m.kind.lowercased()
+            if ["slider", "timeline", "seekbar"].contains(k) || isBar(m, in: view) { return true }
+            let nameless = m.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if (m.kind == "text" || nameless) && isWideBar(m.box, in: view) { return canSlide(m, in: view) }
+            return false
+        }
+    }
+
+    private static let sliderFiller: Set<String> = ["slider", "slide", "bar", "control", "the", "a", "an", "of", "to", "for", "in", "on", "at"]
+
+    private static func sliderWords(_ text: String) -> [String] {
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil).lowercased()
+        return folded.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+    }
+
+    static func namesSlider(_ target: String, _ mark: AgentMark) -> Bool {
+        let name = AgentEyes.cleanName(AgentEyes.plain(mark.name))
+        guard !name.isEmpty else { return false }
+        if AgentHand.same(target, name) || AgentHand.alike(target, name) { return true }
+        let specific = sliderWords(target).filter { !sliderFiller.contains($0) }
+        guard !specific.isEmpty else { return AgentHand.fits(target, name) || AgentTarget.fits(target, name) }
+        let wanted = specific.joined(separator: " ")
+        return AgentHand.fits(wanted, name) || AgentHand.fits(name, wanted)
+    }
+
+    /// A slider right beside the thing that was named instead of the slider itself.
+    static func sliderBeside(_ mark: AgentMark, in view: AgentView) -> AgentMark? {
+        let candidates = sliderMarks(in: view).filter { m in
+            guard m.number != mark.number, !Self.sameBox(m.box, mark.box) else { return false }
+            if m.box.contains(mark.middle) || mark.box.contains(m.middle) || m.box.intersects(mark.box) { return true }
+            let overlap = min(m.box.maxY, mark.box.maxY) - max(m.box.minY, mark.box.minY)
+            let shorter = min(m.box.height, mark.box.height)
+            guard shorter > 0, overlap >= 0.3 * shorter else { return false }
+            let gap = max(mark.box.minX - m.box.maxX, m.box.minX - mark.box.maxX, 0)
+            return gap <= max(0.05, 4 * shorter)
+        }
+        return candidates.count == 1 ? candidates[0] : nil
+    }
+
+    /// A mute, unmute or volume button when there is just one such button.
+    static func volumeButton(in view: AgentView) -> AgentMark? {
+        let buttons = view.marks.filter { m in
+            let k = m.kind.lowercased()
+            guard !["slider", "timeline", "seekbar", "video", "player"].contains(k) else { return false }
+            return speaksVolume(m.name)
+        }
+        let controlLike = buttons.filter {
+            let k = $0.kind.lowercased()
+            return k.contains("button") || k == "switch" || k == "icon" || k == "toggle"
+        }
+        return controlLike.count == 1 ? controlLike[0] : nil
+    }
+
+    /// The slider that appeared under the mouse on a button, or nil when none or several did.
+    static func sliderRevealed(afterHovering button: AgentMark, in shown: AgentView, from before: AgentView, volume: Bool) -> AgentMark? {
+        func existed(_ m: AgentMark) -> Bool {
+            before.marks.contains { o in
+                o.kind == m.kind && AgentHand.same(o.name, m.name) && (sameBox(o.box, m.box) || AgentSamePlace.samePlace(o.box, m.box))
+            }
+        }
+        func near(_ box: CGRect) -> Bool {
+            box.contains(button.middle) || button.box.contains(CGPoint(x: box.midX, y: box.midY))
+                || box.insetBy(dx: -0.02, dy: -0.02).intersects(button.box)
+        }
+        var found: [AgentMark] = []
+        for m in sliderMarks(in: shown) {
+            if m.number == button.number, sameBox(m.box, button.box) { continue }
+            if !existed(m) || near(m.box) { found.append(m) }
+        }
+        if let controls = shown.sight.controls?.all {
+            for c in controls where c.enabled && c.kind.lowercased() == "slider" {
+                let oldControl = before.sight.controls?.all.contains { o in
+                    o.kind.lowercased() == "slider" && (sameBox(o.box, c.box) || AgentSamePlace.samePlace(o.box, c.box))
+                } ?? false
+                let oldMark = before.marks.contains { $0.kind.lowercased() == "slider" && (sameBox($0.box, c.box) || AgentSamePlace.samePlace($0.box, c.box)) }
+                let covered = found.contains { sameBox($0.box, c.box) || AgentSamePlace.samePlace($0.box, c.box) }
+                guard !covered else { continue }
+                let name = AgentEyes.cleanName(c.name)
+                var box = c.box
+                let probe = AgentMark(number: -abs(c.id) - 1, kind: "slider", name: name, box: box)
+                if !isBar(probe, in: shown), let full = pixelBar(for: probe, in: shown) { box = full }
+                guard !oldControl || !oldMark || near(box) else { continue }
+                let number = shown.marks.first { $0.kind.lowercased() == "slider" && (sameBox($0.box, c.box) || AgentSamePlace.samePlace($0.box, c.box)) }?.number ?? button.number
+                found.append(AgentMark(number: number, kind: "slider", name: name, box: box))
+            }
+        }
+        var unique: [AgentMark] = []
+        for m in found where !unique.contains(where: { sameBox($0.box, m.box) && AgentHand.same($0.name, m.name) }) {
+            unique.append(m)
+        }
+        if volume {
+            let notSeek = unique.filter { !isSeekBar($0, in: shown) }
+            let named = notSeek.filter { speaksVolume($0.name) }
+            if named.count == 1 { return named[0] }
+            if named.count > 1 { return nil }
+            return notSeek.count == 1 ? notSeek[0] : nil
+        }
+        return unique.count == 1 ? unique[0] : nil
     }
 
     static func canReveal(_ old: AgentMark, in view: AgentView) -> Bool {

@@ -161,7 +161,7 @@ export function LogsScreen() {
             aria-label="Search the log"
           />
           <span className="log-count">
-            {shown.length} of {rows.length} lines
+            {shown.length} of {rows.length} {rows.length === 1 ? "line" : "lines"}
           </span>
         </div>
 
